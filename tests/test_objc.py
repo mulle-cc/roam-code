@@ -57,6 +57,16 @@ class TestExtensionMapping:
     def test_h_defaults_to_c(self):
         assert get_language_for_file("foo.h") == "c"
 
+    def test_index_detection_honors_configured_dialect(self, monkeypatch):
+        """The indexer's detect_language() must apply the c-dialect too."""
+        from roam.index import parser as parser_mod
+
+        monkeypatch.setattr(
+            "roam.languages.registry._dialect_language",
+            lambda ext: "mulle-objc" if ext == ".h" else None,
+        )
+        assert parser_mod.detect_language("foo.h") == "mulle-objc"
+
 
 # ---------------------------------------------------------------------------
 # Class interface
@@ -273,6 +283,27 @@ class TestReferences:
 @end
 """
         assert "doSomething" in ref_targets(src, "call")
+
+    def test_message_expression_keyword_selector_call(self):
+        """A keyword message must produce the full `foo:bar:` selector."""
+        src = """
+@implementation Foo
+- (void)bar {
+    [self setFoo:1 bar:2];
+}
+@end
+"""
+        assert "setFoo:bar:" in ref_targets(src, "call")
+
+    def test_message_expression_single_keyword_selector_call(self):
+        src = """
+@implementation Foo
+- (void)bar {
+    [self doSomething:1];
+}
+@end
+"""
+        assert "doSomething:" in ref_targets(src, "call")
 
     def test_class_message_call(self):
         src = """

@@ -259,6 +259,14 @@ def detect_language(file_path: str) -> str | None:
         return "sfxml"
     _, ext = os.path.splitext(file_path)
     ext = ext.lower()
+    # @mulle-roam-code@ - honor configured c-dialect for C-family extensions >
+    if ext in (".h", ".m", ".mm", ".aam"):
+        from roam.languages.registry import _dialect_language
+
+        dialect_language = _dialect_language(ext)
+        if dialect_language is not None:
+            return dialect_language
+    # @mulle-roam-code@ - honor configured c-dialect for C-family extensions <
     language = EXTENSION_MAP.get(ext)
     if language:
         return language

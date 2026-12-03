@@ -348,23 +348,34 @@ class ObjCExtractor(CExtractor):
                 self._walk_refs(child, source, refs, new_scope)
 
     def _extract_message(self, node, source, refs, scope_name):
-        """[receiver method] or [receiver keyword:arg ...]"""
+        """[receiver method] or [receiver keyword:arg ...]
+
+        Builds the full selector (`foo:bar:`) rather than only the first
+        keyword, so message sends resolve to the method symbols the same
+        extractor emits (which are named with their colons).
+        """
         children = [c for c in node.children if c.type not in ("[", "]")]
-        if not children:
+        if len(children) < 2:
             return
-        # All identifier children after the receiver are method name parts
-        # receiver is first child; method identifiers follow
-        for i, child in enumerate(children):
-            if i == 0:
-                continue  # skip receiver
-            if child.type == "identifier":
-                refs.append(self._make_reference(
-                    target_name=self.node_text(child, source),
-                    kind="call",
-                    line=child.start_point[0] + 1,
-                    source_name=scope_name,
-                ))
-                break  # first method identifier is enough
+        # children[0] is the receiver (identifier, message_expression, ...).
+        keyword_parts: list[str] = []
+        unary: str | None = None
+        for i, child in enumerate(children[1:], start=1):
+            if child.type != "identifier":
+                continue
+            next_child = children[i + 1] if i + 1 < len(children) else None
+            if next_child is not None and next_child.type == ":":
+                keyword_parts.append(self.node_text(child, source) + ":")
+            elif unary is None:
+                unary = self.node_text(child, source)
+        selector = "".join(keyword_parts) if keyword_parts else unary
+        if selector:
+            refs.append(self._make_reference(
+                target_name=selector,
+                kind="call",
+                line=node.start_point[0] + 1,
+                source_name=scope_name,
+            ))
 
     def _extract_module_import(self, node, source, refs, scope_name):
         """@import Module.SubModule"""
