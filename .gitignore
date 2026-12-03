@@ -71,7 +71,6 @@ env/
 
 # Local dev files
 .kiro/
-AGENTS.md
 MATCHPLAN.md
 package-lock.json
 
