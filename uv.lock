@@ -1312,7 +1312,7 @@ requires-dist = [
     { name = "tokenizers", marker = "extra == 'semantic'", specifier = ">=0.15" },
     { name = "tree-sitter", specifier = ">=0.23" },
     { name = "tree-sitter-language-pack", specifier = ">=1.13.3,<1.14" },
-    { name = "tree-sitter-mulle-objc", specifier = ">=0.0.3" },
+    { name = "tree-sitter-mulle-objc", specifier = ">=0.0.4" },
     { name = "twine", marker = "extra == 'dev'", specifier = ">=5.0" },
 ]
 provides-extras = ["mcp", "metrics", "semantic", "leiden", "graph-fast", "sbom", "learned", "typecheck", "dev"]
@@ -2719,17 +2719,17 @@ wheels = [
 
 [[package]]
 name = "tree-sitter-mulle-objc"
-version = "0.0.3"
+version = "0.0.4"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/2c/b1/4518dd05fde33d753bdf805a9bc683f7c4cddf572e3762f8d2f153039375/tree_sitter_mulle_objc-0.0.3.tar.gz", hash = "sha256:26e8bab26536e0f7e3c4f4ca806ef67db8116d167edbe74af2396c1c6bbd522c", size = 1450261, upload-time = "2026-02-25T10:20:48.011Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a9/a0/af0ca05d2b8981dd184741bfd1f38200dcb08d3bc8370b871a8c3419c75f/tree_sitter_mulle_objc-0.0.4.tar.gz", hash = "sha256:18a7cca4c63267583c8f7c82908d6a81529b6fe41d102eecf112472247e7168a", size = 1613403, upload-time = "2026-12-03T19:54:27.28Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/56/3a/5dfeccaff504ce0b90e532da49f0569ed4e7622eef2730157637cc21a73f/tree_sitter_mulle_objc-0.0.3-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:965fcbfa0b7db70a0c86c3875d4ad4e16fe520e59b07c465d3a3b13473b5b2d9", size = 325438, upload-time = "2026-02-25T10:20:39.293Z" },
-    { url = "https://files.pythonhosted.org/packages/8e/88/e511b188535d3f5f0f95a3d93e8fca5c32aa14ebde7ce8165e23ddcacd2e/tree_sitter_mulle_objc-0.0.3-cp39-abi3-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:fcbf3d8faf6028e23acfbe58bab700abcf90b7d6717787f9bd7c5753a1d1abdf", size = 323750, upload-time = "2026-02-25T10:20:40.59Z" },
-    { url = "https://files.pythonhosted.org/packages/e9/9f/0808928ad90315655bb83464e670e1ffc4c9bc88cd02ad353c15ca3fabea/tree_sitter_mulle_objc-0.0.3-cp39-abi3-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:6adbc24b3a6b96151000bf20a374f93c76126e2bbf2f744af82bbb60a44397c1", size = 313460, upload-time = "2026-02-25T10:20:41.552Z" },
-    { url = "https://files.pythonhosted.org/packages/83/57/f02c69a2f442abcb6614e773f9698a9aa81294f749567be71e1a2b62392d/tree_sitter_mulle_objc-0.0.3-cp39-abi3-musllinux_1_2_i686.whl", hash = "sha256:d9b49a72abf8c6f6a7a252b2cfca2cd7e2c947bc185ea7039f62364b5addc684", size = 320016, upload-time = "2026-02-25T10:20:42.739Z" },
-    { url = "https://files.pythonhosted.org/packages/b3/e3/6a9003a3bc0159f3aa2235129379f0a9b66b005f4432151509cd4b611309/tree_sitter_mulle_objc-0.0.3-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:d78d867e7e1fc00fa5e7efb58c59ad9501b3986a4d5b4d9dfd43736675ad71a5", size = 306456, upload-time = "2026-02-25T10:20:43.99Z" },
-    { url = "https://files.pythonhosted.org/packages/b5/1a/cd7ed20b23a98ee29f67f1ee9d4dbfd75474e24dd5cc1a0d01c6c9e2729d/tree_sitter_mulle_objc-0.0.3-cp39-abi3-win32.whl", hash = "sha256:f0c6db2b7d85e23336e6e139fbf67e7e7ed54e2a5c9baf56f55e088f16da3c8d", size = 293399, upload-time = "2026-02-25T10:20:45.126Z" },
-    { url = "https://files.pythonhosted.org/packages/c2/c4/0c7eeda7607f684e1d23d53876cd84d5798a41d1dc972b717abb40b3f8ac/tree_sitter_mulle_objc-0.0.3-cp39-abi3-win_amd64.whl", hash = "sha256:879ee3bc3a86266ef5e73c2361e1b2c0650dfac6da484b81de77a9605adec766", size = 290950, upload-time = "2026-02-25T10:20:46.8Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/cd/2859e85620f717fd23fbb765d27ec28074bc873145e9f432bfc5090ee01a/tree_sitter_mulle_objc-0.0.4-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:54763e629b1df188770446ca3c3fc239d743710392291b446d8509a22e8b4237", size = 332914, upload-time = "2026-12-03T19:54:17.239Z" },
+    { url = "https://files.pythonhosted.org/packages/f6/36/2bb188174167d74b13bacc46d867a7850c0c94a7ff5d69728499a9bea457/tree_sitter_mulle_objc-0.0.4-cp39-abi3-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:1fa99d6899b91dc25ad406011f4b8ac9ce8d5af8ab1390f2e6566508d977745e", size = 330873, upload-time = "2026-12-03T19:54:18.842Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/2c/93a8a4c3d99d055eb69f158459b952282abfbbef0772c3f0c1ea99c086ff/tree_sitter_mulle_objc-0.0.4-cp39-abi3-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:eca17a0e891e72b8fadb7490147aaab8e945eceda8deaaf2d77184e27d15c9dc", size = 320915, upload-time = "2026-12-03T19:54:20.361Z" },
+    { url = "https://files.pythonhosted.org/packages/f9/c9/11e040ffa4176c928265f46365840a269b683e79447c1fe48c606b48a196/tree_sitter_mulle_objc-0.0.4-cp39-abi3-musllinux_1_2_i686.whl", hash = "sha256:2b3766f3d5cbd0f64e505961962c726b774b33bad036f2274e2b3292862781fc", size = 326926, upload-time = "2026-12-03T19:54:21.741Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/37/501cab3967b64c7fe76d319a01ecaf8a5c3640d93f3f20fda9f1a86ee57c/tree_sitter_mulle_objc-0.0.4-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:d522b934c537db2fd07d64f569e113c963430cdb1ded130dfa691377759d96fc", size = 313740, upload-time = "2026-12-03T19:54:23.071Z" },
+    { url = "https://files.pythonhosted.org/packages/ba/fc/123ab064fee9e29a2100657313585c9f751aaa7858ba2482495c32c80e2f/tree_sitter_mulle_objc-0.0.4-cp39-abi3-win32.whl", hash = "sha256:785a4f56af0d5dbf904919a587480d011cc0d56e686490571f64c99b3918c56d", size = 299542, upload-time = "2026-12-03T19:54:24.635Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/33/4726e9512b10c7256f583f324b0de394de82a226cfaa1f4e6e47a6a63e68/tree_sitter_mulle_objc-0.0.4-cp39-abi3-win_amd64.whl", hash = "sha256:1aae45ea48c169087ad200c64a12a2282e6ee7ad6d71dfffabd0b3ff6a9a8027", size = 297511, upload-time = "2026-12-03T19:54:25.884Z" },
 ]
 
 [[package]]

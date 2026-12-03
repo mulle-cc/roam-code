@@ -41,7 +41,7 @@ dependencies = [
     # versions must re-pass Roam's 28-language grammar-drift matrix.
     "tree-sitter-language-pack>=1.13.3,<1.14",
     # @mulle-roam-code@ - mulle-objc grammar dependency >
-    "tree-sitter-mulle-objc>=0.0.3",
+    "tree-sitter-mulle-objc>=0.0.4",
     # @mulle-roam-code@ - mulle-objc grammar dependency <
     "networkx>=3.0",
 ]
