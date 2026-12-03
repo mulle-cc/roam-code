@@ -22,29 +22,21 @@ import urllib.request
 
 import click
 
-try:
-    from importlib.metadata import version as _version
-
-    _HAVE_METADATA = True
-except ImportError:
-    _HAVE_METADATA = False
-
 from roam.capability import roam_capability
 from roam.output.formatter import json_envelope, to_json
 
-_PYPI_URL = "https://pypi.org/pypi/roam-code/json"
+# @mulle-roam-code@ - distribution name resolution >
+_PYPI_URL = "https://pypi.org/pypi/mulle-roam-code/json"
+# @mulle-roam-code@ - distribution name resolution <
 _PYPI_TIMEOUT = 2.0
 
 
 def _local_version() -> str:
-    if _HAVE_METADATA:
-        try:
-            return _version("roam-code")
-        except Exception:  # noqa: BLE001 — "unknown" return below is the loud signal
-            # Genuine guard: the "unknown" return value below IS the
-            # explicit loud signal that version resolution failed.
-            pass
-    return "unknown"
+    # @mulle-roam-code@ - distribution name resolution >
+    from roam._distribution import distribution_version
+
+    return distribution_version() or "unknown"
+    # @mulle-roam-code@ - distribution name resolution <
 
 
 def _pypi_latest() -> str | None:

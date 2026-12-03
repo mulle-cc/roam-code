@@ -137,3 +137,10 @@ tmp_surface.json
 # package's published surface, so it stays out of the public tree; the tool
 # that consumes it owns its content.
 .tracked-path-gate-allow
+
+# Python build artifacts
+dist/
+
+# Local release/upstream-sync scratch (never published)
+.mulle/etc/release-commander/
+ROAM-PER-REPO-CACHE.md

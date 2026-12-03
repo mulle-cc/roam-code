@@ -564,7 +564,10 @@ def _own_pyproject_project_table(expected_name: str) -> tuple[dict, str] | tuple
         return None, "pyproject.toml present but unparseable here (no tomllib/tomli, or malformed) -- skipped"
     project = data.get("project", {}) or {}
     name = project.get("name")
-    if name != expected_name:
+    # @mulle-roam-code@ - accept both distribution names >
+    aliases = {"mulle-roam-code": "roam-code", "roam-code": "mulle-roam-code"}
+    if name != expected_name and name != aliases.get(expected_name):
+    # @mulle-roam-code@ - accept both distribution names <
         return None, f"pyproject.toml here declares project {name!r}, not {expected_name!r} -- skipped"
     return project, ""
 
@@ -711,11 +714,12 @@ def _check_installed_version_drift() -> dict:
             "_state": "not_applicable",
         }
 
-    import importlib.metadata as _md
+    # @mulle-roam-code@ - distribution name resolution >
+    from roam._distribution import distribution_version
 
-    try:
-        installed_version = _md.version("roam-code")
-    except _md.PackageNotFoundError:
+    installed_version = distribution_version()
+    if installed_version is None:
+    # @mulle-roam-code@ - distribution name resolution <
         return {
             "name": "Installed version",
             "passed": True,
@@ -3164,14 +3168,8 @@ def doctor(ctx, strict, persist):
 
 def _get_roam_version() -> str:
     """Best-effort roam-code version string for the issue-line summary."""
-    try:
-        import importlib.metadata as _md
+    # @mulle-roam-code@ - distribution name resolution >
+    from roam._distribution import distribution_version
 
-        return _md.version("roam-code")
-    except _md.PackageNotFoundError:
-        try:
-            from roam import __version__
-
-            return __version__
-        except ImportError:
-            return "unknown"
+    return distribution_version() or "unknown"
+    # @mulle-roam-code@ - distribution name resolution <

@@ -19,10 +19,9 @@ def __getattr__(name: str) -> str:
     works.
     """
     if name == "__version__":
-        from importlib.metadata import PackageNotFoundError, version
+        # @mulle-roam-code@ - distribution name resolution >
+        from roam._distribution import distribution_version
 
-        try:
-            return version("roam-code")
-        except PackageNotFoundError:
-            return "dev"
+        return distribution_version() or "dev"
+        # @mulle-roam-code@ - distribution name resolution <
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

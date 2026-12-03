@@ -2279,7 +2279,9 @@ def _install_local_telemetry(ctx: click.Context) -> None:
 
 
 @click.group(cls=LazyGroup, context_settings=CLI_CONTEXT_SETTINGS)
-@click.version_option(package_name="roam-code")
+# @mulle-roam-code@ - distribution name resolution >
+@click.version_option(package_name="mulle-roam-code")
+# @mulle-roam-code@ - distribution name resolution <
 @click.option(
     "--check",
     is_flag=True,

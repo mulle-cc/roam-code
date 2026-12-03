@@ -45,19 +45,11 @@ _OPTIONAL_EXTRAS = (
 
 def _roam_version() -> str:
     """Resolve the roam-code package version via importlib.metadata."""
-    from importlib.metadata import PackageNotFoundError, version
+    # @mulle-roam-code@ - distribution name resolution >
+    from roam._distribution import distribution_version
 
-    try:
-        return version("roam-code")
-    except PackageNotFoundError:
-        # Fall back to the package's __version__ string (which itself
-        # falls back to "dev" when the distribution isn't installed).
-        try:
-            from roam import __version__
-
-            return __version__
-        except ImportError:
-            return "unknown"
+    return distribution_version() or "dev"
+    # @mulle-roam-code@ - distribution name resolution <
 
 
 def _pkg_version(pkg_name: str) -> str | None:

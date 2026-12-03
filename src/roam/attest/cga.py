@@ -909,12 +909,11 @@ def verify_cga_statement(
 
 
 def _detect_tool_version() -> str:
-    try:
-        from importlib.metadata import PackageNotFoundError, version
+    # @mulle-roam-code@ - distribution name resolution >
+    from roam._distribution import distribution_version
 
-        return version("roam-code")
-    except PackageNotFoundError:
-        return "unknown"
+    return distribution_version() or "unknown"
+    # @mulle-roam-code@ - distribution name resolution <
 
 
 # ---------------------------------------------------------------------------

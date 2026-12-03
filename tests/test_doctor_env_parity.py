@@ -34,11 +34,17 @@ from roam.commands.cmd_doctor import (
     _check_installed_version_drift,
 )
 
+# @mulle-roam-code@ - distribution name resolution >
+from roam._distribution import distribution_version
+# @mulle-roam-code@ - distribution name resolution <
+
 # click is a hard, always-installed dependency of roam-code itself (via
 # click.testing.CliRunner elsewhere in this suite), so its installed
 # version is a stable, host-independent probe -- no mocking required.
 _CLICK_VERSION = md.version("click")
-_ROAM_CODE_VERSION = md.version("roam-code")
+# @mulle-roam-code@ - distribution name resolution >
+_ROAM_CODE_VERSION = distribution_version() or "0.0.0"
+# @mulle-roam-code@ - distribution name resolution <
 
 
 def _write_pyproject(
