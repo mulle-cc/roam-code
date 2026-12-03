@@ -42,7 +42,15 @@ fi
 # additions are included, since `git ls-files` reads the index.
 mapfile -t files < <(
   if git rev-parse --git-dir >/dev/null 2>&1; then
-    git ls-files -- '*.yml' '*.yaml' | sed 's|^|./|'
+    # @mulle-roam-code@ - exclude vendored benchmark fixture workflows >
+    # benchmarks/agent-eval/workspaces/ holds checked-in copies of
+    # third-party projects under test; their .github/workflows are
+    # fixtures, not this repository's supply chain (same rationale as the
+    # bench-repos/ tree above).
+    git ls-files -- '*.yml' '*.yaml' \
+                 ':(exclude)benchmarks/agent-eval/workspaces/**' \
+      | sed 's|^|./|'
+    # @mulle-roam-code@ - exclude vendored benchmark fixture workflows <
   else
     find . -path './.git' -prune -o -type f \( -name '*.yml' -o -name '*.yaml' \) -print
   fi | sort
