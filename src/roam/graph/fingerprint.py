@@ -8,26 +8,7 @@ from collections import Counter, defaultdict
 
 import networkx as nx
 
-
-def _gini_coefficient(values: list[float]) -> float:
-    """Compute the Gini coefficient for a list of non-negative values.
-
-    Returns a value in [0, 1] where 0 = perfectly uniform and 1 = maximally
-    concentrated.  Uses the mean-difference formulation.
-    """
-    if not values or len(values) < 2:
-        return 0.0
-    n = len(values)
-    sorted_vals = sorted(values)
-    total = sum(sorted_vals)
-    if total == 0:
-        return 0.0
-    cumsum = 0.0
-    weighted_sum = 0.0
-    for i, v in enumerate(sorted_vals):
-        cumsum += v
-        weighted_sum += (2 * (i + 1) - n - 1) * v
-    return round(weighted_sum / (n * total), 6)
+from roam.graph.stats import gini_coefficient as _gini_coefficient
 
 
 def _hub_bridge_ratio(G: nx.DiGraph) -> float:
@@ -79,6 +60,21 @@ def _classify_cluster_pattern(size_pct: float, conductance: float) -> str:
     return "module"
 
 
+def _fast_cluster_quality(G: nx.DiGraph, cluster_map: dict[int, int]) -> dict:
+    """Single-pass, output-identical wrapper around ``clusters._compute_cluster_quality``.
+
+    ``clusters.cluster_quality`` previously computed per-cluster conductance by
+    re-iterating ``undirected.edges()`` once per cluster -- O(clusters x edges).
+    On roam-code that was ~10.6k clusters x ~49k edges, ~520M pure-Python
+    set-membership iterations, costing ~25s+ in a single ``compute_fingerprint``
+    call. The canonical implementation now uses the same single-pass accumulator
+    as this helper, so both call sites share one correct-and-fast routine.
+    """
+    from roam.graph.clusters import _compute_cluster_quality
+
+    return _compute_cluster_quality(G, cluster_map)
+
+
 def compute_fingerprint(conn: sqlite3.Connection, G: nx.DiGraph) -> dict:
     """Extract a topology fingerprint from the indexed graph.
 
@@ -99,7 +95,7 @@ def compute_fingerprint(conn: sqlite3.Connection, G: nx.DiGraph) -> dict:
         Fingerprint with topology, clusters, hub_bridge_ratio,
         pagerank_gini, dependency_direction, and antipatterns sections.
     """
-    from roam.graph.clusters import cluster_quality, detect_clusters, label_clusters
+    from roam.graph.clusters import detect_clusters, label_clusters
     from roam.graph.cycles import algebraic_connectivity, find_cycles
     from roam.graph.layers import detect_layers
     from roam.graph.pagerank import compute_pagerank
@@ -122,8 +118,11 @@ def compute_fingerprint(conn: sqlite3.Connection, G: nx.DiGraph) -> dict:
     fiedler = algebraic_connectivity(G)
 
     # -- Clusters & modularity --
+    # Both ``_fast_cluster_quality`` and ``clusters.cluster_quality`` now
+    # delegate to the shared ``clusters._compute_cluster_quality`` helper,
+    # so the single-pass correct algorithm lives in one place.
     cluster_map = detect_clusters(G)
-    quality = cluster_quality(G, cluster_map)
+    quality = _fast_cluster_quality(G, cluster_map)
     modularity = quality["modularity"]
 
     # -- Tangle ratio: fraction of nodes in non-trivial SCCs --

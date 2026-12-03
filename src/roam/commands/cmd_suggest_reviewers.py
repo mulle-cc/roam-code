@@ -1,19 +1,30 @@
-"""Suggest optimal code reviewers for changed files using multi-signal scoring."""
+"""Suggest optimal code reviewers for changed files using multi-signal scoring.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because suggest-reviewers outputs are invocation-scoped
+reviewer-attribution rankings (top-N authors per changed file scored
+by recency / overlap / domain knowledge) — not per-location code
+violations. Reviewer suggestions describe routing metadata for human
+PR workflow, not code analysis findings with source coordinates. See
+``cmd_codeowners`` for the parallel advisory-attribution disclosure
+pattern (W1197) + action.yml _SUPPORTED_SARIF allowlist + W1224-audit
+memo.
+"""
 
 from __future__ import annotations
 
-import fnmatch
 import math
 import os
 import time
 from collections import defaultdict
-from pathlib import Path
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.changed_files import get_changed_files, resolve_changed_to_db
+from roam.commands.codeowners_helpers import find_codeowners, parse_codeowners, resolve_owners
 from roam.commands.resolve import ensure_index
-from roam.db.connection import find_project_root, open_db
+from roam.db.connection import batched_in, find_project_root, open_db
 from roam.output.formatter import format_table, json_envelope, to_json
 
 # ---------------------------------------------------------------------------
@@ -24,74 +35,6 @@ _W_OWNERSHIP = 0.40
 _W_CODEOWNERS = 0.25
 _W_RECENCY = 0.20
 _W_BREADTH = 0.15
-
-
-# ---------------------------------------------------------------------------
-# CODEOWNERS parsing
-# ---------------------------------------------------------------------------
-
-
-def _find_codeowners(project_root: Path) -> Path | None:
-    """Locate the CODEOWNERS file (GitHub/GitLab conventions)."""
-    candidates = [
-        project_root / "CODEOWNERS",
-        project_root / ".github" / "CODEOWNERS",
-        project_root / ".gitlab" / "CODEOWNERS",
-        project_root / "docs" / "CODEOWNERS",
-    ]
-    for p in candidates:
-        if p.is_file():
-            return p
-    return None
-
-
-def _parse_codeowners(codeowners_path: Path) -> list[tuple[str, list[str]]]:
-    """Parse a CODEOWNERS file into a list of (pattern, [owners]).
-
-    Returns entries in file order (last match wins in GitHub semantics).
-    """
-    entries: list[tuple[str, list[str]]] = []
-    try:
-        text = codeowners_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return entries
-
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        pattern = parts[0]
-        owners = [o.lstrip("@") for o in parts[1:] if not o.startswith("#")]
-        if owners:
-            entries.append((pattern, owners))
-    return entries
-
-
-def _resolve_codeowners(file_path: str, entries: list[tuple[str, list[str]]]) -> list[str]:
-    """Resolve which CODEOWNERS entries match a file path.
-
-    GitHub uses last-match-wins semantics: only the last matching pattern
-    applies.  Returns the owner list for that pattern, or [] if no match.
-    """
-    matched_owners: list[str] = []
-    norm = file_path.replace("\\", "/")
-    for pattern, owners in entries:
-        pat = pattern.replace("\\", "/")
-        # Directory pattern: *.py matches anywhere; /dir/ matches root dir
-        if pat.startswith("/"):
-            pat = pat.lstrip("/")
-        if fnmatch.fnmatch(norm, pat) or fnmatch.fnmatch(norm, f"**/{pat}"):
-            matched_owners = owners
-        # Also try matching as directory prefix
-        if pat.endswith("/") and norm.startswith(pat):
-            matched_owners = owners
-        # Handle **/pattern style
-        if fnmatch.fnmatch(norm, pat):
-            matched_owners = owners
-    return matched_owners
 
 
 # ---------------------------------------------------------------------------
@@ -199,33 +142,31 @@ def _compute_breadth(conn, file_ids: list[int], changed_dirs: set[str]) -> dict[
 
     # Get all files in the changed directories
     all_files = conn.execute("SELECT id, path FROM files").fetchall()
-    sibling_file_ids: set[int] = set()
+    changed_file_ids = set(file_ids)
+    sibling_dirs: dict[int, str] = {}
     for f in all_files:
         fdir = os.path.dirname(f["path"].replace("\\", "/"))
-        if fdir in changed_dirs and f["id"] not in file_ids:
-            sibling_file_ids.add(f["id"])
+        if fdir in changed_dirs and f["id"] not in changed_file_ids:
+            sibling_dirs[f["id"]] = fdir
 
-    if not sibling_file_ids:
+    if not sibling_dirs:
         return {}
 
     # Find authors who have touched those sibling files
     author_dirs: dict[str, set[str]] = defaultdict(set)
-    for sfid in sibling_file_ids:
-        rows = conn.execute(
-            "SELECT DISTINCT gc.author "
-            "FROM git_file_changes gfc "
-            "JOIN git_commits gc ON gfc.commit_id = gc.id "
-            "WHERE gfc.file_id = ?",
-            (sfid,),
-        ).fetchall()
-        # Get this sibling file's dir
-        frow = conn.execute("SELECT path FROM files WHERE id = ?", (sfid,)).fetchone()
-        if frow:
-            fdir = os.path.dirname(frow["path"].replace("\\", "/"))
-            for r in rows:
-                author = r["author"] or ""
-                if author:
-                    author_dirs[author].add(fdir)
+    rows = batched_in(
+        conn,
+        "SELECT DISTINCT gfc.file_id, gc.author "
+        "FROM git_file_changes gfc "
+        "JOIN git_commits gc ON gfc.commit_id = gc.id "
+        "WHERE gfc.file_id IN ({ph})",
+        sibling_dirs.keys(),
+    )
+    for r in rows:
+        author = r["author"] or ""
+        fdir = sibling_dirs.get(r["file_id"])
+        if author and fdir is not None:
+            author_dirs[author].add(fdir)
 
     if not author_dirs:
         return {}
@@ -274,8 +215,8 @@ def _aggregate_reviewer_scores(
         # Recency signal
         recency = _compute_recency(conn, fid, now=now)
         # CODEOWNERS signal
-        co_owners = _resolve_codeowners(path, codeowners_entries)
-        co_owners_set = set(co_owners)
+        co_owners = resolve_owners(codeowners_entries, path)
+        co_owners_set = {o.lstrip("@") for o in co_owners}
 
         has_candidate = False
         all_authors = set(ownership.keys()) | set(recency.keys()) | co_owners_set
@@ -345,6 +286,20 @@ def _aggregate_reviewer_scores(
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="suggest-reviewers",
+    category="reports",
+    summary="Suggest optimal code reviewers for changed files",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("suggest-reviewers")
 @click.argument("files", nargs=-1)
 @click.option("--top", "top_n", type=int, default=3, help="Number of reviewers to suggest (default: 3)")
@@ -384,7 +339,7 @@ def suggest_reviewers(ctx, files, top_n, excludes, use_changed):
                 to_json(
                     json_envelope(
                         "suggest-reviewers",
-                        summary={"verdict": "No changed files found"},
+                        summary={"verdict": "No changed files found", "state": "no_changes"},
                         reviewers=[],
                         coverage={"covered": 0, "total": 0, "uncovered_files": []},
                         changed_files=[],
@@ -416,8 +371,8 @@ def suggest_reviewers(ctx, files, top_n, excludes, use_changed):
             return
 
         # Parse CODEOWNERS
-        codeowners_path = _find_codeowners(root)
-        codeowners_entries = _parse_codeowners(codeowners_path) if codeowners_path else []
+        codeowners_path = find_codeowners(root)
+        codeowners_entries = parse_codeowners(codeowners_path) if codeowners_path else []
 
         exclude_set = set(excludes)
 

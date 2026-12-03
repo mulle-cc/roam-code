@@ -1,85 +1,46 @@
-"""Show structural change summary: symbols added/removed/modified, changed imports."""
+"""Show structural change summary: symbols added/removed/modified, changed imports.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because semantic-diff outputs are invocation-scoped structural
+changes — not per-location violations. Editor consumers should use the
+JSON envelope directly. See action.yml _SUPPORTED_SARIF allowlist
++ W1175-RESEARCH Bucket B propagation plan + W1148 audit memo.
+"""
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 import click
 
+from roam.capability import roam_capability
+from roam.commands.changed_files import (
+    GitComparisonError,
+    GitlinkPath,
+    git_mode_only_files,
+    unexamined_files_note,
+)
+from roam.commands.changed_files import (
+    git_changed_files_against_ref as _git_changed_files,
+)
+from roam.commands.changed_files import (
+    git_show_at_ref as _git_show,
+)
+from roam.commands.changed_files import (
+    parse_source_with_grammar as _parse_source_bytes,
+)
 from roam.commands.resolve import ensure_index
 from roam.db.connection import find_project_root
 from roam.output.formatter import abbrev_kind, json_envelope, loc, to_json
 
 # ---------------------------------------------------------------------------
-# Git helpers
+# Git + parsing helpers
+#
+# ``_git_changed_files`` / ``_git_show`` / ``_parse_source_bytes`` are hoisted
+# to ``roam.commands.changed_files`` so api-changes, breaking, and
+# semantic-diff share one implementation (W-vibe-check DRY). Imported above;
+# aliased to keep the original private names for back-compat.
 # ---------------------------------------------------------------------------
-
-
-def _git_changed_files(root: Path, ref: str) -> list[str]:
-    """Return files changed between *ref* and the working tree (indexed state)."""
-    cmd = ["git", "diff", "--name-only", ref]
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if result.returncode != 0:
-            return []
-        return [p.replace("\\", "/") for p in result.stdout.strip().splitlines() if p.strip()]
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return []
-
-
-def _git_show(root: Path, ref: str, filepath: str) -> bytes | None:
-    """Return the content of *filepath* at *ref*, or None if it didn't exist."""
-    cmd = ["git", "show", f"{ref}:{filepath}"]
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(root),
-            capture_output=True,
-            timeout=10,
-        )
-        if result.returncode != 0:
-            return None
-        return result.stdout
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return None
-
-
-# ---------------------------------------------------------------------------
-# Parsing helpers
-# ---------------------------------------------------------------------------
-
-
-def _parse_source_bytes(source: bytes, language: str):
-    """Parse *source* bytes with tree-sitter for the given language.
-
-    Returns (tree, source_bytes, effective_language) or (None, None, None).
-    """
-    from roam.index.parser import GRAMMAR_ALIASES
-
-    grammar = GRAMMAR_ALIASES.get(language, language)
-
-    try:
-        from tree_sitter_language_pack import get_parser
-
-        parser = get_parser(grammar)
-    except Exception:
-        return None, None, None
-
-    try:
-        tree = parser.parse(source)
-    except Exception:
-        return None, None, None
-
-    return tree, source, language
 
 
 def _extract_symbols_from_source(source: bytes, file_path: str) -> list[dict]:
@@ -340,7 +301,7 @@ def _read_current_file(root: Path, file_path: str) -> bytes | None:
     full_path = root / file_path
     try:
         return full_path.read_bytes()
-    except OSError:
+    except FileNotFoundError:
         return None
 
 
@@ -349,24 +310,92 @@ def _read_current_file(root: Path, file_path: str) -> bytes | None:
 # ---------------------------------------------------------------------------
 
 
+def _classify_unexamined(root, base_ref: str, files: list[str]) -> list[dict]:
+    """Return ``{file, reason}`` for each changed file that yielded no symbols."""
+    if not files:
+        return []
+    from roam.languages.registry import get_language_for_file
+
+    mode_only = git_mode_only_files(root, base_ref)
+    out = []
+    for f in files:
+        if f in mode_only:
+            reason = "mode_only"
+        elif get_language_for_file(f) is None:
+            reason = "no_parser"
+        else:
+            reason = "no_symbols"
+        out.append({"file": f, "reason": reason})
+    return out
+
+
+@roam_capability(
+    name="semantic-diff",
+    category="workflow",
+    summary="Show structural change summary vs a git ref",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("semantic-diff")
 @click.option("--base", "base_ref", default="HEAD~1", help="Git ref to compare against (default: HEAD~1)")
 @click.pass_context
 def semantic_diff(ctx, base_ref):
     """Show structural change summary vs a git ref.
 
-    Unlike textual git diff, this shows the semantic/structural meaning of
-    changes: symbols added/removed/modified, signature changes, body size
-    changes, and import edge changes.
-
-    Compares the current working tree against BASE (default: HEAD~1).
+    Unlike ``api-changes`` (which focuses on exported API surface with severity
+    classification) and ``breaking`` (which flags removed/renamed exports), this
+    command compares all symbols -- public and private -- plus import edges and
+    body size changes. Compares the current working tree against BASE (default: HEAD~1).
     """
+    if base_ref == "":
+        raise click.BadParameter("Git ref cannot be empty", param_hint="--base")
     json_mode = ctx.obj.get("json") if ctx.obj else False
     ensure_index()
     root = find_project_root()
 
     # 1. Get changed files
-    changed = _git_changed_files(root, base_ref)
+    try:
+        changed = _git_changed_files(root, base_ref)
+    except GitComparisonError as exc:
+        verdict = f"comparison could not run vs {base_ref}: {exc.kind}"
+        if json_mode:
+            click.echo(
+                to_json(
+                    json_envelope(
+                        "semantic-diff",
+                        summary={
+                            "files_changed": None,
+                            "symbols_added": None,
+                            "symbols_removed": None,
+                            "symbols_modified": None,
+                            "imports_added": None,
+                            "imports_removed": None,
+                            "verdict": verdict,
+                            "state": exc.kind,
+                            "git_error": exc.kind,
+                            "git_error_detail": exc.detail,
+                            "partial_success": True,
+                        },
+                        base_ref=base_ref,
+                        symbols_added=[],
+                        symbols_removed=[],
+                        symbols_modified=[],
+                        imports_added=[],
+                        imports_removed=[],
+                    )
+                )
+            )
+        else:
+            click.echo(f"VERDICT: {verdict}")
+            click.echo(exc.detail)
+        return
     if not changed:
         if json_mode:
             click.echo(
@@ -402,13 +431,25 @@ def semantic_diff(ctx, base_ref):
     all_imports_added: list[dict] = []
     all_imports_removed: list[dict] = []
     files_analyzed = 0
+    unexamined: list[str] = []
+    read_failures: list[dict] = []
+
+    git_failures = []
 
     for fpath in changed:
-        # Get old version from the ref
-        old_source = _git_show(root, base_ref, fpath)
-
-        # Get current version from disk
-        new_source = _read_current_file(root, fpath)
+        try:
+            old_source = _git_show(root, base_ref, fpath, strict=True)
+            new_source = _read_current_file(root, fpath)
+        except GitComparisonError as exc:
+            git_failures.append(exc)
+            read_failures.append({"file": fpath, "reason": "read_failed"})
+            continue
+        except GitlinkPath:
+            read_failures.append({"file": fpath, "reason": "gitlink"})
+            continue
+        except OSError:
+            read_failures.append({"file": fpath, "reason": "read_failed"})
+            continue
 
         # Extract symbols from both versions
         old_symbols = _extract_symbols_from_source(old_source, fpath) if old_source else []
@@ -419,6 +460,7 @@ def semantic_diff(ctx, base_ref):
         new_refs = _extract_references_from_source(new_source, fpath) if new_source else []
 
         if not old_symbols and not new_symbols:
+            unexamined.append(fpath)
             continue
 
         files_analyzed += 1
@@ -443,10 +485,21 @@ def semantic_diff(ctx, base_ref):
         len(all_added) + len(all_removed) + len(all_modified) + len(all_imports_added) + len(all_imports_removed)
     )
 
+    # Files with no extractable symbols were skipped above. Say so, with a
+    # reason, instead of presenting "0 changes in 0 files" as a clean result.
+    files_not_analyzed = _classify_unexamined(root, base_ref, unexamined) + read_failures
+
     verdict = (
         f"{total_changes} structural change{'s' if total_changes != 1 else ''} "
         f"in {files_analyzed} file{'s' if files_analyzed != 1 else ''}"
-    )
+    ) + unexamined_files_note(len(files_not_analyzed), len(changed))
+
+    git_failure_summary = {}
+    if git_failures:
+        git_failure_summary = {
+            "git_error": git_failures[0].kind,
+            "git_error_detail": "\n".join(exc.detail for exc in git_failures),
+        }
 
     # 3. Output
     if json_mode:
@@ -457,6 +510,10 @@ def semantic_diff(ctx, base_ref):
                     summary={
                         "verdict": verdict,
                         "files_changed": files_analyzed,
+                        "files_changed_total": len(changed),
+                        # Changed files that were skipped make the analysis incomplete.
+                        "partial_success": bool(files_not_analyzed),
+                        **git_failure_summary,
                         "symbols_added": len(all_added),
                         "symbols_removed": len(all_removed),
                         "symbols_modified": len(all_modified),
@@ -464,6 +521,7 @@ def semantic_diff(ctx, base_ref):
                         "imports_removed": len(all_imports_removed),
                     },
                     base_ref=base_ref,
+                    files_not_analyzed=files_not_analyzed,
                     symbols_added=all_added,
                     symbols_removed=all_removed,
                     symbols_modified=all_modified,
@@ -477,6 +535,13 @@ def semantic_diff(ctx, base_ref):
     # --- Text output ---
     click.echo(f"VERDICT: {verdict}")
     click.echo()
+    if git_failures:
+        click.echo(git_failure_summary["git_error_detail"])
+    if files_not_analyzed:
+        click.echo("FILES NOT ANALYZED:")
+        for entry in files_not_analyzed:
+            click.echo(f"  {entry['file']} ({entry['reason']})")
+        click.echo()
 
     if all_added:
         click.echo(f"SYMBOLS ADDED ({len(all_added)}):")

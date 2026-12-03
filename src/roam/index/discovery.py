@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
-# Extensions that are not source code
+from roam.index.gitignore import compile_exclude_patterns
+from roam.observability import log_swallowed
+
+# 53 extensions the discovery walker skips as non-source: binaries, lockfiles,
+# minified bundles, source-maps, archives, media, fonts, compiled artefacts, and
+# document formats. Single source of truth — cmd_secrets._BINARY_EXTENSIONS is
+# an alias of this set (W39.4 collapse; previously a 48-entry binary-only subset
+# kept distinct from this superset, but the 5 extras .lock/.map/.min.js/.min.css/
+# .sct turned out to be low-value secrets-scan targets — .lock files are also
+# filtered by SKIP_NAMES below, and .map/.min.* leaks surface in unminified
+# source). Re-counted via len(); keep this comment in sync if entries change.
 SKIP_EXTENSIONS = frozenset(
     {
         ".lock",
@@ -113,6 +123,7 @@ SKIP_DIRS = frozenset(
 )
 
 MAX_FILE_SIZE = 1_000_000  # 1MB
+GIT_LS_FILES = ("git", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 
 # Built-in patterns for common auto-generated files
 BUILTIN_GENERATED_PATTERNS = [
@@ -167,44 +178,46 @@ def _load_config_excludes(root: Path) -> list[str]:
 
 
 def load_exclude_patterns(project_root: Path) -> list[str]:
-    """Load all exclude patterns from .roamignore + config.json + built-in patterns.
+    """Load all exclude patterns from built-in + config.json + .roamignore.
 
-    Sources (in order):
-    1. .roamignore file in project root (gitignore-style globs)
+    Sources (lowest to highest priority for negation):
+    1. Built-in patterns for common generated files (protobuf, gRPC, etc.)
     2. "exclude" array in .roam/config.json (local project config)
-    3. Built-in patterns for common generated files (protobuf, gRPC, etc.)
+    3. .roamignore file in project root (user patterns — highest priority)
 
-    Returns a deduplicated list of glob patterns.
+    Returns a deduplicated list of glob patterns.  Because the last matching
+    pattern wins (gitignore semantics), user .roamignore patterns can negate
+    built-in or config patterns with ``!pattern``.
     """
     project_root = Path(project_root).resolve()
     patterns: list[str] = []
-    patterns.extend(_load_roamignore(project_root))
-    patterns.extend(_load_config_excludes(project_root))
     patterns.extend(BUILTIN_GENERATED_PATTERNS)
-    # Deduplicate while preserving order
+    patterns.extend(_load_config_excludes(project_root))
+    patterns.extend(_load_roamignore(project_root))
+    # Deduplicate while preserving order (skip negation patterns in dedup)
     seen: set[str] = set()
     unique: list[str] = []
     for p in patterns:
-        if p not in seen:
+        if p.startswith("!"):
+            # Always keep negation patterns (even if the positive form was seen)
+            unique.append(p)
+        elif p not in seen:
             seen.add(p)
             unique.append(p)
     return unique
 
 
 def _matches_exclude(rel_path: str, patterns: list[str]) -> bool:
-    """Check if a relative path matches any exclude pattern."""
-    for pattern in patterns:
-        # Match against full relative path
-        if fnmatch.fnmatch(rel_path, pattern):
-            return True
-        # Also match against just the filename
-        if fnmatch.fnmatch(os.path.basename(rel_path), pattern):
-            return True
-        # Directory prefix match: pattern "public/js/" matches "public/js/app.js"
-        prefix = pattern.rstrip("/")
-        if rel_path.startswith(prefix + "/"):
-            return True
-    return False
+    """Check if a relative path matches exclude patterns (gitignore semantics).
+
+    Supports ``*`` (single segment), ``**`` (recursive), ``?``, ``[abc]``,
+    ``[!abc]``, leading ``/`` (root anchor), trailing ``/`` (directory),
+    implicit anchoring for patterns containing ``/``, and ``!pattern``
+    negation (last matching pattern wins).
+    """
+    from roam.index.gitignore import matches_exclude_patterns
+
+    return matches_exclude_patterns(rel_path, patterns)
 
 
 def _is_generated_content(full_path: Path) -> bool:
@@ -218,8 +231,12 @@ def _is_generated_content(full_path: Path) -> bool:
             for marker in _GENERATED_MARKERS:
                 if marker in line:
                     return True
-    except OSError:
-        pass
+    except OSError as exc:
+        # Loud-fallback per CLAUDE.md §"Make fallback chains loud" — an
+        # unreadable file silently classifies as "not generated", so a
+        # generated file may be indexed as hand-written. Surface the lineage
+        # so the misclassification has a discoverable cause.
+        log_swallowed(f"index.discovery:is_generated:read:{full_path}", exc)
     return False
 
 
@@ -238,28 +255,95 @@ def _is_skippable(rel_path: str) -> bool:
     return False
 
 
-def _git_ls_files(root: Path) -> list[str] | None:
-    """Try to list files using git ls-files. Returns None if git unavailable."""
+def _quoted_path(message: str) -> str | None:
+    """Pull the path git named out of one of its warnings, if it named one.
+
+    git's format string is ``could not open directory '%s': %s``. The words
+    are translated; the quoting around the path is part of the format and
+    survives translation, so the first quoted span is a better bet than any
+    English keyword. Returns ``None`` when nothing is quoted, and the caller
+    keeps the whole message instead of inventing a path.
+    """
+    start = message.find("'")
+    if start < 0:
+        return None
+    end = message.find("'", start + 1)
+    if end < 0:
+        return None
+    return message[start + 1 : end].strip() or None
+
+
+def _git_ls_files(root: Path, skips: dict[str, list[str]] | None = None) -> list[str] | None:
+    """Try to list files using git ls-files. Returns None if git unavailable.
+
+    Uses ``worktree_git_env`` so parallel agents in sibling worktrees don't
+    contend on ``.git/index.lock``.
+
+    *skips* collects :data:`SKIP_UNENUMERABLE` — see W1533 below. Callers that
+    pass nothing behave exactly as before.
+    """
+    from roam.git_utils import worktree_git_env
+
     try:
         result = subprocess.run(
-            ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+            list(GIT_LS_FILES),
             cwd=str(root),
             capture_output=True,
-            text=True,
             timeout=30,
+            env=worktree_git_env(root),
         )
         if result.returncode != 0:
             return None
-        paths = [p.strip() for p in result.stdout.splitlines() if p.strip()]
+        # W1533 — ``--others`` WALKS THE WORKTREE, and a directory it cannot
+        # open is reported here and nowhere else: the subtree vanishes from
+        # stdout and the exit code stays 0. Reading only the return code made
+        # a pruned listing byte-identical to a complete one.
+        #
+        # Any stderr counts. For a command whose successful output IS the file
+        # list, git having something to say is itself the anomaly, and matching
+        # the English warning would bind this to git's locale and fail open
+        # under LANG -- an unreadable message must not become an unread
+        # directory.
+        stderr = result.stderr.decode("utf-8", errors="replace")
+        if skips is not None and stderr.strip():
+            for line in stderr.splitlines():
+                line = line.strip()
+                if line:
+                    skips.setdefault(SKIP_UNENUMERABLE, []).append(_quoted_path(line) or line)
+        # NUL records disable Git's path quoting. Decode bytes explicitly so
+        # text-mode newline normalization cannot alter literal carriage returns.
+        paths = [p for p in result.stdout.decode("utf-8", errors="replace").split("\0") if p]
         return paths
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
 
 
-def _walk_files(root: Path) -> list[str]:
-    """Fallback file discovery using os.walk, respecting common ignore dirs."""
+def _walk_files(root: Path, skips: dict[str, list[str]] | None = None) -> list[str]:
+    """Fallback file discovery using os.walk, respecting common ignore dirs.
+
+    *skips* collects :data:`SKIP_UNENUMERABLE`. ``os.walk`` defaults to
+    ``onerror=None``, which DISCARDS the error and yields nothing for that
+    directory — the same blind spot as the git path, reached without git.
+    """
+
+    def _unreadable(error: OSError) -> None:
+        if skips is None:
+            return
+        absolute = str(error.filename or root)
+        try:
+            named = os.path.relpath(absolute, root).replace("\\", "/")
+        except (ValueError, OSError):
+            # A different drive on Windows, or a broken junction: the path
+            # cannot be expressed relative to the root. Keep the absolute
+            # form rather than dropping the entry -- naming the directory
+            # imprecisely still withholds the completeness claim, and
+            # dropping it is the exact blind spot this reason exists to
+            # close.
+            named = absolute
+        skips.setdefault(SKIP_UNENUMERABLE, []).append(named)
+
     result = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_unreadable):
         # Filter out skippable directories in place
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
         for fname in filenames:
@@ -273,38 +357,139 @@ def _walk_files(root: Path) -> list[str]:
     return result
 
 
+# W1466 -- skip reasons discovery must be able to REPORT, not only apply.
+#
+# ``_filter_files`` dropped an oversized path with a bare ``continue``. The
+# file was then in neither the discovered set nor the indexed set, so the
+# blind-spot counters that compute ``discovered - indexed`` could never see
+# it: ``roam secrets --fail-on-found`` exited 0 with "No secrets found
+# (1 files scanned)" and every counter reading clean, over a tracked file
+# holding a live-shaped AWS key on its last line.
+#
+# Commit 93f9655e chose ``discover_files`` as the yardstick on the premise
+# that "files discovery deliberately excludes are not blind spots". That is
+# true of generated artefacts and distribution templates -- a deliberate
+# scope decision -- and false of a RESOURCE CAP, which is roam declining to
+# look rather than deciding not to care. The cap stays; what changes is that
+# it is now countable.
+SKIP_OVERSIZED = "oversized"
+SKIP_UNSTATABLE = "unstatable"
+
+# W1533 -- the same defect one layer earlier: a skip applied by the ENUMERATOR
+# rather than by roam's own filter.
+#
+# ``git ls-files --others`` walks the worktree. On a directory it cannot open
+# it prints a warning, omits the whole subtree, and EXITS 0; ``os.walk``
+# defaults to ``onerror=None`` and discards the error entirely. Both were read
+# as complete listings. Measured on the tree that shipped, over an untracked
+# file holding a live-shaped AWS key::
+#
+#     credential in an ordinary directory      rc 5  "1 secrets found"
+#     credential in an unenumerable directory  rc 0  "No secrets found (1 files scanned)"
+#     no credential at all                     rc 0  "No secrets found (1 files scanned)"
+#
+# The last two were byte-identical -- same verdict, every disclosure field
+# false or zero, including the one named ``files_undiscoverable``. Three
+# independent doors, so this is not one platform's curiosity: a mode-000
+# directory under any non-root user (git 2.43.0; root bypasses the mode), and
+# on Windows a trailing-dot or lone-surrogate name, both legal on NTFS.
+#
+# Unlike the two reasons above, the entries here are DIRECTORIES, and the count
+# of them says nothing about how many files are behind them. A consumer may
+# use presence to refuse a completeness claim; it must never let this number
+# stand in for a file count.
+SKIP_UNENUMERABLE = "unenumerable"
+
+
 def _filter_files(
     paths: list[str],
     root: Path,
-    exclude_patterns: list[str] | None = None,
+    exclude: Callable[[str], bool] | None = None,
     include_excluded: bool = False,
+    skips: dict[str, list[str]] | None = None,
+    max_file_size: int | None = None,
 ) -> list[str]:
     """Filter out binary, oversized, non-code, and excluded files.
 
     Args:
         paths: List of relative file paths.
         root: Project root directory.
-        exclude_patterns: Glob patterns to exclude (from .roamignore, config, built-in).
+        exclude: Compiled matcher for .roamignore, config, and built-in rules.
         include_excluded: If True, skip exclusion filtering (for debugging).
+        skips: Optional dict collecting resource-cap skips by reason
+            (:data:`SKIP_OVERSIZED` / :data:`SKIP_UNSTATABLE`). Scope
+            exclusions -- skippable extensions, ignore patterns, generated
+            content -- are NOT recorded: those are decisions, not failures.
     """
+    size_limit = MAX_FILE_SIZE if max_file_size is None else max_file_size
+    if type(size_limit) is not int or size_limit <= 0:
+        raise ValueError("max_file_size must be a positive integer")
     kept = []
     for rel_path in paths:
         if _is_skippable(rel_path):
             continue
-        if not include_excluded and exclude_patterns:
-            if _matches_exclude(rel_path, exclude_patterns):
-                continue
+        if exclude is not None and exclude(rel_path):
+            continue
         full_path = root / rel_path
         try:
-            if full_path.stat().st_size > MAX_FILE_SIZE:
+            if full_path.stat().st_size > size_limit:
+                if skips is not None:
+                    skips.setdefault(SKIP_OVERSIZED, []).append(rel_path)
                 continue
         except OSError:
+            if skips is not None:
+                skips.setdefault(SKIP_UNSTATABLE, []).append(rel_path)
             continue
         # Content-based generated-file detection (only when not including excluded)
         if not include_excluded and _is_generated_content(full_path):
             continue
         kept.append(rel_path)
     return kept
+
+
+def discover_files_with_skips(
+    root: Path, include_excluded: bool = False, *, max_file_size: int | None = None
+) -> tuple[list[str], dict[str, list[str]]]:
+    """``(discovered, skips)`` -- see W1466 above for why *skips* exists.
+
+    *skips* maps a reason (:data:`SKIP_OVERSIZED`, :data:`SKIP_UNSTATABLE`,
+    :data:`SKIP_UNENUMERABLE`) to what was dropped for it. Reasons that are
+    scope DECISIONS (ignore patterns, non-code extensions, generated content)
+    are absent by design: they are not blind spots. A resource cap is, and so
+    is a directory the enumerator could not open.
+
+    The first two reasons list FILES that were seen and then dropped;
+    :data:`SKIP_UNENUMERABLE` lists DIRECTORIES that were never opened, behind
+    which an unknown number of files sit. Use its presence to withhold a
+    completeness claim, never its length as a file count.
+
+    ``max_file_size`` overrides this discovery call's byte cap only. Ordinary
+    indexing retains MAX_FILE_SIZE; consumers must also bound their actual reads.
+    """
+    root = Path(root).resolve()
+    skips: dict[str, list[str]] = {}
+    raw = _git_ls_files(root, skips=skips)
+    if raw is None:
+        # git could not run at all, so nothing it might have said applies.
+        skips.pop(SKIP_UNENUMERABLE, None)
+        raw = _walk_files(root, skips=skips)
+
+    # Normalise path separators
+    raw = [p.replace("\\", "/") for p in raw]
+
+    exclude = None if include_excluded else compile_exclude_patterns(load_exclude_patterns(root))
+    filtered = _filter_files(
+        raw,
+        root,
+        exclude=exclude,
+        include_excluded=include_excluded,
+        skips=skips,
+        max_file_size=max_file_size,
+    )
+    filtered.sort()
+    for paths in skips.values():
+        paths.sort()
+    return filtered, skips
 
 
 def discover_files(root: Path, include_excluded: bool = False) -> list[str]:
@@ -318,21 +503,12 @@ def discover_files(root: Path, include_excluded: bool = False) -> list[str]:
         root: Project root directory.
         include_excluded: If True, skip .roamignore / config / built-in
             exclusion filtering (useful for debugging).
+
+    Lossy projection of :func:`discover_files_with_skips`: a path missing
+    from the result was out of scope by design, OR dropped by the 1 MB size
+    cap, OR behind a directory the enumerator could not open — and this
+    return type cannot say which. Anything that reports coverage must use
+    the ``_with_skips`` form.
     """
-    root = Path(root).resolve()
-    raw = _git_ls_files(root)
-    if raw is None:
-        raw = _walk_files(root)
-
-    # Normalise path separators
-    raw = [p.replace("\\", "/") for p in raw]
-
-    exclude_patterns = load_exclude_patterns(root)
-    filtered = _filter_files(
-        raw,
-        root,
-        exclude_patterns=exclude_patterns,
-        include_excluded=include_excluded,
-    )
-    filtered.sort()
-    return filtered
+    discovered, _skips = discover_files_with_skips(root, include_excluded=include_excluded)
+    return discovered

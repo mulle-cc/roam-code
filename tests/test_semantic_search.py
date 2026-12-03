@@ -11,13 +11,14 @@ from click.testing import CliRunner
 from roam.cli import cli
 from roam.search.framework_packs import available_packs, search_pack_symbols
 from roam.search.index_embeddings import (
+    SearchOptions,
     _fuse_hybrid_results,
     build_and_store_tfidf,
     build_fts_index,
     fts5_available,
     search_stored,
 )
-from roam.search.tfidf import cosine_similarity, search, tokenize
+from roam.search.tfidf import cosine_similarity, tfidf_search, tokenize
 
 # ---------------------------------------------------------------------------
 # Fixture
@@ -244,7 +245,7 @@ class TestSearch:
         from roam.db.connection import open_db
 
         with open_db(readonly=True, project_root=semantic_project) as conn:
-            results = search(conn, "database connection")
+            results = tfidf_search(conn, "database connection")
             assert len(results) > 0
             # Top results should be from db/ directory
             top_names = [r["name"] for r in results[:4]]
@@ -262,7 +263,7 @@ class TestSearch:
         from roam.db.connection import open_db
 
         with open_db(readonly=True, project_root=semantic_project) as conn:
-            results = search(conn, "database connection")
+            results = tfidf_search(conn, "database connection")
             if len(results) >= 2:
                 assert results[0]["score"] >= results[1]["score"]
 
@@ -271,7 +272,7 @@ class TestSearch:
         from roam.db.connection import open_db
 
         with open_db(readonly=True, project_root=semantic_project) as conn:
-            results = search(conn, "database", top_k=2)
+            results = tfidf_search(conn, "database", top_k=2)
             assert len(results) <= 2
 
     def test_search_respects_threshold(self, semantic_project):
@@ -341,7 +342,7 @@ class TestStoredVectors:
         from roam.db.connection import open_db
 
         with open_db(readonly=True, project_root=semantic_project) as conn:
-            results = search_stored(conn, "django queryset prefetch related", top_k=10)
+            results = search_stored(conn, "django queryset prefetch related", SearchOptions(top_k=10))
             assert len(results) > 0
             assert any(r.get("source") == "pack" and r.get("pack") == "django" for r in results)
 
@@ -350,7 +351,7 @@ class TestStoredVectors:
         from roam.db.connection import open_db
 
         with open_db(readonly=True, project_root=semantic_project) as conn:
-            results = search_stored(conn, "open_database connection", top_k=5)
+            results = search_stored(conn, "open_database connection", SearchOptions(top_k=5))
             assert len(results) > 0
             assert results[0].get("source", "code") == "code"
 
@@ -456,3 +457,53 @@ class TestCLI:
         )
         assert result.exit_code == 0
         assert "natural language query" in result.output.lower() or "--top" in result.output
+
+
+# ---------------------------------------------------------------------------
+# W1029: None-guard tests for tokenize / _camel_split
+#
+# tokenize and _camel_split both accept str | None and return their empty
+# value on None / empty input. These tests pin the contract so the
+# cargo-cult ``or ""`` wrappers stay removed at the SQL-row caller sites
+# (tfidf.build_corpus and index_embeddings.build_fts_index).
+# ---------------------------------------------------------------------------
+
+
+class TestNoneGuardW1029:
+    def test_tokenize_accepts_none(self):
+        from roam.search.tfidf import tokenize
+
+        assert tokenize(None) == []
+
+    def test_tokenize_accepts_empty_string(self):
+        from roam.search.tfidf import tokenize
+
+        assert tokenize("") == []
+
+    def test_tokenize_normal_input_preserved(self):
+        """Tokenize behaviour on real text is unchanged by the W1029 widening."""
+        from roam.search.tfidf import tokenize
+
+        tokens = tokenize("OpenDatabase connection")
+        # Stemmer drops "connection" -> "connec" (suffix tion stripped)
+        # so we assert structural shape rather than exact token list.
+        assert len(tokens) >= 2
+        assert any("open" in t.lower() for t in tokens)
+        assert any("database" in t.lower() for t in tokens)
+
+    def test_camel_split_accepts_none(self):
+        from roam.search.index_embeddings import _camel_split
+
+        assert _camel_split(None) == ""
+
+    def test_camel_split_accepts_empty_string(self):
+        from roam.search.index_embeddings import _camel_split
+
+        assert _camel_split("") == ""
+
+    def test_camel_split_normal_input_preserved(self):
+        """_camel_split behaviour on PascalCase is unchanged by the W1029 widening."""
+        from roam.search.index_embeddings import _camel_split
+
+        assert _camel_split("OpenDatabase") == "Open Database"
+        assert _camel_split("XMLParser") == "XML Parser"

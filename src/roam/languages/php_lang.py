@@ -478,51 +478,72 @@ class PhpExtractor(LanguageExtractor):
 
     def _walk_refs(self, node, source, refs, scope_name):
         for child in node.children:
-            ntype = child.type
-            if ntype == "namespace_use_declaration":
-                self._extract_use_import(child, source, refs, scope_name)
-            elif ntype == "use_declaration":
-                # Trait use inside class body: use HasFactory, SoftDeletes;
-                self._extract_trait_use(child, source, refs, scope_name)
-            elif ntype == "member_call_expression":
-                self._extract_member_call(child, source, refs, scope_name)
-            elif ntype == "nullsafe_member_call_expression":
-                self._extract_member_call(child, source, refs, scope_name)
-            elif ntype == "nullsafe_member_access_expression":
-                self._extract_member_call(child, source, refs, scope_name)
-            elif ntype == "scoped_call_expression":
-                self._extract_scoped_call(child, source, refs, scope_name)
-            elif ntype == "object_creation_expression":
-                self._extract_new(child, source, refs, scope_name)
-            elif ntype == "function_call_expression":
-                self._extract_function_call(child, source, refs, scope_name)
-            else:
-                new_scope = scope_name
-                if ntype == "namespace_definition":
-                    n = child.child_by_field_name("name")
-                    if n:
-                        new_scope = self.node_text(n, source)
-                elif ntype in (
-                    "class_declaration",
-                    "interface_declaration",
-                    "trait_declaration",
-                    "enum_declaration",
-                ):
-                    n = child.child_by_field_name("name")
-                    if n:
-                        cname = self.node_text(n, source)
-                        new_scope = f"{scope_name}\\{cname}" if scope_name else cname
-                elif ntype == "method_declaration":
-                    n = child.child_by_field_name("name")
-                    if n:
-                        mname = self.node_text(n, source)
-                        new_scope = f"{scope_name}\\{mname}" if scope_name else mname
-                elif ntype == "function_definition":
-                    n = child.child_by_field_name("name")
-                    if n:
-                        fname = self.node_text(n, source)
-                        new_scope = f"{scope_name}\\{fname}" if scope_name else fname
-                self._walk_refs(child, source, refs, new_scope)
+            if self._extract_reference_that_owns_recursion(child, source, refs, scope_name):
+                continue
+            new_scope = self._scope_that_preserves_reference_owner(child, source, scope_name)
+            self._walk_refs(child, source, refs, new_scope)
+
+    def _extract_reference_that_owns_recursion(self, node, source, refs, scope_name):
+        """Extract terminal reference nodes whose helpers recurse into arguments."""
+        ntype = node.type
+        if ntype == "namespace_use_declaration":
+            self._extract_use_import(node, source, refs, scope_name)
+            return True
+        if ntype == "use_declaration":
+            # Trait use inside class body: use HasFactory, SoftDeletes;
+            self._extract_trait_use(node, source, refs, scope_name)
+            return True
+        if ntype in (
+            "member_call_expression",
+            "nullsafe_member_call_expression",
+            "nullsafe_member_access_expression",
+        ):
+            self._extract_member_call(node, source, refs, scope_name)
+            return True
+        if ntype == "scoped_call_expression":
+            self._extract_scoped_call(node, source, refs, scope_name)
+            return True
+        if ntype == "object_creation_expression":
+            self._extract_new(node, source, refs, scope_name)
+            return True
+        if ntype == "function_call_expression":
+            self._extract_function_call(node, source, refs, scope_name)
+            return True
+        if ntype == "class_constant_access_expression":
+            # Only the `X::class` magic-constant form owns its recursion
+            # (and emits a class reference). Every other class-constant
+            # access (`X::SOME_CONST`, `self::class`, `$obj::class`) returns
+            # False so the walk recurses exactly as it did before this
+            # handler existed — keeping non-`::class` behaviour byte-identical.
+            return self._extract_class_constant_ref(node, source, refs, scope_name)
+        return False
+
+    def _scope_that_preserves_reference_owner(self, node, source, scope_name):
+        """Return the scope descendants should use for reference ownership."""
+        ntype = node.type
+        if ntype == "namespace_definition":
+            return self._named_child_text(node, source) or scope_name
+        if ntype in (
+            "class_declaration",
+            "interface_declaration",
+            "trait_declaration",
+            "enum_declaration",
+            "method_declaration",
+            "function_definition",
+        ):
+            return self._nested_reference_scope(scope_name, self._named_child_text(node, source))
+        return scope_name
+
+    def _named_child_text(self, node, source):
+        name_node = node.child_by_field_name("name")
+        if name_node is None:
+            return None
+        return self.node_text(name_node, source)
+
+    def _nested_reference_scope(self, scope_name, child_name):
+        if child_name is None:
+            return scope_name
+        return f"{scope_name}\\{child_name}" if scope_name else child_name
 
     def _use_clause_target(self, clause_node, source):
         """Extract (target_name, import_path) from a namespace_use_clause."""
@@ -644,6 +665,62 @@ class PhpExtractor(LanguageExtractor):
         args = node.child_by_field_name("arguments")
         if args:
             self._walk_refs(args, source, refs, scope_name)
+
+    def _extract_class_constant_ref(self, node, source, refs, scope_name) -> bool:
+        """Extract the ``ClassName::class`` constant-expression reference.
+
+        tree-sitter-php parses ``X::class`` as a
+        ``class_constant_access_expression`` with *positional* children
+        ``[scope, '::', name]`` — note it does NOT expose ``scope`` / ``name``
+        *fields* the way ``scoped_call_expression`` does, so we read the
+        children by position: the constant name is the last child, the
+        left-hand class is the first.
+
+        Motivation (measured FP): a class referenced ONLY via ``X::class`` —
+        Laravel ``$casts = ['col' => MyCast::class]``, ``$dispatchesEvents``,
+        provider ``$bindings``, config arrays — otherwise produced no inbound
+        edge, so ``roam dead`` falsely labelled it unreferenced / safe to
+        delete. The expression names the class without invoking a constructor,
+        so emit a reference to ``X`` in its declaring scope.
+
+        Conservative firing rules (highest-blast-radius core parser change):
+          * Fire ONLY for the magic ``::class`` form (constant name == ``class``).
+            Other class constants (``X::SOME_CONST``) emit nothing.
+          * Skip ``self::class`` / ``static::class`` / ``parent::class`` — their
+            left-hand side is a ``relative_scope`` node, not a class name
+            (mirrors how ``_extract_scoped_call`` skips self/static/parent).
+          * Skip dynamic scopes (``$obj::class``) — only a plain ``name`` or
+            ``qualified_name`` left-hand side resolves to a static class.
+
+        Returns True only when a reference is emitted (so the walker stops
+        recursing into this node); returns False for every other form so the
+        walk proceeds untouched.
+        """
+        children = node.children
+        if not children:
+            return False
+        const_node = children[-1]
+        # Fire ONLY on the magic `::class` constant, never `X::SOME_CONST`.
+        if const_node.type != "name" or self.node_text(const_node, source) != "class":
+            return False
+        scope_node = children[0]
+        # `relative_scope` covers self/static/parent; anything that isn't a
+        # static class name (e.g. a variable for `$obj::class`) is skipped.
+        if scope_node.type not in ("name", "qualified_name"):
+            return False
+        target = self.node_text(scope_node, source)
+        short = target.rsplit("\\", 1)[-1] if "\\" in target else target
+        if not short:
+            return False
+        refs.append(
+            self._make_reference(
+                target_name=short,
+                kind="reference",
+                line=node.start_point[0] + 1,
+                source_name=scope_name,
+            )
+        )
+        return True
 
     def _extract_new(self, node, source, refs, scope_name):
         """Extract `new ClassName()` constructor calls."""

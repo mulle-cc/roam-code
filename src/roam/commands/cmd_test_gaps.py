@@ -1,20 +1,34 @@
-"""Find changed symbols that lack test coverage."""
+"""Find changed symbols that lack test coverage.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because test-gaps outputs are invocation-scoped coverage-gap
+aggregates (changed symbols missing a tested-by edge across the
+current diff) — not per-location code violations. The output
+describes "absence of test edges", not a defect at a source
+coordinate; SARIF audiences scan for code-quality / security findings
+rather than diff-scoped coverage rollups. See action.yml
+_SUPPORTED_SARIF allowlist + W1175-RESEARCH propagation plan +
+W1224-audit memo.
+"""
 
 from __future__ import annotations
 
 import os
-from collections import deque
+from collections import defaultdict
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.changed_files import (
-    get_changed_files,
+    GIT_ERROR,
+    get_changed_files_status,
     is_test_file,
     resolve_changed_to_db,
 )
 from roam.commands.resolve import ensure_index
 from roam.coverage_reports import load_symbol_coverage_map
 from roam.db.connection import batched_in, find_project_root, open_db
+from roam.output._severity import severity_rank
 from roam.output.formatter import abbrev_kind, json_envelope, loc, to_json
 
 _MAX_HOPS = 10
@@ -33,39 +47,37 @@ def _bfs_to_test_files(conn, start_ids):
     """
     # BFS state
     visited = {}  # symbol_id -> (hops, set_of_origin_start_ids)
-    queue = deque()  # (symbol_id, hops, origin_start_id)
-
+    frontier: dict[int, set[int]] = {}
     for sid in start_ids:
         visited[sid] = (0, {sid})
-        queue.append((sid, 0, sid))
+        frontier[sid] = {sid}
 
-    while queue:
-        current_id, hops, origin = queue.popleft()
-        if hops >= _MAX_HOPS:
-            continue
-
-        callers = conn.execute(
-            "SELECT e.source_id, s.name, s.file_id "
-            "FROM edges e "
-            "JOIN symbols s ON e.source_id = s.id "
-            "WHERE e.target_id = ?",
-            (current_id,),
-        ).fetchall()
-
+    for hops in range(_MAX_HOPS):
+        if not frontier:
+            break
+        callers = batched_in(
+            conn,
+            "SELECT e.target_id, e.source_id, s.name, s.file_id "
+            "FROM edges e JOIN symbols s ON e.source_id = s.id "
+            "WHERE e.target_id IN ({ph})",
+            list(frontier),
+        )
+        next_frontier: dict[int, set[int]] = defaultdict(set)
         for row in callers:
+            origins_from_target = frontier.get(row["target_id"], set())
             caller_id = row["source_id"]
             new_hops = hops + 1
-
             if caller_id not in visited:
-                visited[caller_id] = (new_hops, {origin})
-                queue.append((caller_id, new_hops, origin))
+                visited[caller_id] = (new_hops, set(origins_from_target))
+                next_frontier[caller_id].update(origins_from_target)
             else:
                 old_hops, origins = visited[caller_id]
-                if origin not in origins:
-                    origins.add(origin)
-                    # Re-enqueue only if we haven't explored deeper from here
+                unseen_origins = origins_from_target - origins
+                if unseen_origins:
+                    origins.update(unseen_origins)
                     if new_hops <= old_hops:
-                        queue.append((caller_id, new_hops, origin))
+                        next_frontier[caller_id].update(unseen_origins)
+        frontier = dict(next_frontier)
 
     return visited
 
@@ -128,12 +140,18 @@ def _detect_stale_tests(conn, symbol_ids, coverage_map):
     """
     stale = []
 
+    source_rows = batched_in(
+        conn,
+        "SELECT s.id, f.path, f.mtime FROM symbols s JOIN files f ON s.file_id = f.id WHERE s.id IN ({ph})",
+        list(symbol_ids),
+    )
+    sources = {row["id"]: row for row in source_rows}
+    test_paths = sorted({path for paths in coverage_map.values() for path in paths})
+    test_rows = batched_in(conn, "SELECT path, mtime FROM files WHERE path IN ({ph})", test_paths)
+    test_mtimes = {row["path"]: row["mtime"] for row in test_rows}
+
     for sid, test_files in coverage_map.items():
-        # Get the source file mtime for this symbol
-        row = conn.execute(
-            "SELECT f.path, f.mtime FROM symbols s JOIN files f ON s.file_id = f.id WHERE s.id = ?",
-            (sid,),
-        ).fetchone()
+        row = sources.get(sid)
         if not row or row["mtime"] is None:
             continue
 
@@ -141,16 +159,15 @@ def _detect_stale_tests(conn, symbol_ids, coverage_map):
         source_path = row["path"]
 
         for tf in test_files:
-            tf_row = conn.execute("SELECT mtime FROM files WHERE path = ?", (tf,)).fetchone()
-            if tf_row and tf_row["mtime"] is not None:
-                if source_mtime > tf_row["mtime"]:
-                    stale.append(
-                        {
-                            "symbol_id": sid,
-                            "source_file": source_path,
-                            "test_file": tf,
-                        }
-                    )
+            test_mtime = test_mtimes.get(tf)
+            if test_mtime is not None and source_mtime > test_mtime:
+                stale.append(
+                    {
+                        "symbol_id": sid,
+                        "source_file": source_path,
+                        "test_file": tf,
+                    }
+                )
 
     return stale
 
@@ -159,7 +176,18 @@ def _detect_stale_tests(conn, symbol_ids, coverage_map):
 # Severity classification
 # ---------------------------------------------------------------------------
 
-_SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
+# W564 + W1005-followup-C: severity ordering routed through
+# ``roam.output._severity.severity_rank`` (canonical, higher = worse).
+# The ``--severity`` Choice (below) was widened from 3-tier {high, medium,
+# low} to the W547 canonical 7-tier so agents can pass any of
+# {critical, error, high, warning, medium, low, info} and have the floor
+# math route through ``severity_rank`` for the canonical comparison.
+# The test-gap detectors EMIT only {high, medium, low} via
+# ``_classify_severity`` below — input/emit asymmetry is intentional and
+# documented at the call site. A user-passed ``--severity warning``
+# (rank 3) keeps every ``medium``-rank (2) gap and above; ``--severity
+# critical`` (rank 5) keeps nothing because the emitted set tops out at
+# ``high`` (rank 4).
 
 
 def _classify_severity(symbol_row, pagerank):
@@ -184,6 +212,20 @@ def _classify_severity(symbol_row, pagerank):
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="test-gaps",
+    category="workflow",
+    summary="Map changed symbols to missing test coverage",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("test-gaps")
 @click.argument("files", nargs=-1, required=False)
 @click.option("--changed", is_flag=True, help="Use `git diff --name-only` to get changed files")
@@ -191,16 +233,34 @@ def _classify_severity(symbol_row, pagerank):
     "--severity",
     "min_severity",
     default="medium",
-    type=click.Choice(["high", "medium", "low"], case_sensitive=False),
-    help="Minimum severity to report (default: medium)",
+    type=click.Choice(
+        # W1005-followup-C: widened from 3-tier {high, medium, low} to the
+        # W547 canonical 7-tier so agents reading severity_rank()'s
+        # docstring can pass any canonical token. Emit-vocab is narrower
+        # (detectors emit only {high, medium, low}) — asymmetry documented
+        # at the rank table above.
+        ["critical", "error", "high", "warning", "medium", "low", "info"],
+        case_sensitive=False,
+    ),
+    help=(
+        "Minimum severity to report (default: medium). Uses the canonical "
+        "W547 7-tier ordering (critical > error == high > warning > medium "
+        "> low > info). Detectors emit high/medium/low today; canonical "
+        "aliases route through severity_rank() for the comparison."
+    ),
 )
 @click.pass_context
-def test_gaps(ctx, files, changed, min_severity):
-    """Map changed symbols to missing test coverage.
+def test_gaps_cmd(ctx, files, changed, min_severity):
+    """Find changed symbols without test-connection or coverage evidence.
 
-    Identifies which changed symbols lack test coverage by checking
-    reverse dependency edges to test files.  Use --changed to analyze
-    the current git diff, or pass specific file paths.
+    Unlike ``test-map`` (which shows existing test topology for a symbol),
+    this command highlights changed symbols without indexed test connections
+    or imported coverage evidence.
+
+    Checks reverse dependency edges to test files and available imported
+    coverage reports; it does not run tests. Static connections are not runtime
+    coverage. Use --changed to analyze the current git diff, or pass specific
+    file paths.
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
@@ -209,21 +269,36 @@ def test_gaps(ctx, files, changed, min_severity):
     # Resolve target files
     target_paths = list(files) if files else []
 
+    _changed_git_err: str | None = None
     if changed:
         root = find_project_root()
-        diff_files = get_changed_files(root)
+        # W805-RRRR: use get_changed_files_status so the --changed path
+        # discloses state/git_error when the helper returns [] (either
+        # genuinely clean tree or git failure).
+        try:
+            diff_files, _changed_git_err = get_changed_files_status(root)
+        except Exception:  # noqa: BLE001
+            diff_files, _changed_git_err = [], GIT_ERROR
         target_paths.extend(diff_files)
 
     if not target_paths:
         if json_mode:
+            _no_files_summary: dict = {
+                "verdict": "No changed files to analyze",
+                "total_gaps": 0,
+            }
+            # W805-RRRR: disclose whether --changed was passed and what
+            # the helper resolved. No-args path keeps the same bare envelope
+            # (no state/git_error) so agents can distinguish the two modes.
+            if changed:
+                _no_files_summary["state"] = "git_error" if _changed_git_err else "no_changed_files"
+                _no_files_summary["git_error"] = _changed_git_err or "no_changed_files"
+                _no_files_summary["partial_success"] = bool(_changed_git_err)
             click.echo(
                 to_json(
                     json_envelope(
                         "test-gaps",
-                        summary={
-                            "verdict": "No changed files to analyze",
-                            "total_gaps": 0,
-                        },
+                        summary=_no_files_summary,
                         high_gaps=[],
                         medium_gaps=[],
                         low_gaps=[],
@@ -238,7 +313,8 @@ def test_gaps(ctx, files, changed, min_severity):
             click.echo("Provide file paths or use --changed to analyze git diff.")
         return
 
-    min_sev_idx = _SEVERITY_ORDER.get(min_severity.lower(), 1)
+    # W1005-followup-C: floor math routed through canonical severity_rank.
+    min_rank = severity_rank(min_severity.lower())
 
     with open_db(readonly=True) as conn:
         # Resolve paths to DB file IDs
@@ -455,12 +531,16 @@ def test_gaps(ctx, files, changed, min_severity):
         low_gaps.sort(key=_gap_sort_key)
         stale_tests.sort(key=lambda s: (s["file"], s["name"]))
 
-        # Apply severity filter — include severities at or above the minimum.
-        # Severity indices: high=0, medium=1, low=2.  A gap is included
-        # when its severity index <= min_sev_idx.
-        filtered_high = high_gaps  # high (0) is always <= any min
-        filtered_medium = medium_gaps if min_sev_idx >= 1 else []
-        filtered_low = low_gaps if min_sev_idx >= 2 else []
+        # Apply severity filter — include severities at or above ``min_rank``
+        # via the canonical ``severity_rank`` (higher = worse). Detectors emit
+        # only {high(4), medium(2), low(1)} via ``_classify_severity`` so the
+        # filter buckets stay 3 even when the user passes a canonical token
+        # outside that set: e.g. ``--severity warning`` (rank 3) keeps
+        # ``high`` (4) and drops ``medium`` (2) / ``low`` (1); ``--severity
+        # critical`` (rank 5) keeps nothing.
+        filtered_high = high_gaps if severity_rank("high") >= min_rank else []
+        filtered_medium = medium_gaps if severity_rank("medium") >= min_rank else []
+        filtered_low = low_gaps if severity_rank("low") >= min_rank else []
         total_gaps = len(filtered_high) + len(filtered_medium) + len(filtered_low)
 
         # Build recommendations

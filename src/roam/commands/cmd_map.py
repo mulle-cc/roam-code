@@ -1,11 +1,23 @@
-"""Show project skeleton with entry points and key symbols."""
+"""Show project skeleton with entry points and key symbols.
 
-import os
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because map outputs are invocation-scoped project-skeleton
+summaries (top PageRank-ranked symbols + entry points grouped by file
+kind / language / role) — not per-location code violations. The
+skeleton describes the architectural surface of the workspace rather
+than defects at source coordinates; SARIF audiences scan for per-
+finding rule_id + region rows. See action.yml _SUPPORTED_SARIF
+allowlist + W1175-RESEARCH propagation plan + W1224-audit memo.
+"""
+
+from __future__ import annotations
+
 from collections import Counter
 
 import click
 
-from roam.commands.resolve import ensure_index
+from roam.capability import roam_capability
+from roam.commands.resolve import detect_entry_points, ensure_index
 from roam.db.connection import open_db
 from roam.db.queries import (
     ALL_FILES,
@@ -37,14 +49,59 @@ def _build_symbol_entry_text(s, *, for_budget: bool = False) -> str:
     return f"{kind}  {s['name']}  {sig}  {location}  {pr}"
 
 
+@roam_capability(
+    name="map",
+    category="architecture",
+    summary="Show project skeleton with entry points and key symbols",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core", "architecture"),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("map")
 @click.option("-n", "count", default=20, help="Number of top symbols to show")
 @click.option("--full", is_flag=True, help="Show all results without truncation")
 @click.option("--budget", type=int, default=None, help="Approximate token limit for output")
+@click.option(
+    "--seed",
+    "seed_path",
+    type=str,
+    default=None,
+    help="restrict the top-symbols list to symbols reachable from this file.",
+)
+@click.option(
+    "--depth",
+    "seed_depth",
+    type=int,
+    default=2,
+    show_default=True,
+    help="BFS hop limit when --seed is given.",
+)
 @click.pass_context
-def map_cmd(ctx, count, full, budget):
-    """Show project skeleton with entry points and key symbols."""
+def map_cmd(ctx, count, full, budget, seed_path, seed_depth):
+    """Show project skeleton with entry points and key symbols.
+
+    Unlike ``describe`` (which generates a prose project overview), this
+    command produces a structured skeleton with directories, entry points,
+    and top symbols by PageRank.
+    """
     json_mode = ctx.obj.get("json") if ctx.obj else False
+    # The CLI normalises ``--budget`` to the global option (see
+    # ``LazyGroup._normalise_global_option_position``) — when a user
+    # writes ``roam map --budget 200``, the value lands in
+    # ``ctx.obj["budget"]`` rather than the command-local ``budget``
+    # parameter. Falling back to the global value keeps both shapes
+    # working and makes the test_map_budget_* tests pass without
+    # forking the parser. v12.12.
+    if budget is None:
+        global_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
+        if global_budget and global_budget > 0:
+            budget = int(global_budget)
     ensure_index()
 
     with open_db(readonly=True) as conn:
@@ -71,58 +128,43 @@ def map_cmd(ctx, count, full, budget):
         dir_items = sorted(dir_counts.items(), key=lambda x: x[1], reverse=True)
 
         # --- Entry points ---
-        entry_names = {
-            "main.py",
-            "__main__.py",
-            "__init__.py",
-            "index.js",
-            "index.ts",
-            "main.go",
-            "main.rs",
-            "app.py",
-            "app.js",
-            "app.ts",
-            "mod.rs",
-            "lib.rs",
-            "setup.py",
-            "manage.py",
-        }
-        entries = [f["path"] for f in files if os.path.basename(f["path"]) in entry_names]
-
-        # Filter barrel files: index files with few own definitions (re-export only)
-        barrel_paths = set()
-        for f in files:
-            bn = os.path.basename(f["path"])
-            if bn.startswith("index.") and f["path"] in entries:
-                own_defs = conn.execute(
-                    "SELECT COUNT(*) FROM symbols WHERE file_id = ? AND kind IN ('function', 'class', 'method')",
-                    (f["id"],),
-                ).fetchone()[0]
-                if own_defs <= 2:
-                    barrel_paths.add(f["path"])
-        entries = [e for e in entries if e not in barrel_paths]
-
-        main_files = conn.execute(
-            "SELECT DISTINCT f.path FROM symbols s JOIN files f ON s.file_id = f.id "
-            "WHERE s.name = 'main' AND s.kind = 'function'",
-        ).fetchall()
-        for r in main_files:
-            if r["path"] not in entries:
-                entries.append(r["path"])
-
-        decorated_files = conn.execute(
-            "SELECT DISTINCT f.path FROM symbols s JOIN files f ON s.file_id = f.id "
-            "WHERE s.kind = 'decorator' AND (s.name LIKE '%route%' OR s.name LIKE '%command%')",
-        ).fetchall()
-        for r in decorated_files:
-            if r["path"] not in entries:
-                entries.append(r["path"])
+        entries = [ep["path"] for ep in detect_entry_points(conn)]
 
         # --- Top symbols by PageRank ---
         # When budget is active, fetch all ranked symbols to allow greedy
         # filling up to the token limit.  Otherwise honour the -n count.
         fetch_limit = count if budget is None else 10_000
         all_ranked = conn.execute(TOP_SYMBOLS_BY_PAGERANK, (fetch_limit,)).fetchall()
+
+        # if a seed file is given, narrow ``all_ranked`` to
+        # symbols reachable from that file within ``seed_depth`` hops.
+        if seed_path:
+            try:
+                import networkx as nx
+
+                from roam.graph.builder import build_symbol_graph
+            except ImportError:
+                seed_path = None  # graph unavailable, fall through
+            if seed_path:
+                seed_norm = seed_path.replace("\\", "/")
+                seed_rows = conn.execute(
+                    "SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id "
+                    "WHERE REPLACE(f.path, '\\', '/') = ? OR REPLACE(f.path, '\\', '/') LIKE ?",
+                    (seed_norm, f"{seed_norm}%"),
+                ).fetchall()
+                seed_ids = [r["id"] for r in seed_rows]
+                if seed_ids:
+                    G = build_symbol_graph(conn)
+                    reach: set[int] = set(seed_ids)
+                    for sid in seed_ids:
+                        if sid not in G:
+                            continue
+                        try:
+                            lengths = nx.single_source_shortest_path_length(G, sid, cutoff=int(seed_depth))
+                            reach.update(lengths.keys())
+                        except nx.NetworkXException:
+                            continue
+                    all_ranked = [r for r in all_ranked if r["id"] in reach]
 
         # ---- Budget-aware symbol selection ----
         if budget is not None:
@@ -174,6 +216,11 @@ def map_cmd(ctx, count, full, budget):
             top = all_ranked
             tokens_used = 0  # not tracked when budget is off
 
+        # Build verdict
+        n_dirs = len(dir_items)
+        deepest = max(dir_items, key=lambda x: x[0].count("/"))[0] if dir_items else "."
+        map_verdict = f"map: {n_dirs} directories, {total_files} files, {sym_count} symbols, deepest: {deepest}"
+
         if json_mode:
             data = {
                 "files": total_files,
@@ -189,12 +236,16 @@ def map_cmd(ctx, count, full, budget):
                         "kind": s["kind"],
                         "signature": s["signature"] or "",
                         "location": loc(s["file_path"], s["line_start"]),
-                        "pagerank": round(s["pagerank"] or 0, 4),
+                        # W-dogfood (W336 sibling): 6-decimal precision
+                        # — 4-decimal zeroed ~72% of nonzero PR values
+                        # on 5K+ symbol graphs (floor ~1.4e-05).
+                        "pagerank": round(s["pagerank"] or 0, 6),
                     }
                     for s in top
                 ],
             }
             summary = {
+                "verdict": map_verdict,
                 "files": total_files,
                 "symbols": sym_count,
                 "edges": edge_count,
@@ -216,6 +267,7 @@ def map_cmd(ctx, count, full, budget):
             return
 
         # --- Text output ---
+        click.echo(f"VERDICT: {map_verdict}\n")
         if budget is not None:
             # Preamble already built above; emit it directly
             click.echo(preamble_text, nl=False)

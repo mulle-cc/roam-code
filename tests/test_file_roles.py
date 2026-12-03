@@ -69,6 +69,21 @@ class TestTier1PathBased:
     def test_samples_dir(self):
         assert classify_file("samples/demo.js") == "examples"
 
+    # Benchmark directories — v12.12.5: convention dirs that should not
+    # pollute "key abstractions" / "entry points" output. Rolling them
+    # under ``examples`` keeps the classification scheme small.
+    def test_benchmarks_dir(self):
+        assert classify_file("benchmarks/agent-eval/runner.py") == "examples"
+
+    def test_benchmark_dir_singular(self):
+        assert classify_file("benchmark/throughput.py") == "examples"
+
+    def test_bench_dir(self):
+        assert classify_file("bench/retrieve/eval.jsonl") == "examples"
+
+    def test_bench_repos_dir(self):
+        assert classify_file("bench-repos/cli/main.go") == "examples"
+
     # Scripts directories
     def test_scripts_dir(self):
         assert classify_file("scripts/deploy.sh") == "scripts"
@@ -92,10 +107,9 @@ class TestTier1PathBased:
 # -----------------------------------------------------------------------
 
 
-class TestTier2FilenameBased:
-    """Tier 2: filename and extension patterns."""
+class TestTier2BuildFilenames:
+    """Tier 2: build tool filename patterns."""
 
-    # Build tool files
     def test_makefile(self):
         assert classify_file("Makefile") == "build"
 
@@ -111,7 +125,10 @@ class TestTier2FilenameBased:
     def test_cmakelists(self):
         assert classify_file("CMakeLists.txt") == "build"
 
-    # Docs filenames
+
+class TestTier2DocsFilenames:
+    """Tier 2: docs filename patterns."""
+
     def test_readme(self):
         assert classify_file("README.md") == "docs"
 
@@ -121,7 +138,10 @@ class TestTier2FilenameBased:
     def test_changelog(self):
         assert classify_file("CHANGELOG.md") == "docs"
 
-    # Config filenames
+
+class TestTier2ConfigFilenames:
+    """Tier 2: config filename and extension patterns."""
+
     def test_gitignore(self):
         assert classify_file(".gitignore") == "config"
 
@@ -134,14 +154,16 @@ class TestTier2FilenameBased:
     def test_cargo_toml(self):
         assert classify_file("Cargo.toml") == "config"
 
-    # Config by extension
     def test_yaml_config(self):
         assert classify_file("settings.yaml") == "config"
 
     def test_ini_config(self):
         assert classify_file("app.ini") == "config"
 
-    # Test filename patterns
+
+class TestTier2TestFilenames:
+    """Tier 2: test filename patterns."""
+
     def test_python_test_prefix(self):
         assert classify_file("test_foo.py") == "test"
 
@@ -166,7 +188,10 @@ class TestTier2FilenameBased:
     def test_conftest(self):
         assert classify_file("conftest.py") == "test"
 
-    # Generated filename patterns
+
+class TestTier2GeneratedFilenames:
+    """Tier 2: generated filename patterns."""
+
     def test_pb_go(self):
         assert classify_file("service.pb.go") == "generated"
 
@@ -182,14 +207,20 @@ class TestTier2FilenameBased:
     def test_generated_ext(self):
         assert classify_file("schema.generated.ts") == "generated"
 
-    # CI filename patterns
+
+class TestTier2CiFilenames:
+    """Tier 2: CI filename patterns."""
+
     def test_travis_yml(self):
         assert classify_file(".travis.yml") == "ci"
 
     def test_gitlab_ci_file(self):
         assert classify_file(".gitlab-ci.yml") == "ci"
 
-    # Data extensions
+
+class TestTier2DataExtensions:
+    """Tier 2: data extension patterns."""
+
     def test_png(self):
         assert classify_file("logo.png") == "data"
 
@@ -199,18 +230,19 @@ class TestTier2FilenameBased:
     def test_wasm(self):
         assert classify_file("module.wasm") == "data"
 
-    # Lock files as config
+
+class TestTier2MiscFilenames:
+    """Tier 2: remaining filename and source fallback patterns."""
+
     def test_lock_file(self):
         assert classify_file("Gemfile.lock") == "config"
 
     def test_package_lock(self):
         assert classify_file("package-lock.json") == "config"
 
-    # Doc extensions
     def test_rst_file(self):
         assert classify_file("guide.rst") == "docs"
 
-    # Source fallback
     def test_plain_python_source(self):
         assert classify_file("src/main.py") == "source"
 

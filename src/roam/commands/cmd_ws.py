@@ -1,13 +1,29 @@
-"""Workspace commands: multi-repo grouping and cross-repo analysis."""
+"""Workspace commands: multi-repo grouping and cross-repo analysis.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because ws is an infrastructure command — its output is
+workspace-management status (multi-repo grouping, member listings,
+cross-repo dependency tracking metadata) and on-disk workspace state,
+not analysis findings with file:line coordinates. SARIF is reserved
+for scanning results inside a single indexed workspace. When
+SARIF-shaped findings are wanted across a workspace, run the
+underlying per-repo SARIF-emitting commands directly; ws itself
+manages the grouping, not the analysis. See ``cmd_index`` for the
+parallel setup/state disclosure pattern (W1180) + action.yml
+_SUPPORTED_SARIF allowlist + W1175-RESEARCH propagation plan +
+W1224-audit memo.
+"""
 
 from __future__ import annotations
 
 import json
 import time
+from collections import Counter
 from pathlib import Path
 
 import click
 
+from roam.capability import roam_capability
 from roam.output.formatter import format_table, json_envelope, to_json
 
 # ---------------------------------------------------------------------------
@@ -15,10 +31,29 @@ from roam.output.formatter import format_table, json_envelope, to_json
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="ws",
+    category="getting-started",
+    summary="Manage multi-repo workspaces with cross-repo dependency tracking",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.group("ws")
 @click.pass_context
-def ws(ctx):
-    """Multi-repo workspace commands."""
+def ws(ctx) -> None:
+    """Manage multi-repo workspaces with cross-repo dependency tracking.
+
+    Unlike single-repo commands (``understand``, ``health``, ``context``), the ws
+    subcommands aggregate across multiple indexed repositories and detect cross-repo
+    API connections.
+    """
     ctx.ensure_object(dict)
 
 
@@ -31,7 +66,7 @@ def ws(ctx):
 @click.argument("repos", nargs=-1, required=True)
 @click.option("--name", default="", help="Workspace name (default: parent dir name)")
 @click.pass_context
-def ws_init(ctx, repos, name):
+def ws_init(ctx, repos: tuple, name: str) -> None:
     """Initialize a workspace from multiple repo directories.
 
     REPOS are paths to git repositories (relative or absolute).
@@ -148,6 +183,7 @@ def ws_init(ctx, repos, name):
                 json_envelope(
                     "ws-init",
                     summary={
+                        "verdict": f"Workspace '{ws_name}' initialized with {len(resolved)} repos",
                         "workspace": ws_name,
                         "repos": len(resolved),
                         "config_path": str(config_path),
@@ -187,6 +223,16 @@ def ws_init(ctx, repos, name):
             click.echo(f"  cd {r['abs_path']} && roam index")
     click.echo()
     click.echo("Run `roam ws resolve` to detect cross-repo API connections.")
+    # Issue #18: roles drive the auto-derivation of `connections`. Spell
+    # this out so users don't edit roles afterwards and end up with
+    # `connections: []` resolving to zero edges.
+    untagged = [r for r in resolved if r["role"] not in ("frontend", "backend")]
+    if untagged:
+        click.echo(
+            "  Tip: tag each repo as `role: frontend` or `role: backend` in "
+            ".roam-workspace.json so `ws resolve` can pair them automatically. "
+            f"Currently untagged: {', '.join(r['name'] for r in untagged[:5])}" + ("..." if len(untagged) > 5 else "")
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -196,11 +242,11 @@ def ws_init(ctx, repos, name):
 
 @ws.command("status")
 @click.pass_context
-def ws_status(ctx):
+def ws_status(ctx) -> None:
     """Show workspace status: repos, index ages, cross-repo edges."""
     json_mode = ctx.obj.get("json") if ctx.obj else False
 
-    ws_root, config = _require_workspace()
+    ws_root, config = _require_workspace(ctx, "ws-status")
 
     from roam.workspace.config import get_repo_paths
     from roam.workspace.db import get_cross_edges, open_workspace_db
@@ -253,133 +299,271 @@ def ws_status(ctx):
 # ---------------------------------------------------------------------------
 
 
-@ws.command("resolve")
-@click.pass_context
-def ws_resolve(ctx):
-    """Detect cross-repo API connections between frontend and backend repos."""
-    json_mode = ctx.obj.get("json") if ctx.obj else False
+def _ws_resolve_register_repos(ws_conn, repo_infos: list[dict]) -> dict[str, int]:
+    """Ensure every repo is registered in the workspace DB; return {name: repo_id}."""
+    from roam.workspace.db import upsert_repo
 
-    ws_root, config = _require_workspace()
+    repo_id_map: dict[str, int] = {}
+    for info in repo_infos:
+        last_indexed = None
+        if info["db_path"].exists():
+            last_indexed = info["db_path"].stat().st_mtime
+        rid = upsert_repo(
+            ws_conn,
+            name=info["name"],
+            path=str(info["path"]),
+            role=info.get("role", ""),
+            db_path=str(info["db_path"]),
+            last_indexed=last_indexed,
+        )
+        repo_id_map[info["name"]] = rid
+    return repo_id_map
 
+
+def _ws_resolve_derive_connections(config: dict, repo_infos: list[dict], json_mode: bool) -> list[dict]:
+    """Return explicit connections, else auto-derive frontend/backend pairs from role tags."""
+    connections = list(config.get("connections", []))
+    if connections:
+        return connections
+
+    fe_repos = [r for r in repo_infos if r.get("role") == "frontend"]
+    be_repos = [r for r in repo_infos if r.get("role") == "backend"]
+    if fe_repos and be_repos:
+        connections = [
+            {"type": "rest-api", "frontend": fe["name"], "backend": be["name"]} for fe in fe_repos for be in be_repos
+        ]
+        if not json_mode:
+            pairs = ", ".join(f"{c['frontend']} -> {c['backend']}" for c in connections)
+            click.echo(
+                f"  Note: connections array empty; auto-derived {len(connections)} pair(s) from role tags: {pairs}",
+                err=True,
+            )
+            click.echo(
+                "  (edit `.roam-workspace.json` to override; re-run `roam ws init` to persist)",
+                err=True,
+            )
+        return connections
+
+    if not json_mode:
+        missing = []
+        if not fe_repos:
+            missing.append("a frontend role")
+        if not be_repos:
+            missing.append("a backend role")
+        click.echo(
+            f"  Warning: connections array is empty and no auto-derivation "
+            f"possible (missing: {', '.join(missing)}). "
+            f"Set `role: frontend` / `role: backend` on repos in "
+            f".roam-workspace.json, then re-run `roam ws init` "
+            f"or add `connections` entries manually.",
+            err=True,
+        )
+    return connections
+
+
+def _ws_resolve_scan_pair(
+    ws_conn,
+    conn_cfg: dict,
+    repo_infos: list[dict],
+    repo_id_map: dict[str, int],
+    json_mode: bool,
+) -> tuple[int, int, list, list]:
+    """Scan one frontend/backend pair; return (fe_call_count, be_route_count, matches, unmatched)."""
     from roam.workspace.api_scanner import (
         build_cross_repo_edges,
+        find_unmatched_calls,
         match_api_endpoints,
         scan_backend_routes,
         scan_frontend_api_calls,
     )
-    from roam.workspace.config import get_repo_paths
-    from roam.workspace.db import (
-        clear_cross_edges,
-        open_workspace_db,
-        upsert_repo,
+
+    if conn_cfg.get("type") != "rest-api":
+        return 0, 0, [], []
+
+    fe_name = conn_cfg.get("frontend", "")
+    be_name = conn_cfg.get("backend", "")
+    fe_info = next((i for i in repo_infos if i["name"] == fe_name), None)
+    be_info = next((i for i in repo_infos if i["name"] == be_name), None)
+    if not fe_info or not be_info:
+        return 0, 0, [], []
+
+    if not json_mode:
+        click.echo(f"Scanning {fe_name} for API calls...", nl=False)
+    fe_calls = scan_frontend_api_calls(fe_info["db_path"], fe_info["path"])
+    if not json_mode:
+        click.echo(f" {len(fe_calls)} found")
+
+    if not json_mode:
+        click.echo(f"Scanning {be_name} for routes...", nl=False)
+    be_routes = scan_backend_routes(be_info["db_path"], be_info["path"])
+    if not json_mode:
+        click.echo(f" {len(be_routes)} found")
+
+    if not json_mode:
+        click.echo("Matching endpoints...", nl=False)
+    matched = match_api_endpoints(fe_calls, be_routes)
+    if not json_mode:
+        click.echo(f" {len(matched)}/{len(fe_calls)} matched")
+
+    if matched:
+        fe_repo_id = repo_id_map.get(fe_name, 0)
+        be_repo_id = repo_id_map.get(be_name, 0)
+        build_cross_repo_edges(ws_conn, fe_repo_id, be_repo_id, matched)
+
+    unmatched = find_unmatched_calls(fe_calls, be_routes, matched)
+    return len(fe_calls), len(be_routes), matched, unmatched
+
+
+def _ws_resolve_run_scans(
+    ws_conn,
+    connections: list[dict],
+    repo_infos: list[dict],
+    repo_id_map: dict[str, int],
+    json_mode: bool,
+) -> tuple[int, int, int, list, list]:
+    """Run scans for every connection; return (fe_calls, be_routes, matched, all_matches, all_unmatched)."""
+    total_fe_calls = 0
+    total_be_routes = 0
+    total_matched = 0
+    all_matches: list = []
+    all_unmatched: list[dict] = []
+    for conn_cfg in connections:
+        fe_n, be_n, matches, unmatched = _ws_resolve_scan_pair(ws_conn, conn_cfg, repo_infos, repo_id_map, json_mode)
+        total_fe_calls += fe_n
+        total_be_routes += be_n
+        total_matched += len(matches)
+        all_matches.extend(matches)
+        all_unmatched.extend(unmatched)
+    return total_fe_calls, total_be_routes, total_matched, all_matches, all_unmatched
+
+
+def _ws_resolve_compute_verdict(
+    total_fe_calls: int, total_matched: int, total_unmatched: int
+) -> tuple[str, str, bool, int, float]:
+    """Return (state, verdict, partial_success, match_pct, match_rate). Pattern 2 + LAW 6."""
+    match_pct = round(100 * total_matched / total_fe_calls) if total_fe_calls else 0
+    match_rate = (total_matched / total_fe_calls) if total_fe_calls else 0.0
+
+    if total_fe_calls == 0:
+        return "no_frontend_calls", "0 frontend calls discovered; nothing to resolve", False, match_pct, match_rate
+    if total_unmatched == 0:
+        return (
+            "ok",
+            f"{total_matched}/{total_fe_calls} frontend URLs match (100%); 0 unmatched",
+            False,
+            match_pct,
+            match_rate,
+        )
+    return (
+        "partial_match",
+        (
+            f"{total_matched} of {total_fe_calls} frontend URLs match "
+            f"({match_pct}%); {total_unmatched} unmatched POTENTIAL 404s"
+        ),
+        True,
+        match_pct,
+        match_rate,
     )
 
-    repo_infos = get_repo_paths(config, ws_root)
 
-    with open_workspace_db(ws_root) as ws_conn:
-        # Clear existing edges before re-resolve
-        clear_cross_edges(ws_conn)
+def _ws_resolve_build_facts(total_fe_calls: int, total_unmatched: int, all_unmatched: list[dict]) -> list[str]:
+    """Build flat, concrete-noun-anchored agent_contract.facts (LAW 4, LAW 10)."""
+    if total_unmatched == 0:
+        return [f"All {total_fe_calls} frontend URLs match a backend route"]
 
-        # Ensure repos are registered
-        repo_id_map = {}
-        for info in repo_infos:
-            last_indexed = None
-            if info["db_path"].exists():
-                last_indexed = info["db_path"].stat().st_mtime
-            rid = upsert_repo(
-                ws_conn,
-                name=info["name"],
-                path=str(info["path"]),
-                role=info.get("role", ""),
-                db_path=str(info["db_path"]),
-                last_indexed=last_indexed,
-            )
-            repo_id_map[info["name"]] = rid
+    facts: list[str] = [f"{total_unmatched} frontend URLs do not match any backend route"]
 
-        total_fe_calls = 0
-        total_be_routes = 0
-        total_matched = 0
-        all_matches = []
+    reason_counts = Counter(u["reason"] for u in all_unmatched)
+    for reason_name, count in sorted(reason_counts.items(), key=lambda x: -x[1])[:3]:
+        facts.append(f"{count} unmatched have reason `{reason_name}`")
 
-        # Process each connection pair
-        for conn_cfg in config.get("connections", []):
-            if conn_cfg.get("type") != "rest-api":
-                continue
+    prefix_counts: Counter[str] = Counter()
+    for u in all_unmatched:
+        url = u["url"]
+        segs = [s for s in url.split("/") if s]
+        if len(segs) >= 2:
+            prefix = "/" + "/".join(segs[:2])
+        elif segs:
+            prefix = "/" + segs[0]
+        else:
+            continue
+        prefix_counts[prefix] += 1
+    top_prefixes = sorted(prefix_counts.items(), key=lambda x: -x[1])
+    if top_prefixes and top_prefixes[0][1] >= 2:
+        p, n = top_prefixes[0]
+        facts.append(f"{n} unmatched URLs share the prefix `{p}/`")
 
-            fe_name = conn_cfg.get("frontend", "")
-            be_name = conn_cfg.get("backend", "")
+    first = all_unmatched[0]
+    facts.append(f"Top unmatched: `{first['url']}` ({first['method'] or '?'})")
+    return facts
 
-            fe_info = next((i for i in repo_infos if i["name"] == fe_name), None)
-            be_info = next((i for i in repo_infos if i["name"] == be_name), None)
 
-            if not fe_info or not be_info:
-                continue
-
-            if not json_mode:
-                click.echo(f"Scanning {fe_name} for API calls...", nl=False)
-
-            fe_calls = scan_frontend_api_calls(fe_info["db_path"], fe_info["path"])
-            total_fe_calls += len(fe_calls)
-            if not json_mode:
-                click.echo(f" {len(fe_calls)} found")
-
-            if not json_mode:
-                click.echo(f"Scanning {be_name} for routes...", nl=False)
-
-            be_routes = scan_backend_routes(be_info["db_path"], be_info["path"])
-            total_be_routes += len(be_routes)
-            if not json_mode:
-                click.echo(f" {len(be_routes)} found")
-
-            if not json_mode:
-                click.echo("Matching endpoints...", nl=False)
-
-            matched = match_api_endpoints(fe_calls, be_routes)
-            total_matched += len(matched)
-            if not json_mode:
-                click.echo(f" {len(matched)}/{len(fe_calls)} matched")
-
-            if matched:
-                fe_repo_id = repo_id_map.get(fe_name, 0)
-                be_repo_id = repo_id_map.get(be_name, 0)
-                build_cross_repo_edges(ws_conn, fe_repo_id, be_repo_id, matched)
-
-            all_matches.extend(matched)
-
-    if json_mode:
-        match_pct = round(100 * total_matched / total_fe_calls) if total_fe_calls else 0
-        click.echo(
-            to_json(
-                json_envelope(
-                    "ws-resolve",
-                    summary={
-                        "frontend_calls": total_fe_calls,
-                        "backend_routes": total_be_routes,
-                        "matched": total_matched,
-                        "match_pct": match_pct,
-                        "verdict": (f"{total_matched}/{total_fe_calls} frontend calls matched ({match_pct}%)"),
-                    },
-                    matches=[
-                        {
-                            "url": m["url_pattern"],
-                            "method": m.get("http_method", ""),
-                            "frontend_file": m["frontend"]["file_path"],
-                            "frontend_symbol": m["frontend"].get("symbol_name", ""),
-                            "backend_file": m["backend"]["file_path"],
-                            "backend_symbol": m["backend"].get("symbol_name", ""),
-                            "score": round(m["score"], 2),
-                        }
-                        for m in all_matches[:50]
-                    ],
-                )
+def _ws_resolve_emit_json(
+    total_fe_calls: int,
+    total_be_routes: int,
+    total_matched: int,
+    total_unmatched: int,
+    match_pct: int,
+    match_rate: float,
+    state: str,
+    partial_success: bool,
+    verdict: str,
+    all_matches: list,
+    all_unmatched: list[dict],
+    facts: list[str],
+    next_commands: list[str],
+) -> None:
+    """Emit the ws-resolve JSON envelope."""
+    click.echo(
+        to_json(
+            json_envelope(
+                "ws-resolve",
+                summary={
+                    "frontend_calls": total_fe_calls,
+                    "backend_routes": total_be_routes,
+                    "matched": total_matched,
+                    "matched_count": total_matched,
+                    "unmatched_count": total_unmatched,
+                    "match_pct": match_pct,
+                    "match_rate": round(match_rate, 4),
+                    "state": state,
+                    "partial_success": partial_success,
+                    "verdict": verdict,
+                },
+                matches=[
+                    {
+                        "url": m["url_pattern"],
+                        "method": m.get("http_method", ""),
+                        "frontend_file": m["frontend"]["file_path"],
+                        "frontend_symbol": m["frontend"].get("symbol_name", ""),
+                        "backend_file": m["backend"]["file_path"],
+                        "backend_symbol": m["backend"].get("symbol_name", ""),
+                        "score": round(m["score"], 2),
+                    }
+                    for m in all_matches[:50]
+                ],
+                unmatched=all_unmatched,
+                agent_contract={
+                    "facts": facts,
+                    "next_commands": next_commands,
+                },
             )
         )
-        return
+    )
 
+
+def _ws_resolve_emit_text(
+    verdict: str,
+    all_matches: list,
+    all_unmatched: list[dict],
+    total_matched: int,
+    total_unmatched: int,
+) -> None:
+    """Render the ws-resolve text output (verdict, edges, top matches, top unmatched)."""
     click.echo()
+    click.echo(f"VERDICT: {verdict}")
     click.echo(f"Cross-repo edges: {total_matched} api_call edges stored")
     if all_matches:
-        # Show top matches
         for m in all_matches[:10]:
             method = m.get("http_method", "?")
             url = m["url_pattern"]
@@ -387,6 +571,73 @@ def ws_resolve(ctx):
             click.echo(f"  {url:35s} {method:6s} -> {be_sym}")
         if len(all_matches) > 10:
             click.echo(f"  (+{len(all_matches) - 10} more)")
+
+    if all_unmatched:
+        click.echo()
+        click.echo(f"Unmatched: {total_unmatched} URLs (potential 404s)")
+        click.echo()
+        click.echo("Top unmatched URLs:")
+        for u in all_unmatched[:10]:
+            method = u["method"] or "?"
+            url = u["url"]
+            fe_file = u["frontend_file"]
+            click.echo(f"  {method:6s} {url:30s} -- {fe_file}")
+        if total_unmatched > 10:
+            click.echo(f"  (+{total_unmatched - 10} more)")
+        click.echo()
+        click.echo("Run `roam --json ws resolve` for full list.")
+
+
+@ws.command("resolve")
+@click.pass_context
+def ws_resolve(ctx) -> None:
+    """Detect cross-repo API connections between frontend and backend repos."""
+    json_mode = ctx.obj.get("json") if ctx.obj else False
+
+    ws_root, config = _require_workspace(ctx, "ws-resolve")
+
+    from roam.workspace.config import get_repo_paths
+    from roam.workspace.db import clear_cross_edges, open_workspace_db
+
+    repo_infos = get_repo_paths(config, ws_root)
+
+    with open_workspace_db(ws_root) as ws_conn:
+        clear_cross_edges(ws_conn)
+        repo_id_map = _ws_resolve_register_repos(ws_conn, repo_infos)
+        connections = _ws_resolve_derive_connections(config, repo_infos, json_mode)
+        total_fe_calls, total_be_routes, total_matched, all_matches, all_unmatched = _ws_resolve_run_scans(
+            ws_conn, connections, repo_infos, repo_id_map, json_mode
+        )
+
+    total_unmatched = len(all_unmatched)
+    state, verdict, partial_success, match_pct, match_rate = _ws_resolve_compute_verdict(
+        total_fe_calls, total_matched, total_unmatched
+    )
+    facts = _ws_resolve_build_facts(total_fe_calls, total_unmatched, all_unmatched)
+    next_commands: list[str] = []
+    if total_unmatched > 0:
+        next_commands.append("roam --json ws resolve   # see the full unmatched list")
+        next_commands.append("roam endpoints --json    # inspect backend route inventory")
+
+    if json_mode:
+        _ws_resolve_emit_json(
+            total_fe_calls,
+            total_be_routes,
+            total_matched,
+            total_unmatched,
+            match_pct,
+            match_rate,
+            state,
+            partial_success,
+            verdict,
+            all_matches,
+            all_unmatched,
+            facts,
+            next_commands,
+        )
+        return
+
+    _ws_resolve_emit_text(verdict, all_matches, all_unmatched, total_matched, total_unmatched)
 
 
 # ---------------------------------------------------------------------------
@@ -396,66 +647,18 @@ def ws_resolve(ctx):
 
 @ws.command("understand")
 @click.pass_context
-def ws_understand(ctx):
+def ws_understand_command(ctx) -> None:
     """Full workspace overview: repos, stats, cross-repo connections."""
-    json_mode = ctx.obj.get("json") if ctx.obj else False
-
-    ws_root, config = _require_workspace()
-
     from roam.workspace.aggregator import aggregate_understand
-    from roam.workspace.config import get_repo_paths
-    from roam.workspace.db import open_workspace_db
 
-    repo_infos = get_repo_paths(config, ws_root)
-
-    with open_workspace_db(ws_root, readonly=True) as ws_conn:
-        data = aggregate_understand(ws_conn, repo_infos)
-
-    if json_mode:
-        click.echo(
-            to_json(
-                json_envelope(
-                    "ws-understand",
-                    summary={
-                        "workspace": config["workspace"],
-                        "repos": len(data["repos"]),
-                        "total_files": data["total_files"],
-                        "total_symbols": data["total_symbols"],
-                        "cross_repo_edges": data["cross_repo_edges"],
-                        "verdict": (
-                            f"{len(data['repos'])} repos, {data['total_files']} files, "
-                            f"{data['total_symbols']} symbols, "
-                            f"{data['cross_repo_edges']} cross-repo edges"
-                        ),
-                    },
-                    **data,
-                )
-            )
-        )
-        return
-
-    click.echo(
-        f"WORKSPACE: {config['workspace']} "
-        f"({len(data['repos'])} repos, {data['total_files']} files, "
-        f"{data['total_symbols']} symbols)"
+    _run_workspace_view_command(
+        ctx,
+        command_name="ws-understand",
+        aggregate_fn=aggregate_understand,
+        aggregate_args=(),
+        summary_builder=_ws_understand_summary,
+        text_renderer=_ws_understand_text,
     )
-    click.echo()
-
-    for repo in data["repos"]:
-        langs = ", ".join(f"{l['language']}" for l in repo.get("languages", [])[:3])
-        click.echo(f"=== {repo['name']} ({langs}) ===")
-        click.echo(f"  {repo['files']} files, {repo['symbols']} symbols, {repo['edges']} edges")
-        if repo.get("key_symbols"):
-            keys = ", ".join(s["name"] for s in repo["key_symbols"][:5])
-            click.echo(f"  Key: {keys}")
-        click.echo()
-
-    if data["cross_repo_connections"]:
-        click.echo(f"=== Cross-Repo Connections ({data['cross_repo_edges']} edges) ===")
-        for conn_info in data["cross_repo_connections"]:
-            click.echo(f"  {conn_info['source_repo']} -> {conn_info['target_repo']} ({conn_info['edge_count']} edges)")
-            for sample in conn_info.get("samples", [])[:3]:
-                click.echo(f"    {sample.get('http_method', ''):6s} {sample.get('url_pattern', '')}")
 
 
 # ---------------------------------------------------------------------------
@@ -465,11 +668,11 @@ def ws_understand(ctx):
 
 @ws.command("health")
 @click.pass_context
-def ws_health(ctx):
+def ws_health(ctx) -> None:
     """Workspace-wide health report."""
     json_mode = ctx.obj.get("json") if ctx.obj else False
 
-    ws_root, config = _require_workspace()
+    ws_root, config = _require_workspace(ctx, "ws-health")
 
     from roam.workspace.aggregator import aggregate_health
     from roam.workspace.config import get_repo_paths
@@ -519,44 +722,136 @@ def ws_health(ctx):
 @ws.command("context")
 @click.argument("symbol")
 @click.pass_context
-def ws_context(ctx, symbol):
+def ws_context_cmd(ctx, symbol: str) -> None:
     """Cross-repo augmented context for a symbol.
 
     Searches all repos in the workspace and shows cross-repo callers/callees.
     """
-    json_mode = ctx.obj.get("json") if ctx.obj else False
-
-    ws_root, config = _require_workspace()
-
     from roam.workspace.aggregator import cross_repo_context
-    from roam.workspace.config import get_repo_paths
-    from roam.workspace.db import open_workspace_db
 
-    repo_infos = get_repo_paths(config, ws_root)
+    _run_workspace_view_command(
+        ctx,
+        command_name="ws-context",
+        aggregate_fn=cross_repo_context,
+        aggregate_args=(symbol,),
+        summary_builder=_ws_context_summary,
+        text_renderer=_ws_context_text,
+    )
 
-    with open_workspace_db(ws_root, readonly=True) as ws_conn:
-        data = cross_repo_context(ws_conn, symbol, repo_infos)
+
+# ---------------------------------------------------------------------------
+# ws trace
+# ---------------------------------------------------------------------------
+
+
+@ws.command("trace")
+@click.argument("source")
+@click.argument("target")
+@click.pass_context
+def ws_trace(ctx, source: str, target: str) -> None:
+    """Trace a path between symbols across repos.
+
+    Shows how SOURCE connects to TARGET, including cross-repo API edges.
+    """
+    from roam.workspace.aggregator import cross_repo_trace
+
+    _run_workspace_view_command(
+        ctx,
+        command_name="ws-trace",
+        aggregate_fn=cross_repo_trace,
+        aggregate_args=(source, target),
+        summary_builder=_ws_trace_summary,
+        text_renderer=_ws_trace_text,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _run_workspace_view_command(
+    ctx,
+    *,
+    command_name: str,
+    aggregate_fn,
+    aggregate_args: tuple,
+    summary_builder,
+    text_renderer,
+) -> None:
+    """Run one readonly workspace view with parameterized output policies."""
+    config, data = _read_consistent_workspace_view(ctx, command_name, aggregate_fn, *aggregate_args)
+    json_mode = bool(ctx.obj and ctx.obj.get("json"))
 
     if json_mode:
-        found_repos = [f["repo"] for f in data["found_in"]]
         click.echo(
             to_json(
                 json_envelope(
-                    "ws-context",
-                    summary={
-                        "symbol": symbol,
-                        "found_in_repos": found_repos,
-                        "cross_repo_edges": len(data["cross_repo_edges"]),
-                        "verdict": (
-                            f"Found in {len(found_repos)} repo(s), {len(data['cross_repo_edges'])} cross-repo edges"
-                        ),
-                    },
+                    command_name,
+                    summary=summary_builder(config, data, *aggregate_args),
                     **data,
                 )
             )
         )
         return
 
+    text_renderer(config, data, *aggregate_args)
+
+
+def _ws_understand_summary(config: dict, data: dict) -> dict:
+    repo_count = len(data["repos"])
+    return {
+        "workspace": config["workspace"],
+        "repos": repo_count,
+        "total_files": data["total_files"],
+        "total_symbols": data["total_symbols"],
+        "cross_repo_edges": data["cross_repo_edges"],
+        "verdict": (
+            f"{repo_count} repos, {data['total_files']} files, "
+            f"{data['total_symbols']} symbols, {data['cross_repo_edges']} cross-repo edges"
+        ),
+    }
+
+
+def _ws_understand_text(config: dict, data: dict) -> None:
+    click.echo(
+        f"WORKSPACE: {config['workspace']} "
+        f"({len(data['repos'])} repos, {data['total_files']} files, "
+        f"{data['total_symbols']} symbols)"
+    )
+    click.echo()
+
+    for repo in data["repos"]:
+        langs = ", ".join(f"{language['language']}" for language in repo.get("languages", [])[:3])
+        click.echo(f"=== {repo['name']} ({langs}) ===")
+        click.echo(f"  {repo['files']} files, {repo['symbols']} symbols, {repo['edges']} edges")
+        if repo.get("key_symbols"):
+            keys = ", ".join(symbol["name"] for symbol in repo["key_symbols"][:5])
+            click.echo(f"  Key: {keys}")
+        click.echo()
+
+    if data["cross_repo_connections"]:
+        click.echo(f"=== Cross-Repo Connections ({data['cross_repo_edges']} edges) ===")
+        for connection in data["cross_repo_connections"]:
+            click.echo(
+                f"  {connection['source_repo']} -> {connection['target_repo']} ({connection['edge_count']} edges)"
+            )
+            for sample in connection.get("samples", [])[:3]:
+                click.echo(f"    {sample.get('http_method', ''):6s} {sample.get('url_pattern', '')}")
+
+
+def _ws_context_summary(_config: dict, data: dict, symbol: str) -> dict:
+    found_repos = [found["repo"] for found in data["found_in"]]
+    edge_count = len(data["cross_repo_edges"])
+    return {
+        "symbol": symbol,
+        "found_in_repos": found_repos,
+        "cross_repo_edges": edge_count,
+        "verdict": f"Found in {len(found_repos)} repo(s), {edge_count} cross-repo edges",
+    }
+
+
+def _ws_context_text(_config: dict, data: dict, symbol: str) -> None:
     if not data["found_in"]:
         click.echo(f"Symbol '{symbol}' not found in any workspace repo.")
         return
@@ -569,12 +864,12 @@ def ws_context(ctx, symbol):
             click.echo(f"  {entry['signature']}")
         if entry["callers"]:
             click.echo("  Callers:")
-            for c in entry["callers"][:5]:
-                click.echo(f"    {c['name']}  {c['file']}:{c.get('line', '?')}")
+            for caller in entry["callers"][:5]:
+                click.echo(f"    {caller['name']}  {caller['file']}:{caller.get('line', '?')}")
         if entry["callees"]:
             click.echo("  Callees:")
-            for c in entry["callees"][:5]:
-                click.echo(f"    {c['name']}  {c['file']}:{c.get('line', '?')}")
+            for callee in entry["callees"][:5]:
+                click.echo(f"    {callee['name']}  {callee['file']}:{callee.get('line', '?')}")
         click.echo()
 
     if data["cross_repo_edges"]:
@@ -587,93 +882,106 @@ def ws_context(ctx, symbol):
             )
 
 
-# ---------------------------------------------------------------------------
-# ws trace
-# ---------------------------------------------------------------------------
+def _ws_trace_summary(_config: dict, data: dict, source: str, target: str) -> dict:
+    return {
+        "source": source,
+        "target": target,
+        "bridge_edges": len(data["bridge_edges"]),
+        "same_repo": data["same_repo"],
+        "verdict": data["verdict"],
+    }
 
 
-@ws.command("trace")
-@click.argument("source")
-@click.argument("target")
-@click.pass_context
-def ws_trace(ctx, source, target):
-    """Trace a path between symbols across repos.
+def _ws_trace_text(_config: dict, data: dict, source: str, target: str) -> None:
+    click.echo(f"VERDICT: {data['verdict']}")
+    click.echo()
 
-    Shows how SOURCE connects to TARGET, including cross-repo API edges.
-    """
-    json_mode = ctx.obj.get("json") if ctx.obj else False
+    if data["source"]["locations"]:
+        click.echo(f"Source: {source}")
+        for location in data["source"]["locations"][:3]:
+            click.echo(f"  [{location['repo']}] {location['kind']} {location['name']}  {location['file']}")
 
-    ws_root, config = _require_workspace()
+    if data["target"]["locations"]:
+        click.echo(f"Target: {target}")
+        for location in data["target"]["locations"][:3]:
+            click.echo(f"  [{location['repo']}] {location['kind']} {location['name']}  {location['file']}")
 
-    from roam.workspace.aggregator import cross_repo_trace
+    if data["bridge_edges"]:
+        click.echo()
+        click.echo("Cross-repo bridges:")
+        for bridge in data["bridge_edges"]:
+            click.echo(
+                f"  {bridge['source_repo']} -> {bridge['target_repo']}  "
+                f"{bridge.get('http_method', '')} {bridge.get('url_pattern', '')}  "
+                f"({bridge['kind']})"
+            )
+
+
+def _read_consistent_workspace_view(ctx, command_name: str, aggregate_fn, *aggregate_args):
+    """Run a workspace aggregator through the shared readonly setup."""
+    ws_root, config = _require_workspace(ctx, command_name)
+
     from roam.workspace.config import get_repo_paths
     from roam.workspace.db import open_workspace_db
 
     repo_infos = get_repo_paths(config, ws_root)
 
     with open_workspace_db(ws_root, readonly=True) as ws_conn:
-        data = cross_repo_trace(ws_conn, source, target, repo_infos)
+        data = aggregate_fn(ws_conn, *aggregate_args, repo_infos)
 
-    if json_mode:
-        click.echo(
-            to_json(
-                json_envelope(
-                    "ws-trace",
-                    summary={
-                        "source": source,
-                        "target": target,
-                        "bridge_edges": len(data["bridge_edges"]),
-                        "same_repo": data["same_repo"],
-                        "verdict": data["verdict"],
-                    },
-                    **data,
-                )
-            )
-        )
-        return
-
-    click.echo(f"VERDICT: {data['verdict']}")
-    click.echo()
-
-    if data["source"]["locations"]:
-        click.echo(f"Source: {source}")
-        for loc in data["source"]["locations"][:3]:
-            click.echo(f"  [{loc['repo']}] {loc['kind']} {loc['name']}  {loc['file']}")
-
-    if data["target"]["locations"]:
-        click.echo(f"Target: {target}")
-        for loc in data["target"]["locations"][:3]:
-            click.echo(f"  [{loc['repo']}] {loc['kind']} {loc['name']}  {loc['file']}")
-
-    if data["bridge_edges"]:
-        click.echo()
-        click.echo("Cross-repo bridges:")
-        for b in data["bridge_edges"]:
-            click.echo(
-                f"  {b['source_repo']} -> {b['target_repo']}  "
-                f"{b.get('http_method', '')} {b.get('url_pattern', '')}  "
-                f"({b['kind']})"
-            )
+    return config, data
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+def _require_workspace(ctx=None, command_name: str = "ws"):
+    """Find and load workspace config, or emit a Pattern-1 envelope and exit.
 
-
-def _require_workspace():
-    """Find and load workspace config, or exit with error.
-
-    Returns (ws_root, config).
+    Returns (ws_root, config). When no workspace exists, emits a canonical
+    Pattern-1A failure envelope (CLAUDE.md "Pattern-1 family — (A) Hang on
+    missing prerequisite") so JSON consumers get a structured
+    ``state: not_initialized`` + ``isError: true`` + ``next_command``
+    response instead of plaintext stderr + exit 1. Text consumers continue
+    to see a one-line VERDICT + Next command line.
     """
     from roam.workspace.config import find_workspace_root, load_workspace_config
 
     ws_root = find_workspace_root()
     if ws_root is None:
-        click.echo(
-            "No workspace found. Run `roam ws init <repo1> <repo2> ...` first.",
-            err=True,
+        json_mode = bool(ctx and ctx.obj and ctx.obj.get("json"))
+        verdict = "No workspace initialized — run `roam ws init <repo1> <repo2> ...`"
+        envelope = json_envelope(
+            command_name,
+            summary={
+                "verdict": verdict,
+                "level": "warning",
+                "partial_success": False,
+                "state": "not_initialized",
+            },
+            status="index_not_built",
+            isError=True,
+            error_code="WORKSPACE_NOT_INITIALIZED",
+            error="No .roam-workspace.json found in cwd or any parent directory",
+            hint="Run `roam ws init <repo1> <repo2> ...` from the directory that contains the repos",
+            next_command="roam ws init <repo1> <repo2>",
+            agent_contract={
+                "facts": [
+                    "no .roam-workspace.json found in cwd or any parent directories",
+                    "ws subcommands cannot run until a workspace is initialized",
+                ],
+                "next_commands": [
+                    "roam ws init <repo1> <repo2>",
+                    "# then re-run the ws subcommand",
+                ],
+            },
         )
+        if json_mode:
+            click.echo(to_json(envelope))
+        else:
+            click.echo(f"VERDICT: {verdict}", err=True)
+            click.echo(
+                "Hint:         No .roam-workspace.json found in cwd or any parent directory",
+                err=True,
+            )
+            click.echo("Next command: roam ws init <repo1> <repo2>", err=True)
         raise SystemExit(1)
 
     config = load_workspace_config(ws_root)
@@ -689,7 +997,7 @@ def _detect_role(repo_path: Path) -> str:
             deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
             if any(k in deps for k in ("vue", "react", "angular", "svelte", "next", "nuxt")):
                 return "frontend"
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
             pass
 
     # Check for common backend indicators
@@ -734,8 +1042,10 @@ def _get_repo_stat(info: dict) -> dict:
         result["symbols"] = conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
         result["indexed"] = True
         result["index_age_s"] = int(time.time() - db_path.stat().st_mtime)
-    except Exception:
-        pass
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_ws:index_stats", _exc)
     finally:
         conn.close()
 

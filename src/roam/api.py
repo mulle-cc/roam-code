@@ -14,8 +14,9 @@ from typing import Iterator
 
 from click.testing import CliRunner
 
-from roam.db.connection import find_project_root, open_db
 from roam.exit_codes import EXIT_GATE_FAILURE
+
+from .db.connection import find_project_root, open_db
 
 
 class RoamAPIError(RuntimeError):
@@ -225,8 +226,8 @@ class RoamClient:
             allow_gate_failure=allow_gate_failure,
         )
 
-    def context(self, symbol: str, *, depth: int = 2) -> dict:
-        return self.run("context", symbol, "--depth", str(depth))
+    def context(self, symbol: str) -> dict:
+        return self.run("context", symbol)
 
     def metrics(self, target: str) -> dict:
         return self.run("metrics", target)

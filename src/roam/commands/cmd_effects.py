@@ -1,17 +1,74 @@
-"""Show direct + transitive side effects of symbols."""
+"""Show direct + transitive side effects of symbols.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because effects outputs are invocation-scoped side-effect
+classification rollups (per-symbol io_read / io_write / mutation /
+process / none labels) — not per-location code violations. See
+action.yml _SUPPORTED_SARIF allowlist + W1175-RESEARCH propagation
+plan + W1224-audit memo.
+"""
 
 from __future__ import annotations
 
+import sqlite3
+
 import click
 
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index
 from roam.db.connection import open_db
 from roam.output.formatter import abbrev_kind, json_envelope, to_json
 
 
+def _count_symbol_effects(conn) -> int:
+    try:
+        return conn.execute("SELECT COUNT(*) FROM symbol_effects").fetchone()[0]
+    except sqlite3.OperationalError as exc:
+        if "no such table: symbol_effects" not in str(exc).lower():
+            raise
+        return 0
+
+
+def _symbol_payload_preserving_effect_source(row, effect_rows, file_path):
+    payload = {
+        "name": row["name"],
+        "qualified_name": row["qualified_name"],
+        "kind": row["kind"],
+        "file": file_path,
+        "line": row["line_start"],
+        "direct_effects": [],
+        "transitive_effects": [],
+    }
+    for effect_row in effect_rows:
+        bucket = "direct_effects" if effect_row["source"] == "direct" else "transitive_effects"
+        payload[bucket].append(effect_row["effect_type"])
+    return payload
+
+
+@roam_capability(
+    name="effects",
+    category="architecture",
+    summary="Show what functions DO — side-effect classification",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core", "architecture"),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("effects")
 @click.argument("target", required=False, default=None)
-@click.option("--file", "file_path", default=None, help="Show effects per function in a file.")
+@click.option("--path", "file_path", default=None, help="Show effects per function in a file path.")
+@click.option(
+    "--file",
+    "file_path",
+    default=None,
+    hidden=True,
+    help="Deprecated alias for --path. Retained for backward compatibility.",
+)
 @click.option("--type", "effect_type", default=None, help="Filter by effect type (e.g. writes_db, network).")
 @click.option("--transitive/--direct-only", default=True, help="Include transitive effects (default: yes).")
 @click.pass_context
@@ -22,21 +79,27 @@ def effects(ctx, target, file_path, effect_type, transitive):
     I/O, filesystem access, global mutation, etc.) and shows both direct
     and transitive effects through the call graph.
 
+    Unlike ``impact`` (which shows graph-level dependents that break when a
+    symbol changes), this command classifies the runtime behaviour of each
+    function.
+
     \b
     Examples:
       roam effects create_user       # effects of a specific function
-      roam effects --file src/api.py  # effects per function in a file
+      roam effects --path src/api.py  # effects per function in a file
       roam effects --type writes_db   # all functions that write to DB
+      roam effects --transitive login_user
+
+    See also ``impact`` (graph-level break-radius), ``trace`` (call-path
+    walk through the graph), and ``taint`` (source-to-sink reachability
+    for security).
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     ensure_index()
 
     with open_db(readonly=True) as conn:
         # Check if effects table has data
-        try:
-            count = conn.execute("SELECT COUNT(*) FROM symbol_effects").fetchone()[0]
-        except Exception:
-            count = 0
+        count = _count_symbol_effects(conn)
 
         if count == 0:
             if json_mode:
@@ -114,8 +177,9 @@ def _show_symbol_effects(ctx, conn, target, transitive, json_mode):
         (sym_id,),
     ).fetchall()
 
-    direct = [e for e in effects if e["source"] == "direct"]
-    inherited = [e for e in effects if e["source"] == "transitive"]
+    symbol_payload = _symbol_payload_preserving_effect_source(row, effects, row["path"])
+    direct = symbol_payload["direct_effects"]
+    inherited = symbol_payload["transitive_effects"]
 
     loc = f"{row['path']}:{row['line_start']}" if row["line_start"] else row["path"]
     kind = abbrev_kind(row["kind"])
@@ -130,17 +194,7 @@ def _show_symbol_effects(ctx, conn, target, transitive, json_mode):
                         "symbols_with_effects": 1,
                         "total_effects": len(effects),
                     },
-                    symbols=[
-                        {
-                            "name": row["name"],
-                            "qualified_name": row["qualified_name"],
-                            "kind": row["kind"],
-                            "file": row["path"],
-                            "line": row["line_start"],
-                            "direct_effects": [e["effect_type"] for e in direct],
-                            "transitive_effects": [e["effect_type"] for e in inherited],
-                        }
-                    ],
+                    symbols=[symbol_payload],
                 )
             )
         )
@@ -152,14 +206,14 @@ def _show_symbol_effects(ctx, conn, target, transitive, json_mode):
 
     if direct:
         click.echo("DIRECT EFFECTS:")
-        for e in direct:
-            click.echo(f"  {e['effect_type']}")
+        for effect_type in direct:
+            click.echo(f"  {effect_type}")
         click.echo()
 
     if inherited:
         click.echo("TRANSITIVE EFFECTS (inherited from callees):")
-        for e in inherited:
-            click.echo(f"  {e['effect_type']}")
+        for effect_type in inherited:
+            click.echo(f"  {effect_type}")
         click.echo()
 
     if not effects:
@@ -209,26 +263,15 @@ def _show_file_effects(ctx, conn, file_path, transitive, json_mode):
         (file_id,),
     ).fetchall()
 
-    # Group by symbol
-    symbols: dict[int, dict] = {}
+    rows_by_symbol: dict[int, list] = {}
     for r in rows:
-        sid = r["id"]
-        if sid not in symbols:
-            symbols[sid] = {
-                "name": r["name"],
-                "qualified_name": r["qualified_name"],
-                "kind": r["kind"],
-                "line": r["line_start"],
-                "direct_effects": [],
-                "transitive_effects": [],
-            }
-        if r["source"] == "direct":
-            symbols[sid]["direct_effects"].append(r["effect_type"])
-        else:
-            symbols[sid]["transitive_effects"].append(r["effect_type"])
+        rows_by_symbol.setdefault(r["id"], []).append(r)
 
     total_effects = len(rows)
-    sym_list = list(symbols.values())
+    sym_list = [
+        _symbol_payload_preserving_effect_source(effect_rows[0], effect_rows, actual_path)
+        for effect_rows in rows_by_symbol.values()
+    ]
 
     if json_mode:
         click.echo(
@@ -241,7 +284,7 @@ def _show_file_effects(ctx, conn, file_path, transitive, json_mode):
                         "total_effects": total_effects,
                     },
                     file=actual_path,
-                    symbols=[{**s, "file": actual_path} for s in sym_list],
+                    symbols=sym_list,
                 )
             )
         )

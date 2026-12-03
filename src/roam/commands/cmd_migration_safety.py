@@ -33,6 +33,14 @@ Detection categories:
 
 All detections read the raw PHP source; no PHP parsing is performed —
 purely line-based regex analysis.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because migration-safety findings are heuristic confidence labels
+(high/medium/low) on per-location migration patterns — informational only,
+not CI-gating verdicts. Unlike cmd_delete_check (CI exit 5 on BREAK-RISK
+via W1192), migration-safety is designed for dashboards + post-hoc audits.
+Confidence labels are not actionable security/quality gates. See action.yml
+_SUPPORTED_SARIF allowlist + W1192 audit memo.
 """
 
 from __future__ import annotations
@@ -43,8 +51,11 @@ from pathlib import Path
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index
 from roam.db.connection import find_project_root, open_db
+from roam.output._severity import severity_rank
+from roam.output.confidence import confidence_level_rank
 from roam.output.formatter import json_envelope, to_json
 
 # ---------------------------------------------------------------------------
@@ -148,6 +159,14 @@ def _read_source(abs_path: Path) -> list[str]:
         return []
 
 
+# Per-line CODE-only (opens, closes) of {/} for a line list: shared
+# implementation (php_source_scan) so per-detector copies can't drift.
+# Migrations are the classic home of heredoc SQL (DB::statement(<<<SQL ...));
+# the shared scanner survives heredoc bodies with unpaired apostrophes that
+# poisoned a quote-aware scanner into string state.
+from roam.commands.php_source_scan import code_brace_deltas as _code_brace_deltas
+
+
 def _extract_up_block(lines: list[str]) -> tuple[int, int]:
     """Find the line range of the up() method body.
 
@@ -161,12 +180,20 @@ def _extract_up_block(lines: list[str]) -> tuple[int, int]:
       first '{' after the declaration (which may be on the same line or the
       next).  We record 'entered' once depth goes positive, then we stop
       when depth returns to 0.
+
+    Brace counting is string/comment-aware (see :func:`_code_brace_deltas`)
+    so a ``{``/``}`` inside a comment or string can't prematurely close the
+    detected up() block and hide unsafe operations that follow it.
     """
     up_start = 0
     brace_depth = 0
     in_up = False
     entered_body = False  # True once we've seen the opening { of the method
     up_end = 0
+
+    # Code-only per-line brace deltas (index-aligned with ``lines``), so
+    # non-code braces in comments/strings don't drift the depth walk.
+    deltas = _code_brace_deltas(lines)
 
     for i, line in enumerate(lines, start=1):
         if not in_up:
@@ -175,8 +202,7 @@ def _extract_up_block(lines: list[str]) -> tuple[int, int]:
                 up_start = i
 
         if in_up:
-            opens = line.count("{")
-            closes = line.count("}")
+            opens, closes = deltas[i - 1]
             brace_depth += opens - closes
 
             if not entered_body and opens > 0:
@@ -208,16 +234,24 @@ def _check_schema_create(lines: list[str], up_start: int, up_end: int) -> list[d
 
         abs_line = up_start + rel_i  # 1-indexed
 
-        # Look backwards within the up() block for a hasTable guard.
-        # We look up to 30 lines back (covers wrapping if/function calls).
+        # Look at a wider window for guards: 30 lines back AND 30 lines
+        # forward. The forward direction is needed for the try/catch
+        # idempotency pattern where the catch branch with `already exists`
+        # follows the create() call.
         context_start = max(0, rel_i - 30)
-        context_snippet = "".join(up_lines[context_start : rel_i + 1])
+        context_end = min(len(up_lines), rel_i + 30)
+        context_snippet = "".join(up_lines[context_start:context_end])
 
         if _RE_HAS_TABLE.search(context_snippet):
             continue  # guarded — OK
+        # E4 — recognised Laravel multi-tenant idempotency idiom.
+        if _has_try_catch_idempotency(context_snippet):
+            continue
 
-        # Extract table name for better messaging
-        table_name = _extract_arg(line)
+        # E4 — anchor table-name extraction after the literal `create(`
+        # so chained Schema::connection('X')->create('Y', ...) reports Y
+        # (the table) rather than X (the connection arg).
+        table_name = _extract_arg(line, after_token="create(")
 
         findings.append(
             {
@@ -252,7 +286,9 @@ def _check_schema_drop(lines: list[str], up_start: int, up_end: int) -> list[dic
             continue
 
         abs_line = up_start + rel_i
-        table_name = _extract_arg(line)
+        # E4 — anchor after `drop(` so chained Schema::connection(X)->drop(Y)
+        # reports Y, not the connection arg.
+        table_name = _extract_arg(line, after_token="drop(")
 
         findings.append(
             {
@@ -476,15 +512,41 @@ def _check_missing_down(lines: list[str]) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-def _extract_arg(line: str) -> str:
+def _extract_arg(line: str, *, after_token: str | None = None) -> str:
     """Extract the first string argument from a PHP call on this line.
 
-    Handles single and double quotes.  Returns empty string if not found.
+    Handles single and double quotes. Returns empty string if not found. when ``after_token`` is supplied, only consider
+    quoted strings that appear *after* that substring on the line. This
+    is the canonical fix for the chained form
+    ``Schema::connection('payroll')->create('payroll_entity_report_presets', ...)``
+    where the bare regex would otherwise grab ``'payroll'`` (the
+    connection name) and report the wrong table.
     """
-    m = re.search(r"""['"]([\w.${}/_-]+)['"]""", line)
+    haystack = line
+    if after_token:
+        idx = line.find(after_token)
+        if idx != -1:
+            haystack = line[idx + len(after_token) :]
+    m = re.search(r"""['"]([\w.${}/_-]+)['"]""", haystack)
     if m:
         return m.group(1)
     return ""
+
+
+# try/catch with `already exists` (or PostgreSQL SQLSTATE
+# 42P07 / MySQL 1050) is the standard Laravel multi-tenant idempotency
+# pattern when re-running a tenant migration. Treat it as a guard.
+_RE_TRY_CATCH_IDEMPOTENT = re.compile(
+    r"\btry\b.*?\bcatch\b.*?(?:already\s+exists|errorInfo|42P07|1050|getCode\s*\(\s*\)\s*==?\s*['\"]?(?:42P07|1050))",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _has_try_catch_idempotency(snippet: str) -> bool:
+    """Return True if the snippet wraps a schema op in try/catch with an
+    'already exists' branch — a recognised idempotency idiom.
+    """
+    return bool(_RE_TRY_CATCH_IDEMPOTENT.search(snippet))
 
 
 # ---------------------------------------------------------------------------
@@ -562,11 +624,11 @@ def analyze_migration_safety(conn, limit: int = 50, include_archive: bool = Fals
         file_findings = _analyze_file(abs_path, rel_path)
         findings.extend(file_findings)
 
-    # Sort: high → medium → low, then by file path, then by line number
-    _conf_order = {"high": 0, "medium": 1, "low": 2}
+    # Sort: high → medium → low, then by file path, then by line number.
+    # W596: canonical confidence-LEVEL rank — negate for high-first sort.
     findings.sort(
         key=lambda f: (
-            _conf_order.get(f["confidence"], 9),
+            -confidence_level_rank(f["confidence"], fallback=-1),
             f["file"],
             f["line"],
         )
@@ -580,14 +642,44 @@ def analyze_migration_safety(conn, limit: int = 50, include_archive: bool = Fals
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="migration-safety",
+    category="reports",
+    summary="Check migration files for non-idempotent (unsafe if run twice) operations",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("migration-safety")
 @click.option("--limit", "-n", default=50, help="Max findings to show")
 @click.option(
     "--confidence",
     "confidence_filter",
     default=None,
-    type=click.Choice(["high", "medium", "low"], case_sensitive=False),
-    help="Filter by confidence level",
+    # W1005-followup-D: widened from 3-tier {high, medium, low} to the W547
+    # canonical 7-tier so agents can pass any of {critical, error, high,
+    # warning, medium, low, info} and have the floor compared via
+    # ``severity_rank()`` from ``roam.output._severity``. The detector emits
+    # only {high, medium, low} (the CVSS 3-tier) but the Choice accepts the
+    # full canonical vocabulary so canonical-aware agents can pass any tier.
+    # Semantic change: equality → floor (pre-fix kept findings with EXACTLY
+    # that confidence; post-fix keeps findings AT OR ABOVE that rank).
+    type=click.Choice(
+        ["critical", "error", "high", "warning", "medium", "low", "info"],
+        case_sensitive=False,
+    ),
+    help=(
+        "Minimum confidence floor. Uses the canonical W547 7-tier ordering "
+        "(critical > error == high > warning > medium > low > info). Detector "
+        "emits high/medium/low today; canonical aliases rank via the same "
+        "severity_rank() comparator."
+    ),
 )
 @click.option(
     "--include-archive",
@@ -602,8 +694,10 @@ def migration_safety_cmd(ctx, limit, confidence_filter, include_archive):
 
     Scans all PHP migration files in the indexed project and reports
     operations that will fail or corrupt data if executed more than once.
-    This matters for projects with dual migration tables (e.g. Laravel +
-    Forge) where migrations can be unexpectedly re-run.
+    Unlike ``missing-index`` (which finds queries on unindexed columns) and
+    ``n1`` (which detects ORM lazy-load N+1 patterns), this command analyzes
+    Laravel migration files for non-idempotent DDL operations that would fail
+    if run twice.
 
     \b
     Detects:
@@ -627,9 +721,13 @@ def migration_safety_cmd(ctx, limit, confidence_filter, include_archive):
     with open_db(readonly=True) as conn:
         findings = analyze_migration_safety(conn, limit=limit * 3, include_archive=include_archive)
 
-    # Apply confidence filter
+    # Apply confidence filter — W1005-followup-D: equality → floor via
+    # canonical severity_rank(). Detector emits {high, medium, low}; the
+    # Click Choice accepts the full W547 7-tier. Floor keeps a finding when
+    # ``severity_rank(f.confidence) >= severity_rank(confidence_filter)``.
     if confidence_filter:
-        findings = [f for f in findings if f["confidence"] == confidence_filter]
+        _floor_rank = severity_rank(confidence_filter)
+        findings = [f for f in findings if severity_rank(f["confidence"]) >= _floor_rank]
 
     # Re-apply limit after filter
     truncated = len(findings) > limit

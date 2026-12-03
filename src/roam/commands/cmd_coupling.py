@@ -1,13 +1,33 @@
-"""Show temporal coupling: files that change together."""
+"""Show temporal coupling: files that change together.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because coupling outputs are invocation-scoped temporal
+co-change rankings — not per-location violations. Multi-file expansion
+would distort SARIF semantics. See action.yml _SUPPORTED_SARIF
+allowlist + W1175-RESEARCH Bucket B propagation plan + W1148 audit
+memo.
+"""
+
+from __future__ import annotations
 
 import math
+import sqlite3
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.changed_files import get_changed_files, resolve_changed_to_db
 from roam.commands.resolve import ensure_index
 from roam.db.connection import find_project_root, open_db
+from roam.graph.coupling_patterns import classify_pair
 from roam.output.formatter import format_table, json_envelope, to_json
+
+# Expected co-change pattern classifier (locale siblings / doc-hub cousins).
+# Lives in roam.graph.coupling_patterns — shared with dark_matter's additive
+# expected_pattern annotation. The re-export keeps the historical private
+# name importable (tests and downstream callers use `_classify_pair`).
+_classify_pair = classify_pair
+
 
 # ---------------------------------------------------------------------------
 # Surprise score: Jaccard similarity against hypergraph patterns
@@ -122,14 +142,35 @@ def _against_mode(conn, change_fids, file_map, min_strength, min_cochanges):
     missing = []
     included = []
 
+    # Bulk-fetch every co-change row touching any fid in file_map. The
+    # old per-fid SELECT was N+1 in len(file_map). One batched query
+    # returns the same rows; we group by which fid in file_map each row
+    # touches and walk per-path in Python.
+    all_fids = list({fid for fid in file_map.values() if fid is not None})
+    partners_by_fid: dict[int, list] = {fid: [] for fid in all_fids}
+    if all_fids:
+        from roam.db.connection import batched_in
+
+        rows = batched_in(
+            conn,
+            "SELECT file_id_a, file_id_b, cochange_count "
+            "FROM git_cochange "
+            "WHERE file_id_a IN ({ph}) OR file_id_b IN ({ph})",
+            all_fids,
+        )
+        in_map = set(all_fids)
+        for r in rows:
+            # A row might match either side (or both). Attach to every
+            # in-map fid the row touches so per-fid iteration below sees
+            # the same set of partners as the old per-fid query.
+            a, b = r["file_id_a"], r["file_id_b"]
+            if a in in_map:
+                partners_by_fid.setdefault(a, []).append(r)
+            if b in in_map and b != a:
+                partners_by_fid.setdefault(b, []).append(r)
+
     for path, fid in file_map.items():
-        # Get co-change partners
-        partners = conn.execute(
-            """SELECT file_id_a, file_id_b, cochange_count
-               FROM git_cochange
-               WHERE file_id_a = ? OR file_id_b = ?""",
-            (fid, fid),
-        ).fetchall()
+        partners = partners_by_fid.get(fid, ())
 
         for p in partners:
             partner_fid = p["file_id_b"] if p["file_id_a"] == fid else p["file_id_a"]
@@ -178,8 +219,33 @@ def _against_mode(conn, change_fids, file_map, min_strength, min_cochanges):
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="coupling",
+    category="architecture",
+    summary="Show temporal coupling: file pairs that change together",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core", "architecture"),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command()
-@click.option("-n", "count", default=20, help="Number of pairs to show")
+@click.option(
+    "-n",
+    "count",
+    default=None,
+    type=int,
+    help=(
+        "Number of pairs to show. Default auto-scales by project size: "
+        "20 for small projects (<200 files), 50 for mid-size (200-1000), "
+        "100 for large (1000+). Round 4 / T: the old fixed default-20 hid "
+        "active areas in larger projects."
+    ),
+)
 @click.option("--staged", is_flag=True, help="Check coupling for staged changes")
 @click.option(
     "--against",
@@ -205,13 +271,33 @@ def _against_mode(conn, change_fids, file_map, min_strength, min_cochanges):
 def coupling(ctx, count, staged, commit_range, min_strength, min_cochanges):
     """Show temporal coupling: file pairs that change together.
 
+    Unlike ``fn-coupling`` (which tracks symbol-level co-change) and
+    ``dark-matter`` (which finds hidden coupling), this command measures
+    file-level temporal coupling from git history.
+
     Default: show top co-change pairs.
     With --staged or --against: show missing co-change partners for your changes.
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
+    token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
     ensure_index()
 
     with open_db(readonly=True) as conn:
+        # Round 4 / T: auto-scale the default limit by project size so
+        # active areas in 1000+ file repos surface in the default
+        # output. Explicit -n always wins.
+        if count is None:
+            try:
+                file_count = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] or 0
+            except sqlite3.Error:
+                file_count = 0
+            if file_count >= 1000:
+                count = 100
+            elif file_count >= 200:
+                count = 50
+            else:
+                count = 20
+
         # --- Against/staged mode ---
         if staged or commit_range:
             root = find_project_root()
@@ -223,7 +309,12 @@ def coupling(ctx, count, staged, commit_range, min_strength, min_cochanges):
                         to_json(
                             json_envelope(
                                 "coupling",
-                                summary={"error": f"No changes for {label}"},
+                                budget=token_budget,
+                                summary={
+                                    "verdict": f"No changes for {label} — nothing to score",
+                                    "error": f"No changes for {label}",
+                                    "state": "no_changes",
+                                },
                             )
                         )
                     )
@@ -238,7 +329,11 @@ def coupling(ctx, count, staged, commit_range, min_strength, min_cochanges):
                         to_json(
                             json_envelope(
                                 "coupling",
-                                summary={"error": "Changed files not in index"},
+                                budget=token_budget,
+                                summary={
+                                    "verdict": "Changed files not found in index — run 'roam init' first",
+                                    "error": "Changed files not in index",
+                                },
                             )
                         )
                     )
@@ -255,15 +350,30 @@ def coupling(ctx, count, staged, commit_range, min_strength, min_cochanges):
                 min_cochanges,
             )
             surprise, best_pattern, similarity = _compute_surprise(conn, change_fids)
+            from roam.index.git_stats import explain_missing_history
+
+            # With no indexed commits there are no partners to miss, so a
+            # "complete changeset" would be a check that never ran.
+            no_history = explain_missing_history(conn, root)
 
             if json_mode:
+                _against_verdict = "incomplete changeset" if missing else "complete changeset"
+                against_summary: dict = {
+                    "verdict": _against_verdict,
+                    "change_set": len(file_map),
+                    "missing": len(missing),
+                    "surprise_score": surprise,
+                }
+                if no_history:
+                    against_summary.update(
+                        verdict=f"changeset not checked: {no_history['message']}",
+                        history_state=no_history["state"],
+                        partial_success=True,
+                    )
                 envelope = json_envelope(
                     "coupling",
-                    summary={
-                        "change_set": len(file_map),
-                        "missing": len(missing),
-                        "surprise_score": surprise,
-                    },
+                    budget=token_budget,
+                    summary=against_summary,
                     mode="against",
                     change_set=sorted(file_map.keys()),
                     surprise_score=surprise,
@@ -276,6 +386,10 @@ def coupling(ctx, count, staged, commit_range, min_strength, min_cochanges):
                 return
 
             label = commit_range or "staged"
+            if no_history:
+                click.echo(f"VERDICT: changeset not checked: {no_history['message']}")
+                return
+            click.echo(f"VERDICT: {len(missing)} missing co-change partner(s)\n")
             click.echo(f"=== Coupling Check ({label}, {len(file_map)} files) ===\n")
             click.echo(f"Surprise score: {surprise:.0%}{'  (unfamiliar combination!)' if surprise > 0.7 else ''}")
             click.echo()
@@ -338,24 +452,41 @@ def coupling(ctx, count, staged, commit_range, min_strength, min_cochanges):
         ).fetchall()
 
         if not rows:
+            from roam.index.git_stats import explain_missing_history
+
+            missing = explain_missing_history(conn, find_project_root())
+            summary: dict = {"verdict": "no significant coupling", "pairs": 0}
+            if missing:
+                # No commits were indexed, so "no coupling" is not a finding.
+                summary = {
+                    "verdict": f"no co-change data: {missing['message']}",
+                    "pairs": 0,
+                    "history_state": missing["state"],
+                    "partial_success": True,
+                }
             if json_mode:
                 click.echo(
                     to_json(
                         json_envelope(
                             "coupling",
-                            summary={"pairs": 0},
+                            budget=token_budget,
+                            summary=summary,
                             pairs=[],
                         )
                     )
                 )
             else:
-                click.echo("No co-change data available. Run `roam index` on a git repository.")
+                click.echo(f"VERDICT: {summary['verdict']}\n")
+                if not missing:
+                    click.echo("No two files changed together in the indexed commits.")
             return
 
-        # Check which pairs have structural connections (file_edges)
+        # Check which pairs have structural connections (file_edges). Any link
+        # counts, as in ``roam dark-matter``: one imported symbol is still code
+        # that ties the two files, so the pair is not hidden coupling.
         file_edge_set = set()
         fe_rows = conn.execute(
-            "SELECT source_file_id, target_file_id FROM file_edges WHERE symbol_count >= 2"
+            "SELECT source_file_id, target_file_id FROM file_edges WHERE symbol_count >= 1"
         ).fetchall()
         for fe in fe_rows:
             file_edge_set.add((fe["source_file_id"], fe["target_file_id"]))
@@ -374,6 +505,7 @@ def coupling(ctx, count, staged, commit_range, min_strength, min_cochanges):
         total_commits = max((total_commits_row[0] if total_commits_row else 1), 1)
 
         table_rows = []
+        pair_patterns: list[str] = []
         for r in rows:
             path_a = r["path_a"]
             path_b = r["path_b"]
@@ -381,10 +513,14 @@ def coupling(ctx, count, staged, commit_range, min_strength, min_cochanges):
             fid_a = path_to_id.get(path_a)
             fid_b = path_to_id.get(path_b)
 
+            pattern = _classify_pair(path_a, path_b)
+            pair_patterns.append(pattern)
             has_edge = ""
             if fid_a and fid_b:
                 if (fid_a, fid_b) in file_edge_set:
                     has_edge = "yes"
+                elif pattern:
+                    has_edge = "EXPECTED"
                 else:
                     has_edge = "HIDDEN"
 
@@ -399,7 +535,7 @@ def coupling(ctx, count, staged, commit_range, min_strength, min_cochanges):
 
         if json_mode:
             pairs = []
-            for r in rows:
+            for idx, r in enumerate(rows):
                 pa, pb = r["path_a"], r["path_b"]
                 fid_a, fid_b = path_to_id.get(pa), path_to_id.get(pb)
                 has_struct = bool(fid_a and fid_b and (fid_a, fid_b) in file_edge_set)
@@ -422,6 +558,7 @@ def coupling(ctx, count, staged, commit_range, min_strength, min_cochanges):
                     npmi_val = round(_npmi(p_ab, p_a, p_b), 3)
                 else:
                     npmi_val = None
+                pattern = pair_patterns[idx] if idx < len(pair_patterns) else _classify_pair(pa, pb)
                 pairs.append(
                     {
                         "file_a": pa,
@@ -431,19 +568,46 @@ def coupling(ctx, count, staged, commit_range, min_strength, min_cochanges):
                         "lift": lift_val,
                         "npmi": npmi_val,
                         "has_structural_edge": has_struct,
+                        "expected_pattern": pattern or None,
                     }
                 )
-            hidden_pairs = sum(1 for p in pairs if not p["has_structural_edge"])
+            hidden_pairs = sum(1 for p in pairs if not p["has_structural_edge"] and not p["expected_pattern"])
+            expected_pairs = sum(1 for p in pairs if p["expected_pattern"])
+            if pairs:
+                top = pairs[0]
+                a_base = top["file_a"].replace("\\", "/").rsplit("/", 1)[-1]
+                b_base = top["file_b"].replace("\\", "/").rsplit("/", 1)[-1]
+                strength_str = f" ({int(top['strength'] * 100)}%)" if top["strength"] else ""
+                verdict = f"{len(pairs)} coupled pairs, strongest: {a_base}+{b_base}{strength_str}"
+            else:
+                verdict = "no significant coupling"
             click.echo(
                 to_json(
                     json_envelope(
                         "coupling",
-                        summary={"pairs": len(pairs), "hidden_coupling": hidden_pairs},
+                        budget=token_budget,
+                        summary={
+                            "verdict": verdict,
+                            "pairs": len(pairs),
+                            "hidden_coupling": hidden_pairs,
+                            "expected_coupling": expected_pairs,
+                        },
                         pairs=pairs,
                     )
                 )
             )
             return
+
+        # Build verdict for text output
+        if table_rows:
+            top_row = table_rows[0]
+            a_base = rows[0]["path_a"].replace("\\", "/").rsplit("/", 1)[-1]
+            b_base = rows[0]["path_b"].replace("\\", "/").rsplit("/", 1)[-1]
+            strength_label = f" ({top_row[1]})" if top_row[1] else ""
+            verdict_txt = f"{len(table_rows)} coupled pairs, strongest: {a_base}+{b_base}{strength_label}"
+        else:
+            verdict_txt = "no significant coupling"
+        click.echo(f"VERDICT: {verdict_txt}\n")
 
         click.echo("=== Temporal coupling (co-change frequency) ===")
         click.echo(
@@ -454,9 +618,14 @@ def coupling(ctx, count, staged, commit_range, min_strength, min_cochanges):
         )
 
         hidden_count = sum(1 for r in table_rows if r[2] == "HIDDEN")
+        expected_count = sum(1 for r in table_rows if r[2] == "EXPECTED")
         total_pairs = len(table_rows)
         if hidden_count:
             pct = hidden_count * 100 / total_pairs if total_pairs else 0
             click.echo(
                 f"\n{hidden_count}/{total_pairs} pairs ({pct:.0f}%) have NO import edge but co-change frequently (hidden coupling)."
+            )
+        if expected_count:
+            click.echo(
+                f"{expected_count}/{total_pairs} pairs labelled EXPECTED (locale siblings or doc-hub cousins) — not architectural coupling."
             )

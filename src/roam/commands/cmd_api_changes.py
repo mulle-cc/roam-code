@@ -2,6 +2,23 @@
 
 Extends the basic ``breaking`` command with full API surface comparison:
 visibility changes, type changes, optional param additions, and severity levels.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because api-changes outputs are invocation-scoped API-surface
+delta summaries — not per-location violations. See action.yml
+_SUPPORTED_SARIF allowlist + W1175-RESEARCH Bucket B propagation plan
++ W1148 audit memo.
+
+Severity vocabulary (W1005-followup-F). The EMIT vocabulary is the SemVer
+3-tier ``{breaking, warning, info}`` -- semantically a contract-change
+tier, NOT a CVSS-style finding severity. Per Pattern 3a (cross-command
+metric divergence), the ``--severity`` Click.Choice also accepts the
+W547 canonical 7-token vocab (``critical / error / high / warning /
+medium / low / info``) so canonical-aware agents pass any of those
+without hitting a click usage error. Canonical tokens project onto the
+SemVer tier order via :data:`_CANONICAL_TO_SEMVER` before the filter
+rank lookup; emit-side strings stay SemVer for back-compat with
+downstream consumers reading ``change["severity"]``.
 """
 
 from __future__ import annotations
@@ -14,6 +31,20 @@ from pathlib import Path
 
 import click
 
+from roam.capability import roam_capability
+from roam.commands.changed_files import (
+    GitComparisonError,
+    GitlinkPath,
+)
+from roam.commands.changed_files import (
+    git_changed_files_against_ref as _git_changed_files,
+)
+from roam.commands.changed_files import (
+    git_show_at_ref as _git_show,
+)
+from roam.commands.changed_files import (
+    parse_source_with_grammar as _parse_source_bytes,
+)
 from roam.commands.resolve import ensure_index
 from roam.db.connection import find_project_root, open_db
 from roam.output.formatter import (
@@ -31,7 +62,61 @@ SEVERITY_BREAKING = "breaking"
 SEVERITY_WARNING = "warning"
 SEVERITY_INFO = "info"
 
+# SemVer tier order (lower numeric = worse). Polarity is opposite to
+# :func:`roam.output._severity.severity_rank` (higher = worse), so we
+# keep this LOCAL table for the ``<= min_severity`` floor comparator
+# below. The shape stays SemVer-3-tier because that's the emit
+# vocabulary and the back-compat contract for downstream consumers.
 _SEVERITY_ORDER = {SEVERITY_BREAKING: 0, SEVERITY_WARNING: 1, SEVERITY_INFO: 2}
+
+# Pattern 3a alias map (W1005-followup-F): canonical W547 severity tokens
+# projected onto the SemVer 3-tier {breaking, warning, info}. Lets a
+# canonical-aware agent pass ``--severity high`` (or ``critical``,
+# ``error``, ``medium``, ``low``, ``note``) without hitting a click
+# usage error. Projection rationale:
+#
+# * ``critical`` / ``error`` / ``high`` -> ``breaking`` -- the W547 tiers
+#   that gate CI by default (SARIF level=error or rank>=4) map onto the
+#   SemVer "breaking change" tier (REMOVED / SIGNATURE_CHANGED /
+#   VISIBILITY_REDUCED).
+# * ``warning`` -- identity (both vocabs use the same word; W547
+#   ``warning`` ranks 3, the canonical mid-tier, which lines up with
+#   the SemVer ``warning`` tier for RENAMED / TYPE_CHANGED).
+# * ``medium`` -- W547 mid-tier (rank 2) below ``warning``. The
+#   SemVer 3-tier has no slot between warning and info, so we project
+#   ``medium`` -> ``warning`` (the wider of the two adjacent slots —
+#   monotone, the lookup never demotes a tier).
+# * ``info`` / ``low`` / ``note`` -- the W547 floor tier maps onto the
+#   SemVer ``info`` tier (ADDED / PARAM_ADDED_OPTIONAL / DEPRECATED).
+#
+# This is a one-way projection: emit strings stay SemVer, only INPUT
+# parsing is widened. See module docstring for the Pattern 3a rationale.
+_CANONICAL_TO_SEMVER: dict[str, str] = {
+    "critical": SEVERITY_BREAKING,
+    "error": SEVERITY_BREAKING,
+    "high": SEVERITY_BREAKING,
+    "warning": SEVERITY_WARNING,
+    "medium": SEVERITY_WARNING,
+    "info": SEVERITY_INFO,
+    "low": SEVERITY_INFO,
+    "note": SEVERITY_INFO,
+}
+
+
+def _project_severity_input(severity: str) -> str:
+    """Project a ``--severity`` input token onto the SemVer 3-tier vocab.
+
+    Accepts SemVer tokens (``breaking`` / ``warning`` / ``info``) as
+    identity AND the W547 canonical 7-token vocab via
+    :data:`_CANONICAL_TO_SEMVER`. Case-insensitive. Unknown labels
+    collapse to ``warning`` (the default floor) so a typo never
+    accidentally hides every change.
+    """
+    key = severity.strip().lower()
+    if key in _SEVERITY_ORDER:
+        return key
+    return _CANONICAL_TO_SEMVER.get(key, SEVERITY_WARNING)
+
 
 # Change categories and their default severities
 _CHANGE_CATEGORIES = {
@@ -48,44 +133,13 @@ _CHANGE_CATEGORIES = {
 
 # ---------------------------------------------------------------------------
 # Git helpers
+#
+# ``_git_changed_files`` / ``_git_show`` are hoisted to
+# ``roam.commands.changed_files`` so the api-changes, breaking, and
+# semantic-diff commands share one implementation (W-vibe-check DRY).
+# Imported above; aliased to keep the original private names for back-compat
+# with downstream importers (notably ``cmd_attest``).
 # ---------------------------------------------------------------------------
-
-
-def _git_changed_files(root: Path, ref: str) -> list[str]:
-    """Return files changed between *ref* and the working tree (indexed state)."""
-    cmd = ["git", "diff", "--name-only", ref]
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if result.returncode != 0:
-            return []
-        return [p.replace("\\", "/") for p in result.stdout.strip().splitlines() if p.strip()]
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return []
-
-
-def _git_show(root: Path, ref: str, filepath: str) -> bytes | None:
-    """Return the content of *filepath* at *ref*, or None if it didn't exist."""
-    cmd = ["git", "show", f"{ref}:{filepath}"]
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(root),
-            capture_output=True,
-            timeout=10,
-        )
-        if result.returncode != 0:
-            return None
-        return result.stdout
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return None
 
 
 def _git_default_branch(root: Path) -> str:
@@ -100,35 +154,20 @@ def _git_default_branch(root: Path) -> str:
             )
             if result.returncode == 0:
                 return branch
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            pass
+        except (FileNotFoundError, subprocess.TimeoutExpired) as _exc:
+            # A probe failure falls through to the HEAD~1 fallback base —
+            # surface lineage so an unexpected comparison base has a cause.
+            from roam.observability import log_swallowed
+
+            log_swallowed(f"cmd_api_changes:git_default_branch:{branch}", _exc)
     return "HEAD~1"
 
 
 # ---------------------------------------------------------------------------
-# Parsing helpers
+# Parsing helpers — ``_parse_source_bytes`` is hoisted to
+# ``roam.commands.changed_files.parse_source_with_grammar`` and imported above
+# under its original private name for back-compat.
 # ---------------------------------------------------------------------------
-
-
-def _parse_source_bytes(source: bytes, language: str):
-    """Parse *source* bytes with tree-sitter for the given language."""
-    from roam.index.parser import GRAMMAR_ALIASES
-
-    grammar = GRAMMAR_ALIASES.get(language, language)
-
-    try:
-        from tree_sitter_language_pack import get_parser
-
-        parser = get_parser(grammar)
-    except Exception:
-        return None, None, None
-
-    try:
-        tree = parser.parse(source)
-    except Exception:
-        return None, None, None
-
-    return tree, source, language
 
 
 def _extract_symbols_from_source(source: bytes, file_path: str) -> list[dict]:
@@ -318,6 +357,89 @@ _API_KINDS = {
 }
 
 
+def _compare_shared_symbol_api(
+    file_path: str,
+    old_sym: dict,
+    new_sym: dict,
+) -> list[dict]:
+    """Compare API changes for a symbol present in old and new exports."""
+    changes: list[dict] = []
+
+    # Signature changes (for API-relevant kinds)
+    if old_sym["kind"] in _API_KINDS:
+        old_sig = _sig_normalise(old_sym.get("signature"))
+        new_sig = _sig_normalise(new_sym.get("signature"))
+
+        if old_sig and new_sig and old_sig != new_sig:
+            # Determine if it is a breaking signature change or just optional param
+            old_params = _extract_params_with_defaults(old_sig)
+            new_params = _extract_params_with_defaults(new_sig)
+
+            old_names = [p[0] for p in old_params]
+            new_names = [p[0] for p in new_params]
+
+            # Check if only new optional params were added
+            if (
+                len(new_params) > len(old_params)
+                and new_names[: len(old_names)] == old_names
+                and all(has_def for _, has_def in new_params[len(old_params) :])
+            ):
+                # Non-breaking: only added optional params
+                added_param_names = [p[0] for p in new_params[len(old_params) :]]
+                changes.append(
+                    _make_change(
+                        category="PARAM_ADDED_OPTIONAL",
+                        sym=new_sym,
+                        file_path=file_path,
+                        old_sig=old_sym.get("signature"),
+                        new_sig=new_sym.get("signature"),
+                        description=f"Added optional param(s): {', '.join(added_param_names)}",
+                    )
+                )
+            else:
+                # Check for return type changes
+                old_ret = _extract_return_type(old_sig)
+                new_ret = _extract_return_type(new_sig)
+                if old_ret and new_ret and old_ret != new_ret and old_names == new_names:
+                    changes.append(
+                        _make_change(
+                            category="TYPE_CHANGED",
+                            sym=new_sym,
+                            file_path=file_path,
+                            old_sig=old_sym.get("signature"),
+                            new_sig=new_sym.get("signature"),
+                            description=f"Return type: {old_ret} -> {new_ret}",
+                        )
+                    )
+                else:
+                    # General signature change (breaking)
+                    changes.append(
+                        _make_change(
+                            category="SIGNATURE_CHANGED",
+                            sym=new_sym,
+                            file_path=file_path,
+                            old_sig=old_sym.get("signature"),
+                            new_sig=new_sym.get("signature"),
+                            description="Signature changed",
+                        )
+                    )
+
+    # Deprecation detection
+    if not _is_deprecated(old_sym) and _is_deprecated(new_sym):
+        changes.append(
+            _make_change(
+                category="DEPRECATED",
+                sym=new_sym,
+                file_path=file_path,
+                old_sig=old_sym.get("signature"),
+                new_sig=new_sym.get("signature"),
+                description="Symbol marked as deprecated",
+            )
+        )
+
+    return changes
+
+
 def _compare_file_api(
     file_path: str,
     old_symbols: list[dict],
@@ -347,78 +469,7 @@ def _compare_file_api(
     for k in old_keys & new_keys:
         old_sym = old_by_key[k]
         new_sym = new_by_key[k]
-
-        # Signature changes (for API-relevant kinds)
-        if old_sym["kind"] in _API_KINDS:
-            old_sig = _sig_normalise(old_sym.get("signature"))
-            new_sig = _sig_normalise(new_sym.get("signature"))
-
-            if old_sig and new_sig and old_sig != new_sig:
-                # Determine if it is a breaking signature change or just optional param
-                old_params = _extract_params_with_defaults(old_sig)
-                new_params = _extract_params_with_defaults(new_sig)
-
-                old_names = [p[0] for p in old_params]
-                new_names = [p[0] for p in new_params]
-
-                # Check if only new optional params were added
-                if (
-                    len(new_params) > len(old_params)
-                    and new_names[: len(old_names)] == old_names
-                    and all(has_def for _, has_def in new_params[len(old_params) :])
-                ):
-                    # Non-breaking: only added optional params
-                    added_param_names = [p[0] for p in new_params[len(old_params) :]]
-                    changes.append(
-                        _make_change(
-                            category="PARAM_ADDED_OPTIONAL",
-                            sym=new_sym,
-                            file_path=file_path,
-                            old_sig=old_sym.get("signature"),
-                            new_sig=new_sym.get("signature"),
-                            description=f"Added optional param(s): {', '.join(added_param_names)}",
-                        )
-                    )
-                else:
-                    # Check for return type changes
-                    old_ret = _extract_return_type(old_sig)
-                    new_ret = _extract_return_type(new_sig)
-                    if old_ret and new_ret and old_ret != new_ret and old_names == new_names:
-                        changes.append(
-                            _make_change(
-                                category="TYPE_CHANGED",
-                                sym=new_sym,
-                                file_path=file_path,
-                                old_sig=old_sym.get("signature"),
-                                new_sig=new_sym.get("signature"),
-                                description=f"Return type: {old_ret} -> {new_ret}",
-                            )
-                        )
-                    else:
-                        # General signature change (breaking)
-                        changes.append(
-                            _make_change(
-                                category="SIGNATURE_CHANGED",
-                                sym=new_sym,
-                                file_path=file_path,
-                                old_sig=old_sym.get("signature"),
-                                new_sig=new_sym.get("signature"),
-                                description="Signature changed",
-                            )
-                        )
-
-        # Deprecation detection
-        if not _is_deprecated(old_sym) and _is_deprecated(new_sym):
-            changes.append(
-                _make_change(
-                    category="DEPRECATED",
-                    sym=new_sym,
-                    file_path=file_path,
-                    old_sig=old_sym.get("signature"),
-                    new_sig=new_sym.get("signature"),
-                    description="Symbol marked as deprecated",
-                )
-            )
+        changes.extend(_compare_shared_symbol_api(file_path, old_sym, new_sym))
 
     # 2. Missing keys: symbol was in old but not in new exported set
     missing_keys = old_keys - new_keys
@@ -606,6 +657,20 @@ def _format_change_text(change: dict) -> str:
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="api-changes",
+    category="workflow",
+    summary="Detect breaking and non-breaking API changes vs a git ref",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("api-changes")
 @click.option(
     "--base",
@@ -614,28 +679,64 @@ def _format_change_text(change: dict) -> str:
 )
 @click.option(
     "--severity",
-    type=click.Choice(["breaking", "warning", "info"], case_sensitive=False),
+    type=click.Choice(
+        # SemVer 3-tier (emit vocab) + W547 canonical 7-tier (input only,
+        # projected via _CANONICAL_TO_SEMVER). Pattern 3a alias widening
+        # per W1005-followup-F -- agents fluent in canonical severity
+        # tokens can pass any of them without hitting click usage error 2.
+        [
+            "breaking",
+            "warning",
+            "info",
+            "critical",
+            "error",
+            "high",
+            "medium",
+            "low",
+            "note",
+        ],
+        case_sensitive=False,
+    ),
     default="warning",
-    help="Minimum severity to report (default: warning).",
+    help=(
+        "Minimum severity to report (default: warning). Accepts SemVer "
+        "tokens {breaking, warning, info} OR W547 canonical tokens "
+        "{critical, error, high, warning, medium, low, info, note} -- "
+        "canonical tokens project onto the SemVer tier order."
+    ),
 )
-@click.option(
-    "--changed",
-    "changed_only",
-    is_flag=True,
-    help="Only analyze files changed in git diff.",
-)
+# ``--changed`` was removed on 2026-08-06. It promised "Only analyze files
+# changed in git diff", but no code path ever read it AND that narrowing is
+# already unconditional: the body's only file source is
+# ``_git_changed_files(root, base)`` (``git diff --name-only <base>``), so the
+# command has never analysed anything else. The flag could therefore only ever
+# be a no-op, or -- if re-scoped to the uncommitted diff -- SILENTLY SHRINK a
+# gate that callers run with ``--severity breaking``. Rejecting it loudly beats
+# both.
 @click.pass_context
-def api_changes(ctx, base, severity, changed_only):
+def api_changes_cmd(ctx, base, severity):
     """Detect breaking and non-breaking API changes vs a git ref.
 
-    Compares the current exported API surface against BASE (default: HEAD~1)
-    and reports removed symbols, changed signatures, visibility reductions,
-    type changes, renames, added symbols, and optional param additions.
+    Unlike ``breaking`` (which flags removed and renamed exports) and
+    ``semantic-diff`` (which compares all symbols including private), this
+    command classifies exported API changes into severity levels
+    (BREAKING/WARNING/INFO) with rename detection and visibility tracking.
+    Use --severity=breaking to see only breaking changes, or --severity=info
+    to see all changes including additions.
 
-    Severity levels: breaking > warning > info.
-    Use --severity=info to see all changes including additions.
-    Use --severity=breaking to see only breaking changes.
+    ``--severity`` accepts both the SemVer 3-tier ``{breaking, warning,
+    info}`` (emit vocab) and the W547 canonical 7-token vocab
+    ``{critical, error, high, warning, medium, low, info, note}`` --
+    canonical tokens project onto the SemVer tier order
+    (``critical/error/high -> breaking``, ``medium -> warning``,
+    ``low/note -> info``). Emit-side ``severity`` field stays SemVer
+    for back-compat with downstream consumers.
+
+    Scope is always ``git diff --name-only <base>`` — there is no wider or
+    narrower mode.
     """
+    if base == "":
+        raise click.BadParameter("Git ref cannot be empty", param_hint="--base")
     json_mode = ctx.obj.get("json") if ctx.obj else False
     token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
     ensure_index()
@@ -645,10 +746,42 @@ def api_changes(ctx, base, severity, changed_only):
     if base is None:
         base = _git_default_branch(root)
 
-    min_severity = _SEVERITY_ORDER.get(severity.lower(), 1)
+    # Pattern 3a alias map (W1005-followup-F): canonical W547 tokens
+    # project onto the SemVer 3-tier order before the floor lookup.
+    min_severity = _SEVERITY_ORDER[_project_severity_input(severity)]
+
+    def emit_git_failure(exc):
+        verdict = f"comparison could not run vs {base}: {exc.kind}"
+        if json_mode:
+            click.echo(
+                to_json(
+                    json_envelope(
+                        "api-changes",
+                        summary={
+                            "breaking_count": None,
+                            "warning_count": None,
+                            "info_count": None,
+                            "verdict": verdict,
+                            "state": exc.kind,
+                            "git_error": exc.kind,
+                            "git_error_detail": exc.detail,
+                            "partial_success": True,
+                        },
+                        base_ref=base,
+                        changes=[],
+                    )
+                )
+            )
+        else:
+            click.echo(f"VERDICT: {verdict}")
+            click.echo(exc.detail)
 
     # 1. Find changed files
-    changed = _git_changed_files(root, base)
+    try:
+        changed = _git_changed_files(root, base)
+    except GitComparisonError as exc:
+        emit_git_failure(exc)
+        return
     if not changed:
         verdict = f"No changed files vs {base}."
         if json_mode:
@@ -674,42 +807,51 @@ def api_changes(ctx, base, severity, changed_only):
 
     # 2. Collect all changes across files
     all_changes: list[dict] = []
+    skipped = []
 
-    with open_db(readonly=True) as conn:
-        for fpath in changed:
-            # Get old file content from the ref
-            old_source = _git_show(root, base, fpath)
-            if old_source is None:
-                # File is new — extract new symbols as ADDED
-                new_symbols = _get_current_symbols(conn, fpath)
-                for sym in _exported_only(new_symbols):
-                    all_changes.append(
-                        _make_change(
-                            category="ADDED",
-                            sym=sym,
-                            file_path=fpath,
-                            old_sig=None,
-                            new_sig=sym.get("signature"),
-                            description=f"New public {sym['kind']} (new file)",
+    try:
+        with open_db(readonly=True) as conn:
+            for fpath in changed:
+                # Get old file content from the ref
+                try:
+                    old_source = _git_show(root, base, fpath, strict=True)
+                except GitlinkPath:
+                    skipped.append({"file": fpath, "reason": "gitlink"})
+                    continue
+                if old_source is None:
+                    # File is new — extract new symbols as ADDED
+                    new_symbols = _get_current_symbols(conn, fpath)
+                    for sym in _exported_only(new_symbols):
+                        all_changes.append(
+                            _make_change(
+                                category="ADDED",
+                                sym=sym,
+                                file_path=fpath,
+                                old_sig=None,
+                                new_sig=sym.get("signature"),
+                                description=f"New public {sym['kind']} (new file)",
+                            )
                         )
-                    )
-                continue
+                    continue
 
-            old_symbols = _extract_symbols_from_source(old_source, fpath)
-            if not old_symbols:
-                continue
+                old_symbols = _extract_symbols_from_source(old_source, fpath)
+                if not old_symbols:
+                    continue
 
-            # Get current symbols: prefer DB, fall back to file parse
-            new_symbols = _get_current_symbols(conn, fpath)
-            if not new_symbols:
-                # File might have been deleted
-                current_path = root / fpath
-                if current_path.exists():
-                    current_source = current_path.read_bytes()
-                    new_symbols = _extract_symbols_from_source(current_source, fpath)
+                # Get current symbols: prefer DB, fall back to file parse
+                new_symbols = _get_current_symbols(conn, fpath)
+                if not new_symbols:
+                    # File might have been deleted
+                    current_path = root / fpath
+                    if current_path.exists():
+                        current_source = current_path.read_bytes()
+                        new_symbols = _extract_symbols_from_source(current_source, fpath)
 
-            file_changes = _compare_file_api(fpath, old_symbols, new_symbols)
-            all_changes.extend(file_changes)
+                file_changes = _compare_file_api(fpath, old_symbols, new_symbols)
+                all_changes.extend(file_changes)
+    except GitComparisonError as exc:
+        emit_git_failure(exc)
+        return
 
     # 3. Filter by severity
     filtered = [c for c in all_changes if _SEVERITY_ORDER[c["severity"]] <= min_severity]
@@ -744,6 +886,9 @@ def api_changes(ctx, base, severity, changed_only):
     else:
         verdict = f"No API changes vs {base}."
 
+    if skipped:
+        verdict += f" ({len(skipped)} submodule path(s) skipped)"
+
     if json_mode:
         click.echo(
             to_json(
@@ -751,6 +896,7 @@ def api_changes(ctx, base, severity, changed_only):
                     "api-changes",
                     summary={
                         "verdict": verdict,
+                        **({"partial_success": True} if skipped else {}),
                         "breaking_count": breaking_count,
                         "warning_count": warning_count,
                         "info_count": info_count,
@@ -759,6 +905,7 @@ def api_changes(ctx, base, severity, changed_only):
                     budget=token_budget,
                     base_ref=base,
                     changes=filtered,
+                    **({"files_not_analyzed": skipped} if skipped else {}),
                 )
             )
         )
@@ -767,6 +914,8 @@ def api_changes(ctx, base, severity, changed_only):
     # --- Text output ---
     click.echo(f"VERDICT: {verdict}")
 
+    for entry in skipped:
+        click.echo(f"Skipped {entry['file']} (submodule pointer).")
     if not filtered:
         return
 
@@ -794,3 +943,6 @@ def api_changes(ctx, base, severity, changed_only):
         for c in by_severity[SEVERITY_INFO]:
             click.echo(_format_change_text(c))
         click.echo()
+
+
+api_changes = api_changes_cmd

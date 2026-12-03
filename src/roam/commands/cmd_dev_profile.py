@@ -1,32 +1,26 @@
-"""Analyze developer commit patterns and behavioral metrics for PR risk scoring."""
+"""Analyze developer commit patterns and behavioral metrics for PR risk scoring.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because dev-profile outputs are invocation-scoped per-author
+commit-behavior aggregates (burst frequency, time-of-day distribution,
+file-touch breadth) — not per-location code violations. See action.yml
+_SUPPORTED_SARIF allowlist + W1175-RESEARCH propagation plan +
+W1224-audit memo.
+"""
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
 import click
 
+from roam.capability import roam_capability
+from roam.db.connection import find_project_root
+from roam.graph.stats import gini_coefficient
 from roam.output.formatter import format_table, json_envelope, to_json
-
-# ---------------------------------------------------------------------------
-# Statistical helpers
-# ---------------------------------------------------------------------------
-
-
-def gini_coefficient(values: list[int | float]) -> float:
-    """Calculate Gini coefficient (0=perfectly equal, 1=perfectly concentrated).
-
-    A Gini of 0 means changes are spread perfectly evenly across files.
-    A Gini of 1 means all changes are in a single file.
-    """
-    if not values or sum(values) == 0:
-        return 0.0
-    sorted_vals = sorted(values)
-    n = len(sorted_vals)
-    cumulative = sum((2 * i - n + 1) * v for i, v in enumerate(sorted_vals))
-    return cumulative / (n * sum(sorted_vals))
 
 
 def detect_bursts(timestamps: list[int], window_seconds: int = 3600) -> dict:
@@ -189,6 +183,53 @@ def _run_git_log(days: int, root: str) -> str | None:
         return None
 
 
+def _try_parse_header(line: str) -> dict | None:
+    """Return a new commit dict when ``line`` is a ``HASH|EMAIL|ISO8601|subject`` header.
+
+    Returns None for any non-header line (numstat rows, blank lines, etc).
+    """
+    if not line or "\t" in line or "|" not in line:
+        return None
+    if line[0].isdigit() or line[0] == "-":
+        return None
+    parts = line.split("|", 3)
+    if len(parts) < 3:
+        return None
+    hash_candidate = parts[0].strip()
+    # Accept git SHA: exactly 40 hex chars (full) or 7+ (abbreviated)
+    if not (7 <= len(hash_candidate) <= 41):
+        return None
+    if not all(c in "0123456789abcdefABCDEF" for c in hash_candidate):
+        return None
+    return {
+        "hash": hash_candidate,
+        "author_email": parts[1].strip().lower(),
+        "timestamp": _parse_iso8601(parts[2].strip()),
+        "subject": parts[3].strip() if len(parts) > 3 else "",
+        "files": [],
+        "lines_added": 0,
+        "lines_removed": 0,
+    }
+
+
+def _apply_numstat(current: dict, line: str) -> None:
+    """Parse one ``added\\tremoved\\tfilepath`` numstat row into ``current``."""
+    if "\t" not in line:
+        return
+    parts = line.split("\t", 2)
+    if len(parts) != 3:
+        return
+    added_str, removed_str, filepath = parts
+    try:
+        added = int(added_str) if added_str != "-" else 0
+        removed = int(removed_str) if removed_str != "-" else 0
+    except ValueError:
+        added, removed = 0, 0
+    current["files"].append(filepath.strip())
+    current["lines_added"] += added
+    current["lines_removed"] += removed
+
+
 def parse_git_log(raw: str) -> list[dict]:
     """Parse git log --format=... --numstat output into a list of commit dicts.
 
@@ -204,47 +245,16 @@ def parse_git_log(raw: str) -> list[dict]:
     commits: list[dict] = []
     current: dict | None = None
 
-    for line in raw.splitlines():
-        line = line.rstrip()
-
-        # Header line: "HASH|EMAIL|ISO8601|subject"
-        if "|" in line and not line[0].isdigit() and line[0] != "-" and "\t" not in line:
-            parts = line.split("|", 3)
-            # Accept git SHA: exactly 40 hex chars (full) or 7+ (abbreviated)
-            hash_candidate = parts[0].strip()
-            _is_sha = (
-                len(parts) >= 3
-                and 7 <= len(hash_candidate) <= 41
-                and all(c in "0123456789abcdefABCDEF" for c in hash_candidate)
-            )
-            if _is_sha:
-                if current is not None:
-                    commits.append(current)
-                ts = _parse_iso8601(parts[2].strip())
-                current = {
-                    "hash": parts[0].strip(),
-                    "author_email": parts[1].strip().lower(),
-                    "timestamp": ts,
-                    "subject": parts[3].strip() if len(parts) > 3 else "",
-                    "files": [],
-                    "lines_added": 0,
-                    "lines_removed": 0,
-                }
-                continue
-
-        # numstat line: "added\tremoved\tfilepath"
-        if current is not None and "\t" in line:
-            parts = line.split("\t", 2)
-            if len(parts) == 3:
-                added_str, removed_str, filepath = parts
-                try:
-                    added = int(added_str) if added_str != "-" else 0
-                    removed = int(removed_str) if removed_str != "-" else 0
-                except ValueError:
-                    added, removed = 0, 0
-                current["files"].append(filepath.strip())
-                current["lines_added"] += added
-                current["lines_removed"] += removed
+    for raw_line in raw.splitlines():
+        line = raw_line.rstrip()
+        header = _try_parse_header(line)
+        if header is not None:
+            if current is not None:
+                commits.append(current)
+            current = header
+            continue
+        if current is not None:
+            _apply_numstat(current, line)
 
     if current is not None:
         commits.append(current)
@@ -260,7 +270,7 @@ def _parse_iso8601(s: str) -> int:
         # Handle offsets like +05:30 — fromisoformat works in 3.7+
         dt = datetime.fromisoformat(s_clean)
         return int(dt.timestamp())
-    except Exception:
+    except ValueError:
         return 0
 
 
@@ -367,6 +377,20 @@ def build_author_profile(
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="dev-profile",
+    category="reports",
+    summary="Analyze developer commit patterns and behavioral metrics",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("dev-profile")
 @click.argument("author", required=False)
 @click.option("--days", default=90, show_default=True, help="Lookback window in days.")
@@ -381,17 +405,18 @@ def dev_profile(ctx, author, days, limit):
 
     With no AUTHOR argument, profiles all active developers.
     With an AUTHOR (email or substring), profiles only that developer.
+
+    Unlike ``ai-ratio`` (which estimates codebase-wide AI authorship from commit
+    history) and ``pr-risk`` (which scores a specific PR), this command profiles
+    an individual developer's commit patterns -- session timing, burst behavior,
+    and file-change distribution -- for behavioral risk assessment.
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
 
     # Find project root (best-effort)
     try:
-        from roam.db.connection import find_project_root
-
         root = str(find_project_root())
-    except Exception:
-        import os
-
+    except OSError:
         root = os.getcwd()
 
     raw = _run_git_log(days, root)
@@ -403,7 +428,7 @@ def dev_profile(ctx, author, days, limit):
                 to_json(
                     json_envelope(
                         "dev-profile",
-                        summary={"verdict": verdict, "author_count": 0, "days": days},
+                        summary={"verdict": verdict, "author_count": 0, "total_commits": 0, "days": days},
                         profiles=[],
                     )
                 )
@@ -421,7 +446,7 @@ def dev_profile(ctx, author, days, limit):
                 to_json(
                     json_envelope(
                         "dev-profile",
-                        summary={"verdict": verdict, "author_count": 0, "days": days},
+                        summary={"verdict": verdict, "author_count": 0, "total_commits": 0, "days": days},
                         profiles=[],
                     )
                 )
@@ -449,6 +474,7 @@ def dev_profile(ctx, author, days, limit):
                             summary={
                                 "verdict": verdict,
                                 "author_count": 0,
+                                "total_commits": 0,
                                 "days": days,
                                 "filter": author,
                             },

@@ -7,7 +7,7 @@ Covers:
   not-found symbols, DB error handling
 - _CORE_TOOLS membership for both tools
 - _CORE_TOOLS count update (now 23)
-- Helper functions: _fts_query_for, _batch_search_one, _batch_get_one
+- Helper functions: _batch_search_one, _batch_get_one
 """
 
 from __future__ import annotations
@@ -20,6 +20,29 @@ import pytest
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _disable_cold_start_guard(monkeypatch):
+    """W1281 root-cause fix: tests mock open_db / db_exists via _patch_db,
+    but the @_tool cold-start guard reads ``roam.db.connection.db_exists``
+    independently (via ``mcp_extras.preflight.index_is_built``). When a
+    project's ``.roam/index.db`` is missing -- which is the default on CI
+    Linux runners -- the guard returns an ``index_not_built`` envelope
+    BEFORE the inner function runs, so the test sees a different summary
+    shape (no ``queries_executed`` / ``symbols_resolved`` field).
+
+    Mirrors the same fixture in ``test_mcp_refactoring_wrappers.py`` etc.
+    Patch the guard boundary itself for the duration of each test.  The
+    environment switch remains a supported one-off escape hatch, but an
+    in-process contract test should not depend on process-wide environment
+    ordering under pytest-xdist.
+    """
+    monkeypatch.setattr(
+        "roam.mcp_extras.preflight.maybe_cold_start_envelope",
+        lambda _tool_name, _root=".": None,
+    )
+    yield
 
 
 @pytest.fixture()
@@ -146,10 +169,22 @@ def mock_open_db(tmp_db):
 
 
 def _patch_db(tmp_db):
-    """Return a context manager patching ensure_index and open_db.
+    """Return context managers patching ensure_index and open_db.
 
     open_db is imported inside the batch functions via
     'from roam.db.connection import open_db', so we patch the source module.
+
+    ``ensure_index`` is patched for the same reason, and this used to be only a
+    docstring promise: the helper patched ``db_exists`` -> True, which does not
+    neutralize ``ensure_index`` -- it forces it PAST its ``db_exists()`` check
+    and into ``_existing_index_recovery_state()``, which stats the real
+    checkout's ``.roam/index.state``. When any concurrent process held an
+    in-progress index (routine under pytest-xdist, and the norm on CI), that
+    returned "active" and ``ensure_index`` raised, so whichever test called it
+    inside that window got an error envelope instead of its payload. That race
+    is what turned CI red on all four Python versions. These are in-process
+    contract tests over batch semantics; index readiness is not what they
+    assert, so stub it out and keep them hermetic.
     """
     from contextlib import contextmanager
 
@@ -162,55 +197,18 @@ def _patch_db(tmp_db):
         finally:
             conn.close()
 
+    @contextmanager
+    def _index_ready():
+        with (
+            patch("roam.commands.resolve.db_exists", return_value=True),
+            patch("roam.commands.resolve.ensure_index", return_value=None),
+        ):
+            yield
+
     return (
         patch("roam.db.connection.open_db", side_effect=_open),
-        patch("roam.commands.resolve.db_exists", return_value=True),
+        _index_ready(),
     )
-
-
-# ---------------------------------------------------------------------------
-# _fts_query_for unit tests
-# ---------------------------------------------------------------------------
-
-
-class TestFtsQueryFor:
-    """Unit tests for _fts_query_for helper."""
-
-    def test_single_token(self):
-        from roam.mcp_server import _fts_query_for
-
-        result = _fts_query_for("authenticate")
-        assert '"authenticate"*' in result
-
-    def test_underscore_split(self):
-        from roam.mcp_server import _fts_query_for
-
-        result = _fts_query_for("get_user")
-        # Should split on underscore producing two tokens
-        assert '"get"*' in result
-        assert '"user"*' in result
-        assert " OR " in result
-
-    def test_dot_split(self):
-        from roam.mcp_server import _fts_query_for
-
-        result = _fts_query_for("auth.AuthError")
-        assert '"auth"*' in result
-        assert '"AuthError"*' in result
-
-    def test_empty_string_fallback(self):
-        from roam.mcp_server import _fts_query_for
-
-        result = _fts_query_for("")
-        # Empty string should produce a fallback query
-        assert '"' in result
-
-    def test_multi_word(self):
-        from roam.mcp_server import _fts_query_for
-
-        result = _fts_query_for("create endpoint")
-        assert '"create"*' in result
-        assert '"endpoint"*' in result
 
 
 # ---------------------------------------------------------------------------
@@ -237,19 +235,19 @@ class TestBatchSearchOne:
         names = [r["name"] for r in rows]
         assert "authenticate" in names
 
-    def test_like_fallback(self, tmp_db):
-        """Even without FTS5, LIKE fallback should find symbols."""
+    def test_like_sql_error_is_graceful(self, tmp_db):
+        """The batch search moved to LIKE-only (FTS removed). A broken LIKE
+        query must degrade gracefully to a tuple-form error, never raise."""
         from roam.mcp_server import _batch_search_one
 
         conn = self._conn(tmp_db)
-        # Force FTS5 path to fail by patching the SQL constant
-        with patch("roam.mcp_server._BATCH_FTS_SQL", "SELECT invalid"):
+        # Force the (only) SQL path to fail by patching the LIKE constant.
+        with patch("roam.mcp_server._BATCH_LIKE_SQL", "SELECT invalid"):
             rows, err = _batch_search_one(conn, "user", 5)
         conn.close()
-        # LIKE fallback should still produce results
-        assert err is None
-        names = [r["name"] for r in rows]
-        assert len(rows) >= 1
+        # Graceful: empty rows + a captured error string, not an exception.
+        assert rows == []
+        assert err is not None
 
     def test_no_results(self, tmp_db):
         from roam.mcp_server import _batch_search_one
@@ -395,12 +393,18 @@ class TestBatchGetOne:
 class TestBatchSearch:
     """Integration-style tests for the roam_batch_search MCP tool."""
 
+    @pytest.fixture(autouse=True)
+    def _isolate_argument_and_result_contract_from_repo_policy(self, monkeypatch):
+        """Exercise batch semantics independently of the checkout constitution."""
+        monkeypatch.setenv("ROAM_MODE_ENFORCEMENT", "0")
+
     def test_empty_queries_returns_empty_results(self, tmp_db):
         from roam.mcp_server import batch_search
 
         p1, p2 = _patch_db(tmp_db)
         with p1, p2:
             result = batch_search(queries=[], root=".")
+        assert "summary" in result, result
         assert result["summary"]["queries_executed"] == 0
         assert result["summary"]["total_matches"] == 0
         assert result["results"] == {}
@@ -499,11 +503,14 @@ class TestBatchSearch:
         call_count = [0]
         original = _batch_search_one
 
-        def failing_search(conn, q, limit):
+        # Mirrors _batch_search_one's full kwargs for clarity; W103 fixed the
+        # underlying bug where signature drift would trigger a batch-wide fatal
+        # instead of per-query error capture. See test_per_query_exception_does_not_abort_batch.
+        def failing_search(conn, q, limit, include_paths=False):
             call_count[0] += 1
             if q == "bad_query":
                 return [], "simulated db error"
-            return original(conn, q, limit)
+            return original(conn, q, limit, include_paths=include_paths)
 
         p1, p2 = _patch_db(tmp_db)
         with p1, p2, patch("roam.mcp_server._batch_search_one", side_effect=failing_search):
@@ -516,12 +523,42 @@ class TestBatchSearch:
         assert "errors" in result
         assert "bad_query" in result["errors"]
 
+    def test_per_query_exception_does_not_abort_batch(self, tmp_db):
+        """Bug W103: a raised exception in _batch_search_one (not a tuple-form error)
+        must be captured per-query and not abort the rest of the batch."""
+        from roam.mcp_server import _batch_search_one, batch_search
+
+        call_count = [0]
+        original = _batch_search_one
+
+        def raising_search(conn, q, limit, include_paths=False):
+            call_count[0] += 1
+            if q == "bad_query":
+                raise ValueError("simulated downstream crash in _batch_search_one")
+            return original(conn, q, limit, include_paths=include_paths)
+
+        p1, p2 = _patch_db(tmp_db)
+        with p1, p2, patch("roam.mcp_server._batch_search_one", side_effect=raising_search):
+            result = batch_search(queries=["user", "bad_query", "auth"], root=".")
+
+        # "user" and "auth" must still appear in results (not aborted)
+        assert "user" in result["results"], f"user aborted: {result}"
+        assert "auth" in result["results"], f"auth aborted: {result}"
+        # "bad_query" must be captured in errors, not as _fatal
+        assert "errors" in result
+        assert "bad_query" in result["errors"]
+        assert "_fatal" not in result["errors"], (
+            "raised exception in one query incorrectly triggered batch-wide fatal: " + repr(result["errors"])
+        )
+        # All 3 queries should have been attempted
+        assert call_count[0] == 3, f"only {call_count[0]} of 3 queries attempted"
+
     def test_fatal_db_error_returns_structured_response(self):
         """A complete DB connection failure returns a structured error, not an exception."""
         from roam.mcp_server import batch_search
 
         with (
-            patch("roam.db.connection.open_db", side_effect=RuntimeError("db offline")),
+            patch("roam.db.connection.open_db", side_effect=OSError("db offline")),
             patch("roam.commands.resolve.db_exists", return_value=True),
         ):
             result = batch_search(queries=["user"], root=".")
@@ -607,8 +644,29 @@ class TestBatchGet:
         p1, p2 = _patch_db(tmp_db)
         with p1, p2:
             result = batch_get(symbols=symbols, root=".")
-        # 60 requested but cap is 50 — all will be "not found" but only 50 attempted
-        assert result["summary"]["symbols_requested"] == 50
+        # Cap-as-census (finding #38): symbols_requested is the PRE-cap
+        # request size; the cap discloses itself via symbols_attempted /
+        # truncated / batch_limit so 50-of-50 and 50-of-60 differ.
+        summary = result["summary"]
+        assert summary["symbols_requested"] == 60
+        assert summary["symbols_attempted"] == 50
+        assert summary["truncated"] is True
+        assert summary["batch_limit"] == 50
+        assert "10 of 60 requested not attempted" in summary["verdict"]
+
+    def test_no_cap_disclosure_when_under_the_cap(self, tmp_db):
+        from roam.mcp_server import batch_get
+
+        p1, p2 = _patch_db(tmp_db)
+        with p1, p2:
+            result = batch_get(symbols=["authenticate", "User"], root=".")
+        summary = result["summary"]
+        # Un-truncated payload stays byte-identical: no disclosure fields.
+        assert summary["symbols_requested"] == 2
+        assert "symbols_attempted" not in summary
+        assert "truncated" not in summary
+        assert "batch_limit" not in summary
+        assert "not attempted" not in summary["verdict"]
 
     def test_not_found_symbol_in_errors(self, tmp_db):
         from roam.mcp_server import batch_get
@@ -674,7 +732,7 @@ class TestBatchGet:
         from roam.mcp_server import batch_get
 
         with (
-            patch("roam.db.connection.open_db", side_effect=RuntimeError("db offline")),
+            patch("roam.db.connection.open_db", side_effect=OSError("db offline")),
             patch("roam.commands.resolve.db_exists", return_value=True),
         ):
             result = batch_get(symbols=["User"], root=".")
@@ -682,6 +740,36 @@ class TestBatchGet:
         assert result["command"] == "batch-get"
         assert result["summary"]["symbols_resolved"] == 0
         assert "_fatal" in result.get("errors", {})
+
+    def test_per_symbol_exception_does_not_abort_batch(self, tmp_db):
+        """Bug W103: a raised exception in _batch_get_one (not a tuple-form error)
+        must be captured per-symbol and not abort the rest of the batch."""
+        from roam.mcp_server import _batch_get_one, batch_get
+
+        call_count = [0]
+        original = _batch_get_one
+
+        def raising_get(conn, sym):
+            call_count[0] += 1
+            if sym == "bad_sym":
+                raise ValueError("simulated downstream crash in _batch_get_one")
+            return original(conn, sym)
+
+        p1, p2 = _patch_db(tmp_db)
+        with p1, p2, patch("roam.mcp_server._batch_get_one", side_effect=raising_get):
+            result = batch_get(symbols=["User", "bad_sym", "authenticate"], root=".")
+
+        # "User" and "authenticate" must still appear in results (not aborted)
+        assert "User" in result["results"], f"User aborted: {result}"
+        assert "authenticate" in result["results"], f"authenticate aborted: {result}"
+        # "bad_sym" must be captured in errors, not as _fatal
+        assert "errors" in result
+        assert "bad_sym" in result["errors"]
+        assert "_fatal" not in result["errors"], (
+            "raised exception in one symbol incorrectly triggered batch-wide fatal: " + repr(result["errors"])
+        )
+        # All 3 symbols should have been attempted
+        assert call_count[0] == 3, f"only {call_count[0]} of 3 symbols attempted"
 
     def test_none_symbols_treated_as_empty(self, tmp_db):
         from roam.mcp_server import batch_get
@@ -722,24 +810,54 @@ class TestCoreToolsMembership:
 
         assert "roam_batch_search" in _CORE_TOOLS
 
-    def test_batch_get_in_core_tools(self):
+    def test_batch_get_in_workflow_tools(self):
+        """``roam_batch_get`` lives in ``_WORKFLOW_TOOLS`` post-2026-05-24.
+
+        The empirical-winners core rewrite kept ``roam_batch_search`` in
+        core (firing 5+ times per session) but moved the verification-
+        only ``roam_batch_get`` out. It still ships under every
+        workflow-style preset (review / refactor / debug /
+        architecture / full).
+        """
+        from roam.mcp_server import _CORE_TOOLS, _WORKFLOW_TOOLS
+
+        assert "roam_batch_get" in _WORKFLOW_TOOLS
+        assert "roam_batch_get" not in _CORE_TOOLS
+
+    def test_core_tools_count_floor(self):
+        """``_CORE_TOOLS`` floor pinned at 16.
+
+        v11 grew it to 23 (21 original + 2 batch). v12 pushed it to
+        24+. The 2026-05-24 empirical-winners rewrite shrank it to 16
+        (the dogfood-firing surface). The floor moves down with the
+        wave; this guards against an accidental further shrink.
+        """
         from roam.mcp_server import _CORE_TOOLS
 
-        assert "roam_batch_get" in _CORE_TOOLS
+        assert len(_CORE_TOOLS) >= 16, f"_CORE_TOOLS shrank below 16 ({len(_CORE_TOOLS)})"
 
-    def test_core_tools_count_is_23(self):
-        """_CORE_TOOLS should now contain 23 tools (21 original + 2 batch)."""
-        from roam.mcp_server import _CORE_TOOLS
+    def test_workflow_presets_include_batch_tools(self):
+        """Workflow-style presets must include both batch tools.
 
-        assert len(_CORE_TOOLS) == 23
+        ``roam_batch_search`` is in core; ``roam_batch_get`` is in
+        workflow. Both should reach the user under any of the
+        specialised presets (review / refactor / debug / architecture)
+        which expand to ``_CORE_TOOLS | _WORKFLOW_TOOLS``.
 
-    def test_presets_are_supersets_of_updated_core(self):
-        """All named presets must include the new batch tools."""
+        Skipped presets:
+        * ``core`` — by design omits ``roam_batch_get`` (workflow-only).
+        * ``full`` — empty-set sentinel (no filtering, everything ships).
+        * ``compliance`` — focused subset for regulated buyers; batch
+          semantics aren't useful for an audit attestation flow.
+        """
         from roam.mcp_server import _PRESETS
 
         for name, tools in _PRESETS.items():
-            if name == "full":
-                continue  # full has empty set (no filtering)
+            # compile-curated, like compliance, is a focused subset (the
+            # compile-code wire --mcp pre-approved surface) -- batch tools
+            # are not part of that curated set.
+            if name in {"core", "full", "compliance", "compile-curated"}:
+                continue
             assert "roam_batch_search" in tools, f"{name} missing roam_batch_search"
             assert "roam_batch_get" in tools, f"{name} missing roam_batch_get"
 
@@ -810,3 +928,88 @@ class TestBatchConstants:
         from roam.mcp_server import _MAX_BATCH_SYMBOLS
 
         assert _MAX_BATCH_SYMBOLS == 50
+
+
+# ---------------------------------------------------------------------------
+# Index-readiness ordering contract
+# ---------------------------------------------------------------------------
+
+
+class TestEmptyInputDoesNotRequireIndex:
+    """An argument-only no-op must not depend on index readiness.
+
+    ``ensure_index()`` raises when another process holds an in-progress index.
+    Both batch tools used to call it ABOVE their empty-input early return, so a
+    concurrent index build turned a call that touches no database at all into an
+    error envelope. ``roam_oracle_batch`` already had the correct order
+    (validate input, then ensure the index); these tests pin the same order for
+    the batch pair so it cannot regress.
+
+    Deliberately does NOT use ``_patch_db``: the point is that these paths must
+    hold even when ``ensure_index`` is hostile, so it is patched to raise rather
+    than to no-op.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _isolate_index_ordering_contract_from_repo_policy(self, monkeypatch):
+        """Pin ``ensure_index`` ORDERING, not the checkout's mode constitution.
+
+        ``roam_batch_search`` is CLI-backed (``batch-search`` is a registered
+        verb), so the MCP mode gate resolves it through ``check_command_allowed``
+        against the checkout's own ``.roam/constitution.yml`` — an untracked,
+        generated artifact. A constitution generated before ``batch-search`` was
+        classified denies the call and returns a MODE_BLOCKED envelope before the
+        ordering under test ever runs. ``roam_batch_get`` is unaffected only
+        because ``batch-get`` is not a registered verb, so it takes the native
+        read-only path instead — which is why its twin test passes.
+
+        Same isolation ``TestBatchSearch`` already applies for the same reason.
+        Class-scoped, so it cannot leak to other tests.
+        """
+        monkeypatch.setenv("ROAM_MODE_ENFORCEMENT", "0")
+
+    @pytest.fixture()
+    def _index_locked(self, monkeypatch):
+        import click
+
+        def _raise(*_args, **_kwargs):
+            raise click.ClickException(
+                "The roam index is currently being built by another process. Retry after that index run completes."
+            )
+
+        monkeypatch.setattr("roam.commands.resolve.ensure_index", _raise)
+
+    def test_batch_search_empty_queries_ignores_locked_index(self, _index_locked):
+        from roam.mcp_server import batch_search
+
+        result = batch_search(queries=[], root=".")
+
+        assert "summary" in result, result
+        assert result["summary"]["queries_executed"] == 0
+        assert result["summary"]["total_matches"] == 0
+        assert result["results"] == {}
+
+    def test_batch_get_empty_symbols_ignores_locked_index(self, _index_locked):
+        from roam.mcp_server import batch_get
+
+        result = batch_get(symbols=[], root=".")
+
+        assert "summary" in result, result
+        assert result["summary"]["symbols_requested"] == 0
+        assert result["summary"]["symbols_resolved"] == 0
+        assert result["results"] == {}
+
+    def test_non_empty_queries_still_require_index(self, _index_locked):
+        """The guard must stay in force for calls that do reach the database."""
+        from roam.mcp_server import batch_search
+
+        result = batch_search(queries=["auth"], root=".")
+
+        # The index check is NOT skipped for a query that would reach the DB.
+        # It runs, it fails, and because it lives inside the same try as
+        # open_db the failure surfaces as the documented batch-search fatal
+        # shape rather than an opaque @_tool envelope.
+        assert result["command"] == "batch-search", result
+        assert result["summary"]["queries_executed"] == 0
+        assert result["results"] == {}
+        assert "_fatal" in result.get("errors", {}), result

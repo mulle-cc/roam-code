@@ -565,7 +565,7 @@ def _stable_pack_symbol_id(pack: str, name: str, qualified_name: str) -> int:
 
 def _compile_entries() -> list[dict]:
     docs: list[dict] = []
-    df: dict[str, int] = {}
+    df: Counter[str] = Counter()
 
     for pack_name, entries in sorted(_PACK_DEFINITIONS.items()):
         for entry in entries:
@@ -586,8 +586,7 @@ def _compile_entries() -> list[dict]:
                     "tf": tf,
                 }
             )
-            for term in tf:
-                df[term] = df.get(term, 0) + 1
+            df.update(tf.keys())
 
     n_docs = len(docs)
     if n_docs == 0:
@@ -622,6 +621,38 @@ _PACK_ENTRIES = _compile_entries()
 def available_packs() -> list[str]:
     """List all built-in pack names."""
     return sorted(_PACK_DEFINITIONS.keys())
+
+
+# Ecosystem language for each of the 8 packs (mirrors _PACK_DEFINITIONS). A pack
+# is only relevant to a repo that actually contains one of its languages —
+# injecting Django/pytest symbols into a TypeScript repo (or React/Express into a
+# pure-Python repo) is pure noise. dogfood: django/pytest `@pack/*`
+# leaked into a TS webhook repo's compile envelope; gating by language removed the
+# cross-language contamination.
+_PACK_LANGUAGES: dict[str, set[str]] = {
+    "python-stdlib": {"python"},
+    "django": {"python"},
+    "flask": {"python"},
+    "fastapi": {"python"},
+    "sqlalchemy": {"python"},
+    "pytest": {"python"},
+    "react": {"javascript", "typescript", "tsx", "jsx"},
+    "express": {"javascript", "typescript"},
+}
+
+
+def packs_for_languages(languages) -> list[str]:
+    """Return pack names whose ecosystem language is present in ``languages``.
+
+    Empty/unknown ``languages`` returns every pack (the conservative legacy
+    behaviour — better to over-include than to silently drop relevant packs
+    when language detection is unavailable). A non-empty language set that
+    matches no pack returns ``[]`` so the caller can skip pack search entirely.
+    """
+    langs = {str(lang).strip().lower() for lang in (languages or []) if lang}
+    if not langs:
+        return available_packs()
+    return sorted(p for p, pls in _PACK_LANGUAGES.items() if pls & langs)
 
 
 def search_pack_symbols(

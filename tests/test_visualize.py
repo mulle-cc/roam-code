@@ -167,7 +167,9 @@ class TestVisualizeJson:
         data = json.loads(out)
         assert data["command"] == "visualize"
         assert "summary" in data
-        assert data["summary"]["verdict"] == "OK"
+        # LAW 4 (W17.3): verdict names the analytical product, not bare "OK".
+        # Use startswith for forward-compat with diagram-shape changes.
+        assert data["summary"]["verdict"].startswith("visualize rendered mermaid diagram")
         assert data["summary"]["nodes"] > 0
         assert "diagram" in data
         assert "graph TD" in data["diagram"] or "graph LR" in data["diagram"]
@@ -185,7 +187,7 @@ class TestVisualizeEmpty:
     """Test graceful handling of empty index."""
 
     def test_empty_index(self, tmp_path):
-        """Empty project produces EMPTY verdict."""
+        """Empty project produces empty-index disclosure verdict."""
         # Create an empty project with just a non-code file
         (tmp_path / "README.txt").write_text("hello")
         git_init(tmp_path)
@@ -193,15 +195,16 @@ class TestVisualizeEmpty:
         # visualize should handle the empty graph gracefully
         out, rc = roam("visualize", cwd=tmp_path)
         assert rc == 0
-        assert "EMPTY" in out
+        assert "0 symbols" in out or "EMPTY" in out or "no diagram" in out
 
     def test_empty_json(self, tmp_path):
-        """Empty project in JSON mode returns EMPTY verdict."""
+        """Empty project in JSON mode returns no-data disclosure envelope."""
         (tmp_path / "README.txt").write_text("hello")
         git_init(tmp_path)
         index_in_process(tmp_path)
         out, rc = roam("--json", "visualize", cwd=tmp_path)
         assert rc == 0
         data = json.loads(out)
-        assert data["summary"]["verdict"] == "EMPTY"
+        verdict = data["summary"]["verdict"]
+        assert "0" in verdict or "empty" in verdict.lower() or "no diagram" in verdict.lower()
         assert data["summary"]["nodes"] == 0

@@ -5,6 +5,7 @@ Handles @interface, @implementation, @protocol, method declarations/definitions,
 @property, message expressions, and @import.
 """
 
+# @mulle-roam-code@ - objc extractor (whole file) >
 from __future__ import annotations
 
 from .c_lang import CExtractor
@@ -399,3 +400,4 @@ class ObjCExtractor(CExtractor):
                 line=node.start_point[0] + 1,
                 source_name=name,
             ))
+# @mulle-roam-code@ - objc extractor (whole file) <

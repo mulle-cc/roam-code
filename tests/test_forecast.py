@@ -318,3 +318,118 @@ class TestForecastCommand:
         assert isinstance(summary["symbols_at_risk"], int)
         # Snapshot count should match what we created in the fixture (4)
         assert summary["snapshots_available"] >= 4, f"Expected >= 4 snapshots, got {summary['snapshots_available']}"
+
+
+class TestForecastSpectral:
+    """B8 (Option-B): one-shot spectral_forecast block on the forecast envelope."""
+
+    def test_spectral_forecast_block_present(self, forecast_project):
+        """JSON envelope carries a spectral_forecast block computed from the graph."""
+        result = _invoke(["forecast"], cwd=forecast_project, json_mode=True)
+        data = _parse_json(result)
+        assert "spectral_forecast" in data, "Expected 'spectral_forecast' key in JSON output"
+        block = data["spectral_forecast"]
+        for key in ("instability", "decay", "alert_wording", "compute_degraded", "topology_decay_rate_definition"):
+            assert key in block, f"spectral_forecast missing '{key}'"
+
+    def test_spectral_instability_shape(self, forecast_project):
+        """The instability sub-block exposes the one-shot spectral signal."""
+        result = _invoke(["forecast"], cwd=forecast_project, json_mode=True)
+        data = _parse_json(result)
+        inst = data["spectral_forecast"]["instability"]
+        for key in ("spectral_gap", "verdict", "node_count", "component_count", "is_failed"):
+            assert key in inst, f"instability missing '{key}'"
+        assert isinstance(inst["spectral_gap"], (int, float))
+        assert isinstance(inst["is_failed"], bool)
+
+    def test_spectral_gap_persisted_in_snapshots(self, forecast_project):
+        """The snapshot writer persists snapshots.spectral_gap (B8 Option-A).
+
+        Every ``append_snapshot`` call stores one spectral gap, so a repo with
+        >= 4 re-indexes carries a real gap-per-snapshot series.
+        """
+        from roam.db.connection import open_db
+
+        with open_db(project_root=forecast_project) as conn:
+            rows = conn.execute("SELECT spectral_gap FROM snapshots ORDER BY timestamp ASC").fetchall()
+        assert rows, "Expected snapshot rows in the forecast fixture"
+        populated = [r[0] for r in rows if r[0] is not None]
+        assert populated, "Expected at least one snapshot row with a populated spectral_gap"
+        for gap in populated:
+            assert isinstance(gap, (int, float))
+
+    def test_spectral_decay_projects_persisted_series(self, forecast_project):
+        """With >= 4 declining persisted gaps, decay projects a real budget.
+
+        Writes a synthetic declining gap series straight into the snapshots
+        table, then asserts ``forecast`` projects it toward structural failure
+        with a non-stable status and a self-sufficient decay wording.
+        """
+        from roam.db.connection import open_db
+
+        # Overwrite the persisted gaps with a clearly declining series that
+        # crosses the 0.1 failure band within the horizon.
+        declining = [0.45, 0.34, 0.22, 0.13, 0.07]
+        with open_db(project_root=forecast_project) as conn:
+            ids = [r[0] for r in conn.execute("SELECT id FROM snapshots ORDER BY timestamp ASC").fetchall()]
+            # Ensure at least 5 snapshot rows exist to carry the series.
+            import time as _time
+
+            base_ts = int(_time.time())
+            # W1460: stamp the synthetic rows with the CURRENT metrics version.
+            # ``_spectral_gap_series`` truncates at a metrics-definition
+            # boundary, and the fixture's indexed rows already carry the
+            # current stamp — leaving these NULL would split the series and
+            # leave a 1-point history, which is the point of that guard.
+            from roam.commands.metrics_history import SNAPSHOT_METRICS_VERSION
+
+            while len(ids) < len(declining):
+                cur = conn.execute(
+                    "INSERT INTO snapshots (timestamp, source, metrics_version) VALUES (?, ?, ?)",
+                    (base_ts + len(ids), "test", SNAPSHOT_METRICS_VERSION),
+                )
+                ids.append(cur.lastrowid)
+            for snap_id, gap in zip(ids[-len(declining) :], declining):
+                conn.execute("UPDATE snapshots SET spectral_gap = ? WHERE id = ?", (gap, snap_id))
+            conn.commit()
+
+        result = _invoke(["forecast"], cwd=forecast_project, json_mode=True)
+        data = _parse_json(result)
+        decay = data["spectral_forecast"]["decay"]
+        # A real >= 4-point declining series: NOT insufficient_history anymore.
+        assert decay["status"] != "insufficient_history", f"Expected a real decay projection, got {decay}"
+        assert decay["status"] in ("warning", "alert", "trending")
+        assert decay["history_points"] >= 4
+        # The decay verdict is LAW-6 self-sufficient and anchored on snapshots/gap.
+        assert "spectral gap" in decay["verdict"]
+        # Alert wording renders the buyer-visible "<N> until structural failure" frame.
+        assert data["spectral_forecast"]["alert_wording"]
+
+    def test_spectral_decay_short_history_insufficient(self, forecast_no_snapshots):
+        """With no persisted gap series, decay honestly reports insufficient_history."""
+        result = _invoke(["forecast"], cwd=forecast_no_snapshots, json_mode=True)
+        data = _parse_json(result)
+        decay = data["spectral_forecast"]["decay"]
+        # Zero snapshots -> the on-the-fly single current gap is the only point,
+        # so the projection reports insufficient_history rather than faking a trend.
+        assert decay["status"] == "insufficient_history"
+
+    def test_spectral_clause_in_verdict(self, forecast_project):
+        """Verdict appends a self-sufficient spectral clause (LAW 6)."""
+        result = _invoke(["forecast"], cwd=forecast_project, json_mode=True)
+        data = _parse_json(result)
+        assert "spectral gap" in data["summary"]["verdict"]
+        assert "topology_decay_rate_definition" in data["summary"]
+
+    def test_spectral_decay_rate_definition_sidecar(self, forecast_project):
+        """Pattern-3a sidecar names the precise decay-rate computation."""
+        result = _invoke(["forecast"], cwd=forecast_project, json_mode=True)
+        data = _parse_json(result)
+        defn = data["summary"]["topology_decay_rate_definition"]
+        assert "spectral gap" in defn and "snapshot" in defn
+
+    def test_spectral_section_in_text_output(self, forecast_project):
+        """Text output includes the SPECTRAL FORECAST section by default."""
+        result = _invoke(["forecast"], cwd=forecast_project)
+        assert result.exit_code == 0
+        assert "SPECTRAL FORECAST" in result.output

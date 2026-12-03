@@ -1,15 +1,37 @@
-"""Per-agent execution context from multi-agent task decomposition."""
+"""Per-agent execution context from multi-agent task decomposition.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because agent-context outputs are invocation-scoped agent
+context records — not per-location violations. See action.yml
+_SUPPORTED_SARIF allowlist + W1175-RESEARCH Bucket B propagation plan
++ W1148 audit memo.
+"""
 
 from __future__ import annotations
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.cmd_agent_plan import build_agent_plan
 from roam.commands.resolve import ensure_index
 from roam.db.connection import open_db
 from roam.output.formatter import budget_truncate, json_envelope, to_json
 
 
+@roam_capability(
+    name="agent-context",
+    category="workflow",
+    summary="Generate per-worker context: write scope, read-only deps, and contracts",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("agent-context")
 @click.option(
     "--agent-id",
@@ -27,7 +49,24 @@ from roam.output.formatter import budget_truncate, json_envelope, to_json
 )
 @click.pass_context
 def agent_context(ctx, agent_id, n_agents):
-    """Generate per-worker context: write scope, read-only deps, and contracts."""
+    """Generate per-worker context: write scope, read-only deps, and contracts.
+
+    Extracts a single agent's partition from the full agent plan (see
+    ``agent-plan`` for the complete multi-agent view) and assembles a
+    focused context blob with write scope, read-only dependencies,
+    interface contracts, and coordination instructions.
+
+    \b
+    Examples:
+      roam agent-context 1
+      roam agent-context 2 --agents 4
+      roam --json agent-context 3 --agents 6
+      roam --detail agent-context 1 --agents 3
+
+    See also ``agent-plan`` (full multi-agent dependency-ordered view),
+    ``orchestrate`` (operational dispatch with merge order), and
+    ``partition`` (analytical metrics for partition layout).
+    """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
     ensure_index()

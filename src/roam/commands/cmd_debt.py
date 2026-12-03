@@ -2,16 +2,31 @@
 
 Core insight (CodeScene): unhealthy code in hotspots (frequently changed files)
 costs 15x more than unhealthy cold code.  debt_score = health_penalty * hotspot_factor.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because debt outputs are invocation-scoped technical-debt
+rollups (debt_score = health_penalty * hotspot_factor aggregated across
+the workspace) — not per-location code violations. The rollup describes
+a portfolio-level prioritization signal rather than a defect at a
+source coordinate; SARIF consumers scan for per-finding rule_id +
+region rows. When SARIF-shaped findings are needed, run the underlying
+detectors directly (``roam smells --sarif``, ``roam dead --sarif``,
+``roam complexity --sarif``) — debt rolls them up but does not produce
+novel per-finding rows. See action.yml _SUPPORTED_SARIF allowlist +
+W1175-RESEARCH propagation plan + W1224-audit memo.
 """
+
+from __future__ import annotations
 
 import os
 from collections import defaultdict
 
 import click
 
-from roam.commands.resolve import ensure_index
+from roam.capability import roam_capability
+from roam.commands.resolve import empty_corpus_state, ensure_index
 from roam.db.connection import batched_in, open_db
-from roam.output.formatter import format_table, json_envelope, loc, to_json
+from roam.output.formatter import echo_text_empty_corpus, format_table, json_envelope, loc, to_json
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -45,10 +60,15 @@ def _parent_dir(path):
 # ---------------------------------------------------------------------------
 
 
-def _compute_file_debt(conn):
+def _compute_file_debt(conn, warnings_out=None):
     """Compute per-file debt scores.
 
     Returns a list of dicts sorted by debt_score descending.
+
+    W607-BG: if *warnings_out* is provided, the cycle-detection inner block
+    surfaces a ``debt_cycle_detection_failed:<exc_class>:<detail>`` marker
+    instead of silently swallowing exceptions (Pattern-2 silent-fallback
+    FIXED IN PLACE).
     """
     # 1. Fetch file_stats rows (complexity, churn)
     file_stats = conn.execute("""
@@ -94,8 +114,14 @@ def _compute_file_debt(conn):
                     list(all_cycle_ids),
                 )
                 cycle_files = {r["file_id"] for r in rows}
-    except Exception:
-        pass  # graph not available — skip cycle detection
+    except Exception as exc:  # noqa: BLE001 -- top-level disclosure
+        # W607-BG: surface graph-substrate failure rather than silently
+        # swallowing. Pattern-2 silent-fallback FIXED IN PLACE — the
+        # bug is the success verdict on a degraded cycle scan, not the
+        # decision to keep going. cycle_files remains empty, which is the
+        # correct floor when the graph is unavailable.
+        if warnings_out is not None:
+            warnings_out.append(f"debt_cycle_detection_failed:{type(exc).__name__}:{exc}")
 
     # 3. God component membership (high fan-in + fan-out per file)
     god_files = set()
@@ -218,6 +244,24 @@ def _compute_file_debt(conn):
         )
 
     results.sort(key=lambda x: -x["debt_score"])
+
+    # annotate every result with a roi_band so JSON
+    # consumers (CI dashboards, agent triage flows) can filter on
+    # tier without re-deriving thresholds. The cutoffs are percentile-
+    # adaptive: top 10% = high, next 25% = medium, rest = low. A
+    # constant pass guarantees the bands are stable across re-runs of
+    # the same index.
+    if results:
+        n = len(results)
+        high_cutoff_idx = max(1, n // 10)
+        med_cutoff_idx = max(high_cutoff_idx, n // 4)
+        for i, r in enumerate(results):
+            if i < high_cutoff_idx:
+                r["roi_band"] = "high"
+            elif i < med_cutoff_idx:
+                r["roi_band"] = "medium"
+            else:
+                r["roi_band"] = "low"
     return results
 
 
@@ -476,14 +520,40 @@ def _group_by_directory(items):
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="debt",
+    category="health",
+    summary="Hotspot-weighted technical debt prioritization",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command()
-@click.option("--limit", "-n", default=20, help="Number of files to show (default 20)")
+@click.option(
+    "--limit",
+    "--top",
+    "-n",
+    "limit",
+    type=click.IntRange(min=0),
+    default=20,
+    help="Number of files to show (default 20; 0 = all). In grouped JSON, applies per directory.",
+)  # W1142: --top alias
 @click.option("--by-kind", "by_kind", is_flag=True, help="Group results by parent directory")
 @click.option("--threshold", type=float, default=None, help="Only show files above this debt score")
 @click.option("--roi", is_flag=True, help="Estimate refactoring ROI (developer-hours saved/quarter).")
 @click.pass_context
 def debt(ctx, limit, by_kind, threshold, roi):
     """Hotspot-weighted technical debt prioritization.
+
+    Unlike ``complexity`` (which ranks individual symbols by cognitive
+    complexity), this command combines multiple health signals at the file
+    level, weighted by churn frequency.
 
     Combines code health signals (complexity, cycles, god components, dead
     exports) with churn hotspot data. Files that are both unhealthy AND
@@ -495,26 +565,131 @@ def debt(ctx, limit, by_kind, threshold, roi):
     \b
     health_penalty = complexity*0.4 + cycles*0.3 + god*0.2 + dead*0.1
     hotspot_factor = max(1.0, churn_percentile * 3)   # up to 3x for hot files
+
+    \b
+    Examples:
+      roam debt
+      roam debt --threshold 50 --top 30
+      roam debt --by-kind
+      roam debt --roi
+
+    See also ``health`` (whole-codebase score), ``complexity`` (per-symbol
+    cognitive metrics), and ``suggest-refactoring`` (concrete refactoring
+    proposals ranked by ROI).
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
     ensure_index()
 
-    with open_db(readonly=True) as conn:
-        all_items = _compute_file_debt(conn)
+    # W607-BG -- substrate-CALL marker plumbing on the debt-prioritization
+    # surface. cmd_debt is the paired aggregator to cmd_health (W607-M +
+    # W607-BA) on the DB-substrate family: cycles, god_components,
+    # complexity, dead exports, churn percentile, coupling intensity.
+    # The substrate boundaries we wrap:
+    #
+    #   * compute_file_debt      -- the per-file score aggregator (loads
+    #                               file_stats + cycles + god + dead +
+    #                               coupling, builds debt_score). Carries
+    #                               the inline cycle_detection sub-marker.
+    #   * summary_stats          -- aggregate project-level rollup
+    #   * improvement_suggestions -- actionable suggestions block
+    #   * estimate_refactoring_roi -- the ROI prioritization core
+    #                                  (developer-hours saved / quarter)
+    #   * group_by_directory     -- --by-kind grouping
+    #
+    # Marker family ``debt_<phase>_failed:<exc_class>:<detail>``. Empty
+    # bucket -> no field added -> byte-identical envelope on the happy
+    # path (W607-A..BA parity discipline). Threads into BOTH the top-level
+    # ``warnings_out`` (preserved-list-field discipline) AND
+    # ``summary.warnings_out`` + ``summary.partial_success=True``.
+    #
+    # ROI-degradation discipline: a raise inside _estimate_refactoring_roi
+    # surfaces the marker, returns the empty default ({}, {}), and the
+    # debt items still emit in raw debt_score order (which is the natural
+    # severity fallback when the ROI ranking layer collapses).
+    _w607bg_warnings_out: list[str] = []
 
-        if not all_items:
+    def _run_check_bg(phase, fn, *args, default=None, **kwargs):
+        """Run one substrate helper with W607-BG marker emission.
+
+        On a clean call the result is returned as-is. On an uncaught
+        exception, surface a
+        ``debt_<phase>_failed:<exc_class>:<detail>`` marker via
+        ``_w607bg_warnings_out`` and return *default* -- the envelope
+        still emits cleanly with the remaining substrates.
+        """
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 -- top-level disclosure
+            _w607bg_warnings_out.append(f"debt_{phase}_failed:{type(exc).__name__}:{exc}")
+            return default
+
+    with open_db(readonly=True) as conn:
+        # B4 (Pattern-2): on a 0-symbol corpus, debt is computed from file_stats
+        # over non-code files (e.g. README.md) and reports a misleading "low debt
+        # — top hotspot: README.md". There is no CODE to carry debt. Disclose the
+        # empty corpus explicitly rather than analyzing docs as if they were code.
+        # (Distinct from the `not all_items` branch below, which fires when no
+        # file_stats exist at all.)
+        _empty = empty_corpus_state(conn)
+        if _empty is not None:
+            empty_verdict = "no code indexed — 0 symbols in corpus (run `roam index --force`)"
             if json_mode:
                 click.echo(
                     to_json(
                         json_envelope(
                             "debt",
-                            summary={"total_files": 0, "total_debt": 0},
+                            summary={
+                                "verdict": empty_verdict,
+                                "total_files": 0,
+                                "total_debt": 0,
+                                **_empty,
+                            },
                             items=[],
                         )
                     )
                 )
             else:
+                echo_text_empty_corpus(_empty)
+                click.echo(f"VERDICT: {empty_verdict}")
+            return
+
+        all_items = _run_check_bg(
+            "compute_file_debt",
+            _compute_file_debt,
+            conn,
+            warnings_out=_w607bg_warnings_out,
+            default=[],
+        )
+        if all_items is None:
+            all_items = []
+
+        if not all_items:
+            if json_mode:
+                # W607-BG: thread substrate-CALL markers into the empty
+                # path too -- a raise in compute_file_debt collapses
+                # all_items to [] and would otherwise hide the lineage.
+                _empty_summary = {
+                    "verdict": "no debt data — run roam index first",
+                    "total_files": 0,
+                    "total_debt": 0,
+                }
+                _empty_kwargs: dict = {"summary": _empty_summary, "items": []}
+                if _w607bg_warnings_out:
+                    _empty_summary["warnings_out"] = list(_w607bg_warnings_out)
+                    _empty_summary["partial_success"] = True
+                    _empty_kwargs["warnings_out"] = list(_w607bg_warnings_out)
+                click.echo(
+                    to_json(
+                        json_envelope(
+                            "debt",
+                            **_empty_kwargs,
+                        )
+                    )
+                )
+            else:
+                click.echo("VERDICT: no debt data — run roam index first")
+                click.echo()
                 click.echo("No file stats available. Run `roam index` first.")
             return
 
@@ -522,14 +697,72 @@ def debt(ctx, limit, by_kind, threshold, roi):
         if threshold is not None:
             all_items = [r for r in all_items if r["debt_score"] >= threshold]
 
-        stats = _summary_stats(all_items)
-        suggestions = _improvement_suggestions(all_items)
+        stats = _run_check_bg(
+            "summary_stats",
+            _summary_stats,
+            all_items,
+            default={
+                "total_files": 0,
+                "total_debt": 0,
+                "mean_debt": 0,
+                "median_debt": 0,
+                "worst_quartile_debt": 0,
+                "worst_quartile_files": 0,
+                "files_with_cycles": 0,
+                "files_with_god_components": 0,
+                "hotspot_files": 0,
+            },
+        )
+        suggestions = _run_check_bg(
+            "improvement_suggestions",
+            _improvement_suggestions,
+            all_items,
+            default=[],
+        )
+
+        # Build verdict
+        _n_cycles = stats["files_with_cycles"]
+        _n_gods = stats["files_with_god_components"]
+        _n_hotspots = stats["hotspot_files"]
+        _has_structural_signals = _n_cycles > 0 or _n_gods > 0 or _n_hotspots > 0
+        _debt_label = (
+            "low debt"
+            if stats["mean_debt"] < 0.1
+            else "high debt"
+            if stats["mean_debt"] >= 0.3 and _has_structural_signals
+            else "moderate debt"
+        )
+        # append top-1 hotspot to the verdict so the
+        # one-line summary tells you WHERE to look first, not just IF
+        # there's debt.
+        top_hint = ""
+        if all_items:
+            top1 = all_items[0]
+            top_hint = f" — top hotspot: {top1['path']} (score={top1['debt_score']})"
+        _debt_verdict = (
+            f"{_debt_label}: {_n_cycles} cycle files, "
+            f"{_n_gods} god components, {_n_hotspots} hotspots "
+            f"across {stats['total_files']} files{top_hint}"
+        )
+
         roi_summary, roi_by_path = ({}, {})
         if roi:
-            roi_summary, roi_by_path = _estimate_refactoring_roi(
+            # W607-BG: ROI-degradation discipline. If
+            # ``_estimate_refactoring_roi`` raises, fall back to the empty
+            # tuple ({}, {}). Downstream code already treats absent ROI as
+            # "no roi payload" -- the debt items emit in raw debt_score
+            # order, which is the natural severity fallback when the ROI
+            # ranking layer collapses.
+            _roi_result = _run_check_bg(
+                "estimate_refactoring_roi",
+                _estimate_refactoring_roi,
                 all_items,
-                top_n=max(limit, 10),
+                top_n=max(limit, 10) if limit else len(all_items),
+                default=({}, {}),
             )
+            if _roi_result is None:
+                _roi_result = ({}, {})
+            roi_summary, roi_by_path = _roi_result
 
         def _roi_payload(path):
             entry = roi_by_path.get(path)
@@ -545,11 +778,43 @@ def debt(ctx, limit, by_kind, threshold, roi):
 
         # --- Grouped by directory ---
         if by_kind:
-            groups = _group_by_directory(all_items)
+            groups = _run_check_bg(
+                "group_by_directory",
+                _group_by_directory,
+                all_items,
+                default=[],
+            )
+            if groups is None:
+                groups = []
+
+            grouped_count = sum(len(g["files"][: limit or None]) for g in groups)
+            grouped_population = sum(len(g["files"]) for g in groups)
+            grouped_truncated = grouped_count < grouped_population
+            grouped_warnings = list(_w607bg_warnings_out)
+            if grouped_truncated:
+                grouped_warnings.append(
+                    f"truncated to {grouped_count} of {grouped_population} — pass --limit larger to see more"
+                )
 
             if json_mode:
+                # W607-BG: thread substrate markers into BOTH
+                # summary.warnings_out (with partial_success=True flip)
+                # AND top-level warnings_out (preserved-list-field
+                # discipline). Empty bucket -> no field added -> byte-
+                # identical envelope on the happy path.
+                _grouped_summary = {
+                    **stats,
+                    "verdict": _debt_verdict,
+                    "count": grouped_count,
+                    "total_count": len(all_items),
+                    "limit": limit,
+                    "truncated": grouped_truncated,
+                }
+                if grouped_warnings:
+                    _grouped_summary["warnings_out"] = grouped_warnings
+                    _grouped_summary["partial_success"] = True
                 payload = {
-                    "summary": stats,
+                    "summary": _grouped_summary,
                     "budget": token_budget,
                     "suggestions": suggestions,
                     "grouping": "directory",
@@ -568,7 +833,7 @@ def debt(ctx, limit, by_kind, threshold, roi):
                                     "hotspot_factor": f["hotspot_factor"],
                                     **({"roi": _roi_payload(f["path"])} if roi and _roi_payload(f["path"]) else {}),
                                 }
-                                for f in g["files"][:limit]
+                                for f in g["files"][: limit or None]
                             ],
                         }
                         for g in groups
@@ -576,10 +841,14 @@ def debt(ctx, limit, by_kind, threshold, roi):
                 }
                 if roi:
                     payload["roi"] = roi_summary
+                if grouped_warnings:
+                    payload["warnings_out"] = list(grouped_warnings)
                 click.echo(to_json(json_envelope("debt", **payload)))
                 return
 
             # Text output: grouped
+            click.echo(f"VERDICT: {_debt_verdict}")
+            click.echo()
             click.echo("=== Technical Debt by Directory ===\n")
             _print_summary(stats, suggestions)
             if roi and roi_summary:
@@ -594,7 +863,7 @@ def debt(ctx, limit, by_kind, threshold, roi):
                 )
             click.echo()
 
-            for g in groups[:limit]:
+            for g in groups[: limit or None]:
                 click.echo(
                     f"  {g['directory']}/  "
                     f"({g['file_count']} files, "
@@ -603,18 +872,42 @@ def debt(ctx, limit, by_kind, threshold, roi):
                     f"max={g['max_debt']:.3f})"
                 )
                 # Show top 5 files per group
-                for f in g["files"][:5]:
+                for f in g["files"][: 5 if limit else None]:
                     click.echo(f"    {f['debt_score']:.3f}  {os.path.basename(f['path'])}")
-            if len(groups) > limit:
+                if limit and len(g["files"]) > 5:
+                    click.echo(f"    (+{len(g['files']) - 5} more files; use --limit 0 to show all)")
+            if limit and len(groups) > limit:
                 click.echo(f"\n  (+{len(groups) - limit} more directories)")
             return
 
         # --- Flat list (default) ---
-        display = all_items[:limit]
+        # W1142-followup: cap-hit disclosure. ``all_items`` is the
+        # post-threshold full population; ``display`` is the limited slice.
+        total_items_full = len(all_items)
+        display = all_items[: limit or None]
+        items_truncated = total_items_full > len(display)
+        _cap_summary = {
+            "count": len(display),
+            "total_count": total_items_full,
+            "truncated": items_truncated,
+            "limit": limit,
+        }
+        _warnings_out: list[str] = []
+        if items_truncated:
+            _warnings_out.append(f"truncated to {len(display)} of {total_items_full} — pass --limit larger to see more")
+        # W607-BG: merge substrate-CALL markers onto the same
+        # warnings_out axis as the pre-existing W1142 cap-hit warning.
+        # Empty bucket -> no change -> byte-identical envelope on the
+        # happy path.
+        _warnings_out.extend(_w607bg_warnings_out)
 
         if json_mode:
+            _summary = {**stats, "verdict": _debt_verdict, **_cap_summary}
+            if _warnings_out:
+                _summary["warnings_out"] = _warnings_out
+                _summary["partial_success"] = True
             payload = {
-                "summary": stats,
+                "summary": _summary,
                 "budget": token_budget,
                 "suggestions": suggestions,
                 "items": [
@@ -645,10 +938,17 @@ def debt(ctx, limit, by_kind, threshold, roi):
             }
             if roi:
                 payload["roi"] = roi_summary
+            # W607-BG: top-level warnings_out mirror (preserved-list-field
+            # discipline). The summary mirror lives inside ``_summary``
+            # above; this is the top-level companion field.
+            if _warnings_out:
+                payload["warnings_out"] = list(_warnings_out)
             click.echo(to_json(json_envelope("debt", **payload)))
             return
 
         # Text output: flat
+        click.echo(f"VERDICT: {_debt_verdict}")
+        click.echo()
         click.echo("=== Technical Debt (hotspot-weighted) ===\n")
         _print_summary(stats, suggestions)
         if roi and roi_summary:
@@ -704,7 +1004,7 @@ def debt(ctx, limit, by_kind, threshold, roi):
 
         click.echo(format_table(headers, table_rows))
 
-        remaining = len(all_items) - limit
+        remaining = len(all_items) - len(display)
         if remaining > 0:
             click.echo(f"\n  (+{remaining} more files, use --limit to show more)")
 

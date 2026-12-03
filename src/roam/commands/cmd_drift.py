@@ -1,4 +1,12 @@
-"""Detect ownership drift: where declared owners differ from actual contributors."""
+"""Detect ownership drift: where declared owners differ from actual contributors.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because drift outputs are invocation-scoped declared-vs-actual
+ownership-mismatch rankings (per-path CODEOWNERS / contributor-blame
+deltas) — not per-location code violations. See action.yml
+_SUPPORTED_SARIF allowlist + W1175-RESEARCH propagation plan +
+W1224-audit memo.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +16,9 @@ from collections import defaultdict
 
 import click
 
-from roam.commands.cmd_codeowners import find_codeowners, parse_codeowners, resolve_owners
+from roam.capability import roam_capability
+from roam.commands.cmd_simulate_departure import compute_file_ownership as _compute_file_ownership_by_file_ids
+from roam.commands.codeowners_helpers import find_codeowners, parse_codeowners, resolve_owners
 from roam.commands.resolve import ensure_index
 from roam.db.connection import find_project_root, open_db
 from roam.output.formatter import format_table, json_envelope, to_json
@@ -33,52 +43,22 @@ def _compute_time_decay(days_old: float, half_life: float = _HALF_LIFE_DAYS) -> 
     return math.pow(0.5, days_old / half_life)
 
 
-def compute_file_ownership(
+def _compute_file_ownership_for_file(
     conn,
     file_id: int,
     now_ts: int | None = None,
 ) -> dict[str, float]:
-    """Compute time-decayed ownership scores for a file.
+    """Backward-compatible single-file wrapper for drift/watch callers."""
+    ownership_by_file = _compute_file_ownership_by_file_ids(
+        conn,
+        [file_id],
+        now=now_ts,
+        half_life_days=_HALF_LIFE_DAYS,
+    )
+    return ownership_by_file.get(file_id, {})
 
-    Queries ``git_file_changes`` joined with ``git_commits`` to get
-    per-author, per-commit contribution data.  Each contribution
-    (lines_added + lines_removed) is weighted by exponential time decay
-    so recent work counts more.
 
-    Returns a dict mapping author name to normalised ownership share
-    (values sum to 1.0).  Returns an empty dict if the file has no
-    git history.
-    """
-    if now_ts is None:
-        now_ts = int(time.time())
-
-    rows = conn.execute(
-        """SELECT gc.author,
-                  gfc.lines_added + gfc.lines_removed AS churn,
-                  gc.timestamp
-           FROM git_file_changes gfc
-           JOIN git_commits gc ON gfc.commit_id = gc.id
-           WHERE gfc.file_id = ?""",
-        (file_id,),
-    ).fetchall()
-
-    if not rows:
-        return {}
-
-    author_scores: dict[str, float] = defaultdict(float)
-    for row in rows:
-        author = row["author"]
-        churn = row["churn"] or 0
-        ts = row["timestamp"] or 0
-        days_old = max(0.0, (now_ts - ts) / 86400.0)
-        weight = _compute_time_decay(days_old)
-        author_scores[author] += churn * weight
-
-    total = sum(author_scores.values())
-    if total <= 0:
-        return {}
-
-    return {author: score / total for author, score in author_scores.items()}
+compute_file_ownership = _compute_file_ownership_for_file
 
 
 def _normalise_name(name: str) -> str:
@@ -130,6 +110,20 @@ def _top_contributor(ownership_shares: dict[str, float]) -> tuple[str, float]:
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="drift",
+    category="reports",
+    summary="Detect ownership drift: where declared owners differ from actual contributors",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("drift")
 @click.option(
     "--threshold",
@@ -138,9 +132,31 @@ def _top_contributor(ownership_shares: dict[str, float]) -> tuple[str, float]:
     help="Drift threshold (0-1, default 0.5)",
 )
 @click.option("--limit", default=30, help="Max items to display")
+@click.option(
+    "--by-team",
+    is_flag=True,
+    help=(
+        "Aggregate drift by declared owner / team and print an "
+        "ownership-realisation table — what fraction of each team's "
+        "declared files are actually owned by their declared owner."
+    ),
+)
 @click.pass_context
-def drift(ctx, threshold, limit):
-    """Detect ownership drift: where declared owners differ from actual contributors."""
+def drift(ctx, threshold, limit, by_team):
+    """Detect ownership drift: where declared owners differ from actual contributors.
+
+    Unlike ``codeowners`` (which shows static ownership coverage and unowned
+    files), this command computes time-decayed ownership drift scores --
+    highlighting files where declared CODEOWNERS no longer match recent commit
+    activity. See also ``simulate-departure`` for bus-factor modeling.
+
+    With ``--by-team``, prints a summary table aggregating drift by
+    declared owner: how many files each team owns, how many of those are
+    drifting, and the team's *ownership-realisation rate* (fraction of
+    owned files where the declared owner is also the de-facto top
+    contributor). Low realisation = blurry team boundaries / poor
+    autonomy.
+    """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     budget = ctx.obj.get("budget", 0) if ctx.obj else 0
     ensure_index()
@@ -230,16 +246,45 @@ def drift(ctx, threshold, limit):
                 click.echo("VERDICT: No files matched by CODEOWNERS rules")
             return
 
-        # Compute time-decayed ownership and drift for each owned file
+        # Compute time-decayed ownership and drift for each owned file.
+        # Track every owned file (not just drifting ones) so --by-team
+        # can compute per-team ownership-realisation rates over the
+        # full team scope, not just the drifting subset.
         drift_entries: list[dict] = []
+        per_owner_files: dict[str, dict[str, int]] = defaultdict(lambda: {"owned": 0, "drifted": 0, "realised": 0})
+        ownership_by_file = _compute_file_ownership_by_file_ids(
+            conn,
+            [int(fo["file_id"]) for fo in owned_files],
+            now=now_ts,
+            half_life_days=_HALF_LIFE_DAYS,
+        )
+        # W1530: a file with no git history cannot be analysed, and it used
+        # to be dropped from the numerator while staying in the denominator.
+        # Count it instead of swallowing it: it is neither drifting nor
+        # not-drifting, it is unmeasured, and both the percentage and the
+        # verdict have to say so.
+        unanalysable: list[str] = []
         for fo in owned_files:
-            shares = compute_file_ownership(conn, fo["file_id"], now_ts)
+            shares = ownership_by_file.get(fo["file_id"], {})
             if not shares:
-                # No git history for this file -- skip
+                # No git history for this file -- it cannot be analysed.
+                unanalysable.append(fo["path"])
                 continue
 
             dscore = compute_drift_score(fo["owners"], shares)
             top_name, top_share = _top_contributor(shares)
+
+            for declared in fo["owners"]:
+                stats = per_owner_files[declared]
+                stats["owned"] += 1
+                if dscore >= threshold:
+                    stats["drifted"] += 1
+                # Realisation: declared owner string is also the actual
+                # top contributor. The CODEOWNERS owner can be a team
+                # ``@org/backend`` or an individual ``@alice`` — we
+                # match either by name component (alice == top_name).
+                if _matches_actual(declared, top_name):
+                    stats["realised"] += 1
 
             if dscore >= threshold:
                 drift_entries.append(
@@ -259,8 +304,13 @@ def drift(ctx, threshold, limit):
         drift_entries.sort(key=lambda e: e["drift_score"], reverse=True)
 
         total_owned = len(owned_files)
+        # W1530: the rate is over what was actually measured. ``total_owned``
+        # is kept as the CODEOWNERS-match count -- it answers a different,
+        # still-useful question, and dropping it would make a broken
+        # CODEOWNERS glob and a shallow clone report the same 0.
+        analysed_owned = total_owned - len(unanalysable)
         drift_count = len(drift_entries)
-        drift_pct = round(drift_count * 100 / total_owned, 1) if total_owned else 0.0
+        drift_pct = round(drift_count * 100 / analysed_owned, 1) if analysed_owned else 0.0
         avg_drift = round(sum(e["drift_score"] for e in drift_entries) / drift_count, 2) if drift_count else 0.0
         highest_entry = drift_entries[0] if drift_entries else None
 
@@ -280,41 +330,51 @@ def drift(ctx, threshold, limit):
                     common = _common_directory(paths)
                     recommendations.append(f"{contrib} should be added as owner for {len(paths)} files in {common}")
 
-        # Build verdict
+        # Build verdict. W1530: the subject of the sentence is what was
+        # analysed, never the CODEOWNERS-match count, and when the two
+        # differ the verdict names both so it reads standalone (LAW 6).
+        scope = f"{analysed_owned} of {total_owned}" if unanalysable else f"{total_owned}"
         if drift_count == 0:
-            verdict = f"No ownership drift detected (threshold={threshold}, {total_owned} owned files analysed)"
+            verdict = f"No ownership drift detected (threshold={threshold}, {scope} owned files analysed)"
         else:
-            verdict = f"{drift_count} files with ownership drift ({drift_pct}% of {total_owned} owned files)"
+            noun = "analysed owned files" if unanalysable else "owned files"
+            verdict = f"{drift_count} files with ownership drift ({drift_pct}% of {analysed_owned} {noun})"
+
+        team_summary = _build_team_summary(per_owner_files) if per_owner_files else []
 
         # --- JSON output ---
         if json_mode:
-            click.echo(
-                to_json(
-                    json_envelope(
-                        "drift",
-                        budget=budget,
-                        summary={
-                            "verdict": verdict,
-                            "total_files": len(all_files),
-                            "owned_files": total_owned,
-                            "drift_files": drift_count,
-                            "drift_pct": drift_pct,
-                            "avg_drift_score": avg_drift,
-                            "highest_drift": (
-                                {
-                                    "path": highest_entry["path"],
-                                    "score": highest_entry["drift_score"],
-                                }
-                                if highest_entry
-                                else None
-                            ),
-                            "threshold": threshold,
-                        },
-                        drift=drift_entries[:limit],
-                        recommendations=recommendations,
-                    )
-                )
-            )
+            envelope_payload: dict = {
+                "summary": {
+                    "verdict": verdict,
+                    "total_files": len(all_files),
+                    "owned_files": total_owned,
+                    "drift_files": drift_count,
+                    "drift_pct": drift_pct,
+                    "avg_drift_score": avg_drift,
+                    "highest_drift": (
+                        {
+                            "path": highest_entry["path"],
+                            "score": highest_entry["drift_score"],
+                        }
+                        if highest_entry
+                        else None
+                    ),
+                    "threshold": threshold,
+                    # W1530: additive, so no consumer loses a number it had.
+                    "analysed_owned_files": analysed_owned,
+                    "unanalysed_owned_files": len(unanalysable),
+                },
+                "drift": drift_entries[:limit],
+                "recommendations": recommendations,
+            }
+            if unanalysable:
+                envelope_payload["summary"]["partial_success"] = True
+                envelope_payload["summary"]["incomplete_reasons"] = ["no_git_history"]
+                envelope_payload["unanalysed_files"] = sorted(unanalysable)[:limit]
+            if by_team:
+                envelope_payload["team_summary"] = team_summary
+            click.echo(to_json(json_envelope("drift", budget=budget, **envelope_payload)))
             return
 
         # --- Text output ---
@@ -346,18 +406,85 @@ def drift(ctx, threshold, limit):
 
         # Summary
         click.echo("  Summary:")
-        click.echo(f"    Files analysed: {total_owned}")
+        click.echo(f"    Files analysed: {analysed_owned}")
+        if unanalysable:
+            shown = sorted(unanalysable)[:3]
+            more = f" (+{len(unanalysable) - len(shown)} more)" if len(unanalysable) > len(shown) else ""
+            click.echo(f"    Files skipped (no git history): {len(unanalysable)} -- {', '.join(shown)}{more}")
         click.echo(f"    Files with drift: {drift_count} ({drift_pct}%)")
         click.echo(f"    Average drift score: {avg_drift}")
         if highest_entry:
             click.echo(f"    Highest drift: {highest_entry['path']} ({highest_entry['drift_score']:.2f})")
         click.echo()
 
+        # --by-team summary table
+        if by_team and team_summary:
+            click.echo("  Team / Owner summary:")
+            click.echo(
+                format_table(
+                    ["Owner", "Files", "Drifted", "Realised", "Realisation %"],
+                    [
+                        [
+                            row["owner"],
+                            str(row["owned"]),
+                            f"{row['drifted']} ({row['drift_pct']}%)",
+                            str(row["realised"]),
+                            f"{row['realisation_pct']}%",
+                        ]
+                        for row in team_summary
+                    ],
+                )
+            )
+            if unanalysable:
+                # W1530: per_owner_files is fed from the same loop, so an
+                # owner whose files are ALL unanalysable has no row at all.
+                # Say that rather than let the table read as full coverage.
+                click.echo(
+                    f"    NOTE: {len(unanalysable)} owned file(s) have no git history and are "
+                    f"absent from these counts; an owner whose files are all unanalysed has no row."
+                )
+            click.echo()
+
         # Recommendations
         if recommendations:
             click.echo("  Recommendations:")
             for rec in recommendations:
                 click.echo(f"    - {rec}")
+
+
+def _matches_actual(declared: str, actual_top: str) -> bool:
+    """Loose match between a CODEOWNERS owner ('@alice', '@org/backend')
+    and a git author name. Strips the ``@`` and any ``org/`` prefix and
+    compares case-insensitively after normalisation. Falls back to a
+    substring check so 'Alice Cooper' matches '@alice'."""
+    if not declared or not actual_top:
+        return False
+    cleaned = declared.lstrip("@").rsplit("/", 1)[-1].lower()
+    actual = _normalise_name(actual_top).lower()
+    if not cleaned or not actual:
+        return False
+    return cleaned in actual or actual in cleaned
+
+
+def _build_team_summary(per_owner_files: dict[str, dict[str, int]]) -> list[dict]:
+    """Return a sorted list of per-team ownership stats."""
+    rows = []
+    for owner, s in per_owner_files.items():
+        owned = s["owned"]
+        if owned == 0:
+            continue
+        rows.append(
+            {
+                "owner": owner,
+                "owned": owned,
+                "drifted": s["drifted"],
+                "drift_pct": round(s["drifted"] * 100 / owned, 1),
+                "realised": s["realised"],
+                "realisation_pct": round(s["realised"] * 100 / owned, 1),
+            }
+        )
+    rows.sort(key=lambda r: (-r["owned"], r["owner"]))
+    return rows
 
 
 def _common_directory(paths: list[str]) -> str:

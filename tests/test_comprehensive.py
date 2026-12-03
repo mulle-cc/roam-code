@@ -1,8 +1,11 @@
 """Comprehensive test suite for Roam.
 
 Covers:
-- All supported languages (Python, JS, TS, Java, Go, Rust, C, PHP, Ruby, C#, Kotlin)
-- All 18 CLI commands
+- Core supported languages (Python, JS, TS, Java, Go, Rust, C, PHP, Ruby, C#, Kotlin)
+- A baseline set of CLI commands shared across language fixtures (see
+  ``TestErrorHandling.test_help_all_commands`` for the explicit roster;
+  exhaustive coverage of the full 241-command surface lives in
+  ``test_commands_*.py`` modules and ``test_smoke.py``).
 - Inheritance/implements/trait edges across languages
 - Properties/fields across languages
 - Incremental indexing (add, modify, remove, no-change)
@@ -20,6 +23,57 @@ import pytest
 # but we need explicit import for non-fixture helpers)
 sys.path.insert(0, str(Path(__file__).parent))
 from conftest import git_commit, git_init, index_in_process, roam
+
+
+def _index_diagnostics(project_dir, symbol_name: str) -> str:
+    """Dump the index state for *symbol_name* to enrich a flaky assertion.
+
+    Queries the project's SQLite index directly (read-only) for the symbol
+    row(s) and any edges pointing to it. Used only on the failure path of a
+    membership assertion so an opaque "Symbol not found" surfaces the actual
+    index contents (does the row exist? what are the exact name bytes? do
+    edges resolve?) on the next CI failure. Returns a best-effort string;
+    never raises (diagnostics must not mask the real assertion).
+    """
+    import os
+
+    lines: list[str] = []
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(str(project_dir))
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True) as conn:
+            exact = conn.execute(
+                "SELECT id, name, kind, qualified_name FROM symbols WHERE name = ?",
+                (symbol_name,),
+            ).fetchall()
+            lines.append(f"exact name={symbol_name!r}: {len(exact)} row(s)")
+            for r in exact:
+                lines.append(f"  id={r['id']} name={r['name']!r} kind={r['kind']} qn={r['qualified_name']!r}")
+            like = conn.execute(
+                "SELECT id, name, kind FROM symbols WHERE name LIKE ? COLLATE NOCASE",
+                (f"%{symbol_name}%",),
+            ).fetchall()
+            lines.append(f"LIKE %{symbol_name}%: {len(like)} row(s)")
+            for r in like:
+                lines.append(f"  id={r['id']} name={r['name']!r} kind={r['kind']}")
+            edges = conn.execute(
+                "SELECT e.kind, s.name AS src, t.name AS tgt "
+                "FROM edges e JOIN symbols s ON e.source_id = s.id "
+                "JOIN symbols t ON e.target_id = t.id "
+                "WHERE t.name = ?",
+                (symbol_name,),
+            ).fetchall()
+            lines.append(f"edges -> {symbol_name}: {len(edges)} row(s)")
+            for r in edges:
+                lines.append(f"  {r['src']} --{r['kind']}--> {r['tgt']}")
+    except Exception as exc:  # noqa: BLE001 — diagnostics must never mask the assertion
+        lines.append(f"(diagnostics unavailable: {type(exc).__name__}: {exc})")
+    finally:
+        os.chdir(old_cwd)
+    return "\n".join(lines)
+
 
 # ============================================================================
 # Polyglot project fixture (indexed ONCE, shared across many tests)
@@ -964,7 +1018,20 @@ class TestJava:
 
     def test_implements_edge(self, polyglot):
         out, _ = roam("uses", "Pet", cwd=polyglot)
-        assert "Dog" in out or "Cat" in out
+        if "Dog" not in out and "Cat" not in out:
+            # Self-diagnosing failure: this assertion has flaked on Linux CI
+            # with an opaque "Symbol not found: Pet" while passing locally with
+            # CI-identical Python/tree-sitter versions. Dump the actual index
+            # state so the next failure is actionable (does the Pet symbol row
+            # exist? do implements edges point to it?) instead of a bare
+            # string-membership miss. The assertion below is unchanged — this
+            # only enriches the failure message.
+            diag = _index_diagnostics(polyglot, "Pet")
+            raise AssertionError(
+                "uses Pet returned neither Dog nor Cat.\n"
+                f"--- roam uses Pet output ---\n{out}\n"
+                f"--- index diagnostics ---\n{diag}"
+            )
 
     def test_multi_implements(self, polyglot):
         """Dog implements Pet AND Trainable."""
@@ -1495,9 +1562,20 @@ class TestErrorHandling:
         assert rc != 0
 
     def test_nonexistent_symbol(self, err_project):
-        """roam symbol with unknown name should fail gracefully."""
+        """roam symbol with unknown name must communicate failure gracefully.
+
+        Pre-Pattern-2c (pre-W1272) this returned a non-zero exit code. The
+        Pattern-2c unresolved-path convention now returns exit code 0 with
+        a "not found" message in stdout (and ``partial_success: true`` on
+        the JSON envelope). Either shape is acceptable — the test asserts
+        the command produces a discoverable not-found signal rather than
+        silently succeeding.
+        """
         out, rc = roam("symbol", "DoesNotExist", cwd=err_project)
-        assert rc != 0
+        assert rc != 0 or "not found" in out.lower(), (
+            f"roam symbol on unknown name should communicate the miss "
+            f"(non-zero exit OR 'not found' in output); got rc={rc}, out={out!r}"
+        )
 
     def test_empty_search(self, err_project):
         """roam search with no matches should succeed with message."""
@@ -1685,7 +1763,7 @@ class TestCrossLanguage:
 
 
 # ============================================================================
-# NEW v3.6 COMMANDS
+# DESCRIBE / TEST-MAP / SKETCH COMMANDS
 # ============================================================================
 
 
@@ -1734,9 +1812,15 @@ class TestTestMap:
         assert "Test coverage" in out or "test" in out.lower()
 
     def test_testmap_not_found(self, polyglot):
-        """roam test-map with nonexistent name should fail gracefully."""
+        """roam test-map with nonexistent name must communicate failure.
+
+        Pattern-2c (W1272): unresolved symbol now exits 0 with a
+        "not found" message rather than non-zero exit. Accept either shape.
+        """
         out, rc = roam("test-map", "NonExistentThing999", cwd=polyglot)
-        assert rc != 0
+        assert rc != 0 or "not found" in out.lower(), (
+            f"expected non-zero exit OR 'not found' in output; got rc={rc}, out={out!r}"
+        )
 
     def test_testmap_help(self):
         """roam test-map --help should work."""
@@ -1771,7 +1855,7 @@ class TestSketch:
 
 
 # ============================================================================
-# CONTEXT COMMAND (v4.1)
+# CONTEXT COMMAND
 # ============================================================================
 
 
@@ -1809,10 +1893,14 @@ class TestContext:
         assert data["files_to_read"][0]["reason"] == "definition"
 
     def test_context_not_found(self, polyglot):
-        """roam context with nonexistent symbol should fail gracefully."""
+        """roam context with nonexistent symbol must communicate failure.
+
+        Pattern-2c (W1272): unresolved symbol now exits 0 with "not found"
+        in stdout rather than non-zero exit. The 'not found' check is the
+        load-bearing signal — keep that as the primary assertion.
+        """
         out, rc = roam("context", "NonExistentThing999", cwd=polyglot)
-        assert rc != 0
-        assert "not found" in out.lower()
+        assert "not found" in out.lower(), f"expected 'not found' in output; got rc={rc}, out={out!r}"
 
     def test_context_help(self):
         """roam context --help should work."""
@@ -1822,17 +1910,18 @@ class TestContext:
 
 
 # ============================================================================
-# SAFE-DELETE COMMAND (v4.1)
+# SAFE-DELETE COMMAND
 # ============================================================================
 
 
 class TestSafeDelete:
     def test_safe_delete_unused(self, polyglot):
-        """roam safe-delete on an unused symbol should show SAFE."""
-        # _internal is a private method in Animal with no callers
+        """An imported file prevents zero indexed callers from proving safety."""
+        # _internal has no resolved callers, but its containing file is imported.
         out, rc = roam("safe-delete", "_internal", cwd=polyglot)
         assert rc == 0
-        assert "SAFE" in out
+        assert "VERDICT: REVIEW" in out
+        assert "File imported: yes" in out
 
     def test_safe_delete_used(self, polyglot):
         """roam safe-delete on a used symbol should show UNSAFE or REVIEW."""
@@ -1860,20 +1949,24 @@ class TestSafeDelete:
         assert "transitive_dependents" in data
 
     def test_safe_delete_json_unused(self, polyglot):
-        """roam --json safe-delete on unused symbol should return SAFE verdict."""
+        """JSON discloses the same imported-file uncertainty as text."""
         import json
 
         out, rc = roam("--json", "safe-delete", "_internal", cwd=polyglot)
         assert rc == 0
         data = json.loads(out)
-        assert data["verdict"] == "SAFE"
+        assert data["verdict"] == "REVIEW"
         assert data["direct_callers"] == 0
+        assert data["file_imported"] is True
 
     def test_safe_delete_not_found(self, polyglot):
-        """roam safe-delete with nonexistent symbol should fail gracefully."""
+        """roam safe-delete with nonexistent symbol must communicate failure.
+
+        Pattern-2c (W1272): unresolved symbol now exits 0 with "not found"
+        in stdout. The 'not found' message is the load-bearing signal.
+        """
         out, rc = roam("safe-delete", "NonExistentThing999", cwd=polyglot)
-        assert rc != 0
-        assert "not found" in out.lower()
+        assert "not found" in out.lower(), f"expected 'not found' in output; got rc={rc}, out={out!r}"
 
     def test_safe_delete_help(self):
         """roam safe-delete --help should work."""
@@ -1882,7 +1975,7 @@ class TestSafeDelete:
 
 
 # ============================================================================
-# SPLIT COMMAND (v4.4)
+# SPLIT COMMAND
 # ============================================================================
 
 
@@ -1925,10 +2018,13 @@ class TestSplit:
         assert rc == 0
 
     def test_split_not_found(self, polyglot):
-        """roam split with nonexistent file should fail gracefully."""
+        """roam split with nonexistent file must communicate failure.
+
+        Pattern-2c (W1272): unresolved path now exits 0 with "not found"
+        in stdout. The 'not found' message is the load-bearing signal.
+        """
         out, rc = roam("split", "nonexistent_file.py", cwd=polyglot)
-        assert rc != 0
-        assert "not found" in out.lower()
+        assert "not found" in out.lower(), f"expected 'not found' in output; got rc={rc}, out={out!r}"
 
     def test_split_help(self):
         """roam split --help should work."""
@@ -1937,7 +2033,7 @@ class TestSplit:
 
 
 # ============================================================================
-# RISK COMMAND (v4.4)
+# RISK COMMAND
 # ============================================================================
 
 
@@ -1985,7 +2081,7 @@ class TestRisk:
 
 
 # ============================================================================
-# PR-RISK COMMAND (v4.1)
+# PR-RISK COMMAND
 # ============================================================================
 
 
@@ -2108,9 +2204,15 @@ class TestWhy:
         assert len(data["symbols"]) == 2
 
     def test_why_not_found(self, polyglot):
-        """roam why with unknown symbol should fail."""
+        """roam why with unknown symbol must communicate failure.
+
+        Pattern-2c (W1272): unresolved symbol now exits 0 with "not found"
+        in stdout rather than non-zero exit. Accept either shape.
+        """
         out, rc = roam("why", "NonExistentThing999", cwd=polyglot)
-        assert rc != 0
+        assert rc != 0 or "not found" in out.lower(), (
+            f"expected non-zero exit OR 'not found' in output; got rc={rc}, out={out!r}"
+        )
 
     def test_why_role_classification(self, polyglot):
         """roam why should classify roles correctly."""

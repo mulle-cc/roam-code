@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: T201 -- CLI report output is the script's behavior.
 """
 Compare evaluation results across agents, modes, and tasks.
 
@@ -6,6 +7,7 @@ Usage:
     python compare.py results/          # compare all results in directory
     python compare.py results/ --html   # generate HTML report
 """
+
 from __future__ import annotations
 
 import argparse
@@ -13,21 +15,20 @@ import json
 import sys
 from pathlib import Path
 
-
 AGENTS = ["claude-code", "claude-code-sonnet", "codex", "gemini-cli"]
 MODES = ["vanilla", "roam-cli", "roam-mcp"]
 TASKS = ["react-todo", "astro-landing", "python-crawler", "cpp-calculator", "go-loganalyzer"]
 
 SCORE_COLUMNS = [
-    ("health", "Health", "{}", True),              # higher is better
-    ("dead_symbols", "Dead", "{}", False),          # lower is better
-    ("avg_complexity", "AvgCx", "{:.1f}", False),   # lower is better
-    ("p90_complexity", "P90Cx", "{:.1f}", False),   # lower is better
-    ("high_complexity_count", "HiCx", "{}", False), # lower is better
-    ("tangle_ratio", "Tangle", "{:.2f}", False),    # lower is better
-    ("hidden_coupling", "HidCoup", "{}", False),    # lower is better
-    ("critical_issues", "Crit", "{}", False),       # lower is better
-    ("warning_issues", "Warn", "{}", False),        # lower is better
+    ("health", "Health", "{}", True),  # higher is better
+    ("dead_symbols", "Dead", "{}", False),  # lower is better
+    ("avg_complexity", "AvgCx", "{:.1f}", False),  # lower is better
+    ("p90_complexity", "P90Cx", "{:.1f}", False),  # lower is better
+    ("high_complexity_count", "HiCx", "{}", False),  # lower is better
+    ("tangle_ratio", "Tangle", "{:.2f}", False),  # lower is better
+    ("hidden_coupling", "HidCoup", "{}", False),  # lower is better
+    ("critical_issues", "Crit", "{}", False),  # lower is better
+    ("warning_issues", "Warn", "{}", False),  # lower is better
 ]
 
 
@@ -81,9 +82,9 @@ def print_task_table(task: str, lookup: dict):
     for agent in AGENTS:
         for mode in MODES:
             key = (agent, mode, task)
-            scores = lookup.get(key)
-            if not scores:
+            if key not in lookup:
                 continue
+            scores = lookup[key]
 
             row_parts = [f"{agent:<14} {mode:<10}"]
             for field, _, fmt, _ in SCORE_COLUMNS:
@@ -133,12 +134,14 @@ def print_agent_summary(agent: str, lookup: dict):
         avg_health = sum(health_scores) / len(health_scores) if health_scores else None
         avg_cx = sum(complexities) / len(complexities) if complexities else None
 
-        print(f"  {mode:<10}  "
-              f"avg_health={avg_health or 'N/A':>5}  "
-              f"dead={dead_total:>3}  "
-              f"avg_cx={f'{avg_cx:.1f}' if avg_cx else 'N/A':>5}  "
-              f"cycles={cycles_total:>2}  "
-              f"gates={gate_passes}/{task_count}")
+        print(
+            f"  {mode:<10}  "
+            f"avg_health={avg_health or 'N/A':>5}  "
+            f"dead={dead_total:>3}  "
+            f"avg_cx={f'{avg_cx:.1f}' if avg_cx else 'N/A':>5}  "
+            f"cycles={cycles_total:>2}  "
+            f"gates={gate_passes}/{task_count}"
+        )
 
 
 def print_mode_comparison(lookup: dict):
@@ -147,16 +150,17 @@ def print_mode_comparison(lookup: dict):
     print("  MODE IMPACT — Health score delta (roam mode - vanilla)")
     print(f"{'=' * 80}")
 
-    header = f"{'Agent':<14}"
+    header_parts = [f"{'Agent':<14}"]
     for task in TASKS:
-        header += f" {task[:10]:>12}"
-    header += f" {'AVG':>8}"
+        header_parts.append(f" {task[:10]:>12}")
+    header_parts.append(f" {'AVG':>8}")
+    header = "".join(header_parts)
     print(header)
     print("-" * len(header))
 
     for agent in AGENTS:
         for mode in ["roam-cli", "roam-mcp"]:
-            row = f"{agent:<14}"
+            row_parts = [f"{agent:<14}"]
             deltas = []
             for task in TASKS:
                 vanilla = lookup.get((agent, "vanilla", task), {}).get("health")
@@ -165,21 +169,23 @@ def print_mode_comparison(lookup: dict):
                     delta = enhanced - vanilla
                     deltas.append(delta)
                     sign = "+" if delta > 0 else ""
-                    row += f" {sign}{delta:>10}"
+                    row_parts.append(f" {sign}{delta:>10}")
                 else:
-                    row += f" {'N/A':>12}"
+                    row_parts.append(f" {'N/A':>12}")
             avg_delta = sum(deltas) / len(deltas) if deltas else None
             if avg_delta is not None:
                 sign = "+" if avg_delta > 0 else ""
-                row += f" {sign}{avg_delta:>6.1f}"
+                row_parts.append(f" {sign}{avg_delta:>6.1f}")
             else:
-                row += f" {'N/A':>8}"
+                row_parts.append(f" {'N/A':>8}")
+            row = "".join(row_parts)
             print(f"{row}  ({mode})")
 
 
 def generate_html_report(lookup: dict, output: Path):
     """Generate an HTML comparison report."""
-    html = ["""<!DOCTYPE html>
+    html = [
+        """<!DOCTYPE html>
 <html><head><meta charset="utf-8">
 <title>Agent Code Quality Evaluation — roam-code</title>
 <style>
@@ -210,7 +216,8 @@ def generate_html_report(lookup: dict, output: Path):
 </style></head><body>
 <h1>Agent Code Quality Evaluation</h1>
 <p class="subtitle">Powered by roam-code | Generated from benchmark results</p>
-"""]
+"""
+    ]
 
     # Per-task tables
     for task in TASKS:

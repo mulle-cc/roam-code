@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
 
 from roam.bridges.base import LanguageBridge
 from roam.bridges.registry import register_bridge
@@ -33,6 +35,28 @@ _GENERATED_PATTERNS: dict[str, re.Pattern] = {
     "ruby": re.compile(r"_pb\.rb$"),
 }
 
+# Anchored stem-extraction patterns (full-match, applied to the lower-
+# cased basename) per generated language. Distinct from
+# ``_GENERATED_PATTERNS`` above, which uses ``re.search`` for suffix
+# DETECTION; these run via ``re.match`` for stem EXTRACTION (capturing
+# the original ``.proto`` filename root). Keys MUST be a superset of
+# ``_GENERATED_PATTERNS.keys()`` so every detected file has a stem
+# extractor — pinned by the assert below.
+_STEM_PATTERNS: dict[str, re.Pattern] = {
+    "python": re.compile(r"^(.+)_pb2\.pyi?$"),
+    "go": re.compile(r"^(.+)\.pb\.go$"),
+    "java": re.compile(r"^(.+?)(?:outerclass|grpc|proto)\.java$"),
+    "cpp_header": re.compile(r"^(.+)\.pb\.(?:h|cc)$"),
+    "cpp_source": re.compile(r"^(.+)\.pb\.(?:h|cc)$"),
+    "typescript": re.compile(r"^(.+)_pb\.(?:d\.)?ts$"),
+    "javascript": re.compile(r"^(.+)_pb\.js$"),
+    "csharp": re.compile(r"^(.+)\.g\.cs$"),
+    "ruby": re.compile(r"^(.+)_pb\.rb$"),
+}
+assert _STEM_PATTERNS.keys() >= _GENERATED_PATTERNS.keys(), (
+    "_STEM_PATTERNS must cover every language in _GENERATED_PATTERNS."
+)
+
 # All target extensions that could be generated from .proto
 _TARGET_EXTS = frozenset(
     {
@@ -52,6 +76,13 @@ _TARGET_EXTS = frozenset(
 
 # Pattern to extract package from proto file symbols
 _PROTO_PACKAGE_RE = re.compile(r"package\s+([\w.]+)")
+
+
+@dataclass(frozen=True)
+class _ProtoKindEdgeSpec:
+    symbols: list[dict]
+    matcher: Callable[[str, dict[str, str], str], list[str]]
+    mechanism: str
 
 
 class ProtobufBridge(LanguageBridge):
@@ -105,10 +136,33 @@ class ProtobufBridge(LanguageBridge):
         # Get the proto file stem (e.g., "foo" from "foo.proto")
         proto_stem = os.path.basename(source_path).rsplit(".", 1)[0]
 
-        # Classify source symbols into messages, services, enums
-        messages = []
-        services = []
-        enums = []
+        # Classify source symbols into proto semantic kinds.
+        messages, services, enums = self._classify_proto_symbols(source_symbols)
+        kind_specs = (
+            _ProtoKindEdgeSpec(messages, self._match_message, "proto-message"),
+            _ProtoKindEdgeSpec(services, self._match_service, "proto-service"),
+            _ProtoKindEdgeSpec(enums, self._match_enum, "proto-enum"),
+        )
+
+        # Find generated target files that correspond to this proto
+        generated_targets = self._find_generated_files(proto_stem, target_files)
+
+        # For each generated file, emit cross-language edges for every
+        # proto kind through the language-specific naming convention.
+        for tpath, tsymbols, lang in generated_targets:
+            target_symbol_names = {sym.get("name", ""): sym.get("qualified_name", "") for sym in tsymbols}
+            for spec in kind_specs:
+                edges.extend(self._edges_for_proto_kind(spec, target_symbol_names, lang))
+
+        return edges
+
+    def _classify_proto_symbols(self, source_symbols: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+        """Partition raw source symbols into proto semantic kinds.
+
+        Returns (messages, services, enums)."""
+        messages: list[dict] = []
+        services: list[dict] = []
+        enums: list[dict] = []
         for sym in source_symbols:
             kind = sym.get("kind", "")
             if kind in ("message", "class", "struct"):
@@ -117,65 +171,34 @@ class ProtobufBridge(LanguageBridge):
                 services.append(sym)
             elif kind == "enum":
                 enums.append(sym)
+        return messages, services, enums
 
-        # Find generated target files that correspond to this proto
-        generated_targets = self._find_generated_files(proto_stem, target_files)
+    def _edges_for_proto_kind(
+        self,
+        spec: _ProtoKindEdgeSpec,
+        target_symbol_names: dict[str, str],
+        lang: str,
+    ) -> list[dict]:
+        """Bind one proto semantic kind to target symbols and return edges.
 
-        # For each generated file, try to match symbols
-        for tpath, tsymbols, lang in generated_targets:
-            target_symbol_names = {sym.get("name", ""): sym.get("qualified_name", "") for sym in tsymbols}
-
-            # Match message symbols
-            for msg in messages:
-                msg_name = msg.get("name", "")
-                msg_qname = msg.get("qualified_name", msg_name)
-                matched = self._match_message(msg_name, target_symbol_names, lang)
-                for target_qname in matched:
-                    edges.append(
-                        {
-                            "source": msg_qname,
-                            "target": target_qname,
-                            "kind": "x-lang",
-                            "bridge": self.name,
-                            "mechanism": "proto-message",
-                            "target_lang": lang,
-                        }
-                    )
-
-            # Match service symbols
-            for svc in services:
-                svc_name = svc.get("name", "")
-                svc_qname = svc.get("qualified_name", svc_name)
-                matched = self._match_service(svc_name, target_symbol_names, lang)
-                for target_qname in matched:
-                    edges.append(
-                        {
-                            "source": svc_qname,
-                            "target": target_qname,
-                            "kind": "x-lang",
-                            "bridge": self.name,
-                            "mechanism": "proto-service",
-                            "target_lang": lang,
-                        }
-                    )
-
-            # Match enum symbols
-            for enum in enums:
-                enum_name = enum.get("name", "")
-                enum_qname = enum.get("qualified_name", enum_name)
-                matched = self._match_enum(enum_name, target_symbol_names, lang)
-                for target_qname in matched:
-                    edges.append(
-                        {
-                            "source": enum_qname,
-                            "target": target_qname,
-                            "kind": "x-lang",
-                            "bridge": self.name,
-                            "mechanism": "proto-enum",
-                            "target_lang": lang,
-                        }
-                    )
-
+        The supplied ``matcher`` encapsulates the target language's
+        generated naming convention; this helper only translates source
+        symbols into the uniform cross-language edge shape."""
+        edges: list[dict] = []
+        for sym in spec.symbols:
+            sym_name = sym.get("name", "")
+            sym_qname = sym.get("qualified_name", sym_name)
+            for target_qname in spec.matcher(sym_name, target_symbol_names, lang):
+                edges.append(
+                    {
+                        "source": sym_qname,
+                        "target": target_qname,
+                        "kind": "x-lang",
+                        "bridge": self.name,
+                        "mechanism": spec.mechanism,
+                        "target_lang": lang,
+                    }
+                )
         return edges
 
     def _find_generated_files(
@@ -206,42 +229,14 @@ class ProtobufBridge(LanguageBridge):
     def _extract_stem(self, basename: str, lang: str) -> str | None:
         """Extract the original proto stem from a generated filename.
 
-        E.g., "foo_pb2.py" -> "foo", "foo.pb.go" -> "foo"
-        """
-        lower = basename.lower()
-        if lang == "python":
-            # foo_pb2.py or foo_pb2.pyi
-            m = re.match(r"^(.+)_pb2\.pyi?$", lower)
-            return m.group(1) if m else None
-        elif lang == "go":
-            # foo.pb.go
-            m = re.match(r"^(.+)\.pb\.go$", lower)
-            return m.group(1) if m else None
-        elif lang == "java":
-            # FooOuterClass.java or FooGrpc.java or FooProto.java
-            m = re.match(r"^(.+?)(?:outerclass|grpc|proto)\.java$", lower)
-            return m.group(1) if m else None
-        elif lang in ("cpp_header", "cpp_source"):
-            # foo.pb.h or foo.pb.cc
-            m = re.match(r"^(.+)\.pb\.(?:h|cc)$", lower)
-            return m.group(1) if m else None
-        elif lang == "typescript":
-            # foo_pb.ts or foo_pb.d.ts
-            m = re.match(r"^(.+)_pb\.(?:d\.)?ts$", lower)
-            return m.group(1) if m else None
-        elif lang == "javascript":
-            # foo_pb.js
-            m = re.match(r"^(.+)_pb\.js$", lower)
-            return m.group(1) if m else None
-        elif lang == "csharp":
-            # Foo.g.cs
-            m = re.match(r"^(.+)\.g\.cs$", lower)
-            return m.group(1) if m else None
-        elif lang == "ruby":
-            # foo_pb.rb
-            m = re.match(r"^(.+)_pb\.rb$", lower)
-            return m.group(1) if m else None
-        return None
+        E.g., "foo_pb2.py" -> "foo", "foo.pb.go" -> "foo". Dispatches
+        through the module-level ``_STEM_PATTERNS`` table; unknown
+        languages return None silently."""
+        pattern = _STEM_PATTERNS.get(lang)
+        if pattern is None:
+            return None
+        m = pattern.match(basename.lower())
+        return m.group(1) if m else None
 
     def _match_message(self, msg_name: str, target_names: dict[str, str], lang: str) -> list[str]:
         """Match a proto message name to generated symbols.

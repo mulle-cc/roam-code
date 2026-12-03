@@ -1,4 +1,11 @@
-"""List all detected REST/GraphQL/gRPC endpoints with handlers."""
+"""List all detected REST/GraphQL/gRPC endpoints with handlers.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because endpoints outputs are invocation-scoped route-surface
+enumerations — not per-location violations. Editor consumers should use
+the JSON envelope directly. See action.yml _SUPPORTED_SARIF allowlist
++ W1175-RESEARCH Bucket B propagation plan + W1148 audit memo.
+"""
 
 from __future__ import annotations
 
@@ -9,9 +16,15 @@ from pathlib import Path
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index
 from roam.db.connection import find_project_root, open_db
+from roam.index.test_conventions import is_test_file as _is_test_file
 from roam.output.formatter import format_table, json_envelope, loc, to_json
+from roam.output.structured_unknowns import (
+    structured_unknown_filter,
+    to_summary_payload,
+)
 
 # ---------------------------------------------------------------------------
 # Framework detection patterns
@@ -73,6 +86,18 @@ _LARAVEL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Vue Router (vue-router 4 / Nuxt): { path: '/users', component: ... }
+# Vue Router routes are declared as object literals inside createRouter({ routes: [...] }).
+# Each route object exposes ``path: '...'`` and optionally ``name``, ``component``,
+# ``redirect``. We match the path string and the next ``component:`` /
+# ``redirect:`` identifier to surface a handler.
+_VUE_ROUTER_PATH_RE = re.compile(
+    r"""\{\s*(?:[^{}]*?,\s*)?path\s*:\s*['"]([^'"]+)['"]""",
+)
+_VUE_ROUTER_COMPONENT_RE = re.compile(
+    r"""(?:component|redirect)\s*:\s*(?:\(\s*\)\s*=>\s*import\s*\(\s*['"]([^'"]+)['"]|['"]([^'"]+)['"]|(\w+))""",
+)
+
 # GraphQL: type Query { field(...): ... }
 _GRAPHQL_QUERY_RE = re.compile(
     r"""type\s+(Query|Mutation|Subscription)\s*\{([^}]+)\}""",
@@ -114,6 +139,8 @@ _METHOD_MAP = {
     "deletemapping": "DELETE",
     "requestmapping": "ANY",
     "Handle": "ANY",
+    # Vue Router doesn't carry an HTTP verb; reported verbatim.
+    "route": "ROUTE",
 }
 
 _SPRING_METHOD_MAP = {
@@ -254,6 +281,88 @@ def _detect_js_framework(source: str) -> str:
     if "next/" in src or "next/app" in src:
         return "nextjs"
     return "javascript"
+
+
+def _scan_vue_router(source: str, file_path: str, rel_path: str) -> list[dict]:
+    """Scan a JS/TS/Vue file for Vue Router route table entries.
+
+    Recognises ``createRouter({ routes: [...] })`` declarations and any
+    ``{ path: '...', component: ... }`` literals inside the routes array.
+    Vue Router is method-agnostic (it routes browser navigation, not HTTP
+    verbs), so every entry is reported as method ``ROUTE``.
+
+    Triggers only when the source mentions ``createRouter`` /
+    ``vue-router`` / ``defineRouter`` — keeps the scan from misfiring on
+    arbitrary object literals containing a ``path`` key (e.g. webpack
+    aliases).
+    """
+    # Only scan files that look like Vue Router config — the same
+    # path-literal pattern appears in plain object literals (webpack
+    # aliases, Next.js config), and we don't want false positives.
+    if not (
+        "createRouter" in source
+        or "vue-router" in source
+        or "defineRouter" in source
+        or "useRouter" in source
+        and "routes" in source
+    ):
+        return []
+
+    endpoints: list[dict] = []
+    for m in _VUE_ROUTER_PATH_RE.finditer(source):
+        path = m.group(1)
+        line = _line_of(source, m.start())
+        # Look forward up to ~300 chars for the matching component / redirect.
+        tail = source[m.end() : m.end() + 400]
+        handler = ""
+        cm = _VUE_ROUTER_COMPONENT_RE.search(tail)
+        if cm:
+            handler = cm.group(1) or cm.group(2) or cm.group(3) or ""
+        endpoints.append(
+            {
+                "method": "ROUTE",
+                "path": path,
+                "handler": handler,
+                "file": rel_path,
+                "line": line,
+                "framework": "vue-router",
+            }
+        )
+    return endpoints
+
+
+def _scan_javascript_typescript_with_vue_router(source: str, file_path: str, rel_path: str) -> list[dict]:
+    """Wrapper: scan JS/TS source for both Express AND Vue Router routes.
+
+    Vue Router config files commonly live in ``router/index.ts`` /
+    ``src/router.js``, not in ``.vue`` SFCs. Folding both scanners into
+    one extension-map slot lets ``endpoints`` discover Vue Router
+    declarations without a separate registration per extension.
+    """
+    endpoints = _scan_javascript_typescript(source, file_path, rel_path)
+    endpoints.extend(_scan_vue_router(source, file_path, rel_path))
+    return endpoints
+
+
+def _scan_vue_sfc(source: str, file_path: str, rel_path: str) -> list[dict]:
+    """Scan a Vue SFC for routes declared inside ``<script setup>`` /
+    ``<script>`` blocks.
+
+    Strips the SFC down to its script content before reusing the JS/TS
+    scanners — Vue Router config sometimes lives inline in
+    ``App.vue`` / ``router.vue`` instead of a dedicated TS file. We
+    fall through to the same scanners ``.ts`` files use; the regexes
+    don't care about the surrounding ``<template>`` / ``<style>``
+    blocks but stripping them avoids matching path-like strings inside
+    template attributes.
+    """
+    script_blocks = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", source, re.DOTALL | re.IGNORECASE)
+    if not script_blocks:
+        return []
+    joined = "\n".join(script_blocks)
+    # Reuse the JS/TS scanner so Express-style and Vue-Router-style
+    # endpoints inside SFC scripts are both picked up.
+    return _scan_javascript_typescript_with_vue_router(joined, file_path, rel_path)
 
 
 def _scan_go(source: str, file_path: str, rel_path: str) -> list[dict]:
@@ -428,14 +537,11 @@ def _scan_proto(source: str, file_path: str, rel_path: str) -> list[dict]:
     """Scan protobuf files for gRPC service definitions."""
     endpoints = []
     current_service = ""
-    service_line = 1
     for m in _GRPC_SERVICE_RE.finditer(source):
         current_service = m.group(1)
-        service_line = _line_of(source, m.start())
 
     for m in _GRPC_RPC_RE.finditer(source):
         rpc_name = m.group(1)
-        request_type = m.group(2)
         line = _line_of(source, m.start())
         endpoints.append(
             {
@@ -529,12 +635,13 @@ def _extract_laravel_handler(source: str, after_pos: int) -> str:
 
 _EXT_SCANNER = {
     ".py": _scan_python,
-    ".js": _scan_javascript_typescript,
-    ".ts": _scan_javascript_typescript,
-    ".jsx": _scan_javascript_typescript,
-    ".tsx": _scan_javascript_typescript,
-    ".mjs": _scan_javascript_typescript,
-    ".cjs": _scan_javascript_typescript,
+    ".js": _scan_javascript_typescript_with_vue_router,
+    ".ts": _scan_javascript_typescript_with_vue_router,
+    ".jsx": _scan_javascript_typescript_with_vue_router,
+    ".tsx": _scan_javascript_typescript_with_vue_router,
+    ".mjs": _scan_javascript_typescript_with_vue_router,
+    ".cjs": _scan_javascript_typescript_with_vue_router,
+    ".vue": _scan_vue_sfc,
     ".java": _scan_java,
     ".rb": _scan_ruby,
     ".php": _scan_php,
@@ -551,11 +658,9 @@ _SKIP_PATH_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
-_TEST_PATH_PATTERNS = re.compile(
-    r"[/\\](?:tests?|spec|__tests__|test_)[/\\]|"
-    r"(?:_test|_spec|\.test\.|\.spec\.)",
-    re.IGNORECASE,
-)
+# Note: test-file detection used to live here as a private
+# ``_TEST_PATH_PATTERNS`` regex. W6.2 consolidated test detection onto
+# the canonical ``test_conventions.is_test_file`` facade above.
 
 
 # ---------------------------------------------------------------------------
@@ -603,8 +708,10 @@ def _collect_endpoints(project_root: Path, file_paths: list[str], include_tests:
         if _SKIP_PATH_PATTERNS.search("/" + norm):
             continue
 
-        # Skip test files unless requested
-        if not include_tests and _TEST_PATH_PATTERNS.search("/" + norm):
+        # Skip test files unless requested. Uses the canonical
+        # test_conventions.is_test_file detector (W6.2) — recognises
+        # every supported test convention including Vitest / Vue SFC.
+        if not include_tests and _is_test_file(norm):
             continue
 
         full_path = project_root / rel_path
@@ -630,6 +737,20 @@ def _collect_endpoints(project_root: Path, file_paths: list[str], include_tests:
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="endpoints",
+    category="exploration",
+    summary="List all detected REST/GraphQL/gRPC endpoints with handlers",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("endpoints")
 @click.option(
     "--framework",
@@ -649,9 +770,12 @@ def _collect_endpoints(project_root: Path, file_paths: list[str], include_tests:
 def endpoints(ctx, framework, http_method, include_tests, group_by):
     """List all detected REST/GraphQL/gRPC endpoints with handlers.
 
+    Unlike ``auth-gaps`` (which checks for missing auth guards on routes),
+    this command catalogs all route definitions across 12 frameworks.
+
     Scans indexed source files for route definitions from Flask, FastAPI,
-    Django, Express, Spring, Rails, Laravel, Go net/http, GraphQL schemas,
-    and gRPC .proto files.
+    Django, Express, Spring, Rails, Laravel, Go net/http, Vue Router,
+    GraphQL schemas, and gRPC .proto files.
 
     Outputs HTTP method, URL path, handler function, file, and line.
     """
@@ -667,6 +791,28 @@ def endpoints(ctx, framework, http_method, include_tests, group_by):
 
     all_endpoints = _collect_endpoints(project_root, file_paths, include_tests)
 
+    # W1069 (sibling of W1063/W1068): capture the observed-framework
+    # superset BEFORE filtering so the unknown_framework_filter
+    # disclosure can enumerate every framework the corpus actually
+    # exposes. Apply the same lowercase substring contract as the
+    # filter itself (``fw_lower in e["framework"].lower()``).
+    observed_frameworks = sorted({e["framework"] for e in all_endpoints})
+    framework_matched_corpus = True
+    if framework:
+        fw_lower = framework.lower()
+        framework_matched_corpus = any(fw_lower in fw.lower() for fw in observed_frameworks)
+
+    # W1075 (drive-by sibling of W1069): capture the observed-method
+    # superset BEFORE filtering so the unknown_method_filter disclosure
+    # can enumerate every HTTP method the corpus actually exposes. Apply
+    # the same upper-case equality contract as the filter itself
+    # (``e["method"] == meth_upper``).
+    observed_methods = sorted({e["method"] for e in all_endpoints})
+    method_matched_corpus = True
+    if http_method:
+        meth_upper = http_method.upper()
+        method_matched_corpus = meth_upper in observed_methods
+
     # Apply filters
     if framework:
         fw_lower = framework.lower()
@@ -680,6 +826,142 @@ def endpoints(ctx, framework, http_method, include_tests, group_by):
     # Collect distinct frameworks
     frameworks_found = sorted(set(e["framework"] for e in all_endpoints))
     n_frameworks = len(frameworks_found)
+
+    # W1069: when ``--framework`` was supplied AND its substring matches
+    # NO framework in the observed superset, emit the explicit
+    # unknown_framework_filter envelope (Pattern-1D: silent-success on
+    # degraded filter resolution otherwise renders this as a generic
+    # "no endpoints matching the given filters" — indistinguishable from
+    # a valid filter that just happens to have zero hits).
+    # W1080: delegated to the shared ``structured_unknown_filter`` helper.
+    # Note the helper's membership test is exact, while the
+    # surrounding filter is substring-match — at this point in the
+    # control flow ``framework_matched_corpus`` is False, so the
+    # substring miss already rules out exact membership too, and the
+    # helper is guaranteed to return a fragment.
+    if framework and not framework_matched_corpus:
+        frag = structured_unknown_filter(
+            requested=framework,
+            known=observed_frameworks,
+            state="unknown_framework_filter",
+            requested_field="requested_framework",
+            known_field="observed_frameworks",
+            fact_anchor="frameworks",
+            did_you_mean_omit_when_empty=True,
+            requested_disclosure_verb="substring not in observed",
+            known_disclosure_label="observed frameworks",
+        )
+        assert frag is not None  # substring miss guarantees membership miss
+        close = frag.get("did_you_mean", [])
+        verdict_unknown = (
+            f"unknown framework filter {framework!r} ({len(observed_frameworks)} observed){frag['verdict_suffix']}"
+        )
+        if json_mode:
+            # W1083: ``to_summary_payload`` extracts the splice subset
+            # (``state``, ``partial_success``, ``requested_framework``,
+            # ``observed_frameworks``, and ``did_you_mean`` when the helper
+            # carried it via ``did_you_mean_omit_when_empty=True``).
+            # Callsite-specific fields (``count``, ``frameworks``,
+            # ``framework_count``) compose around it.
+            summary_payload: dict[str, object] = {
+                "verdict": verdict_unknown,
+                **to_summary_payload(frag),
+                "count": 0,
+                "frameworks": [],
+                "framework_count": 0,
+            }
+            click.echo(
+                to_json(
+                    json_envelope(
+                        "endpoints",
+                        summary=summary_payload,
+                        agent_contract={
+                            "facts": frag["facts"],
+                            "next_commands": ["roam endpoints"],
+                        },
+                        budget=token_budget,
+                        endpoints=[],
+                    )
+                )
+            )
+            return
+        click.echo(f"VERDICT: {verdict_unknown}")
+        if close:
+            quoted = " or ".join(f"'{m}'" for m in close)
+            click.echo(f"Did you mean: {quoted}?")
+        if observed_frameworks:
+            click.echo("Observed frameworks: " + ", ".join(observed_frameworks))
+        else:
+            click.echo("No frameworks observed in the indexed corpus.")
+        return
+
+    # W1075: mirror of the W1069 unknown_framework_filter block for the
+    # ``--method`` filter. When ``--method`` was supplied AND its
+    # upper-cased value is NOT in the observed-method superset, emit the
+    # explicit unknown_method_filter envelope. Otherwise Pattern-1D
+    # silent-success renders as a generic "no endpoints detected matching
+    # the given filters" — indistinguishable from a valid method that just
+    # happens to have zero occurrences in the corpus.
+    if http_method and not method_matched_corpus:
+        meth_upper = http_method.upper()
+        # W1082: migrated to the shared ``structured_unknown_filter`` helper
+        # using the W1081 kwargs (did_you_mean_omit_when_empty +
+        # requested_disclosure_verb + known_disclosure_label). The helper's
+        # second-fact wording matches the pre-migration string
+        # ``"'GARBAGE' not in observed methods"`` exactly; LAW 4 anchor
+        # ``methods`` preserved on every fact terminal.
+        frag_m = structured_unknown_filter(
+            requested=meth_upper,
+            known=observed_methods,
+            state="unknown_method_filter",
+            requested_field="requested_method",
+            known_field="observed_methods",
+            fact_anchor="methods",
+            did_you_mean_omit_when_empty=True,
+            requested_disclosure_verb="not in observed",
+            known_disclosure_label="observed methods",
+        )
+        assert frag_m is not None  # not in superset guarantees membership miss
+        close_m = frag_m.get("did_you_mean", [])
+        verdict_unknown_method = (
+            f"unknown method filter {meth_upper!r} ({len(observed_methods)} observed){frag_m['verdict_suffix']}"
+        )
+        if json_mode:
+            # W1083: ``to_summary_payload`` extracts the splice subset
+            # (``state``, ``partial_success``, ``requested_method``,
+            # ``observed_methods``, and ``did_you_mean`` when the helper
+            # carried it via ``did_you_mean_omit_when_empty=True``).
+            summary_payload_m: dict[str, object] = {
+                "verdict": verdict_unknown_method,
+                **to_summary_payload(frag_m),
+                "count": 0,
+                "frameworks": [],
+                "framework_count": 0,
+            }
+            click.echo(
+                to_json(
+                    json_envelope(
+                        "endpoints",
+                        summary=summary_payload_m,
+                        agent_contract={
+                            "facts": frag_m["facts"],
+                            "next_commands": ["roam endpoints"],
+                        },
+                        budget=token_budget,
+                        endpoints=[],
+                    )
+                )
+            )
+            return
+        click.echo(f"VERDICT: {verdict_unknown_method}")
+        if close_m:
+            quoted_m = " or ".join(f"'{m}'" for m in close_m)
+            click.echo(f"Did you mean: {quoted_m}?")
+        if observed_methods:
+            click.echo("Observed methods: " + ", ".join(observed_methods))
+        else:
+            click.echo("No methods observed in the indexed corpus.")
+        return
 
     # Build verdict
     if n == 0:
@@ -712,6 +994,15 @@ def endpoints(ctx, framework, http_method, include_tests, group_by):
                         "frameworks": frameworks_found,
                         "framework_count": n_frameworks,
                     },
+                    # LAW 4 (W17.3): bare ``count`` / ``framework_count``
+                    # keys auto-derive to awkward facts; pin explicit
+                    # concrete-noun facts here.
+                    agent_contract={
+                        "facts": [
+                            f"endpoints scan found {n} endpoint(s) across {n_frameworks} framework(s)",
+                            f"endpoints scan frameworks: {', '.join(frameworks_found) or '(none)'}",
+                        ],
+                    },
                     budget=token_budget,
                     endpoints=json_endpoints,
                 )
@@ -726,7 +1017,7 @@ def endpoints(ctx, framework, http_method, include_tests, group_by):
         click.echo("  No endpoint definitions found in indexed files.")
         click.echo()
         click.echo("  Supported frameworks: Flask, FastAPI, Django, Express, Spring,")
-        click.echo("  Rails, Laravel, Go net/http, GraphQL (.graphql), gRPC (.proto)")
+        click.echo("  Rails, Laravel, Go net/http, Vue Router, GraphQL (.graphql), gRPC (.proto)")
         return
 
     # Group endpoints

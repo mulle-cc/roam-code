@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -293,6 +295,145 @@ class TestSyntaxCheck:
 
 
 # ---------------------------------------------------------------------------
+# Test: Complexity display clustering
+# ---------------------------------------------------------------------------
+
+
+class TestComplexityDisplay:
+    """Repeated complexity findings collapse only on the text surface."""
+
+    def test_cli_clusters_three_functions_and_keeps_json_details(self, tmp_path, cli_runner, monkeypatch):
+        project = tmp_path / "complexity-repo"
+        project.mkdir()
+        (project / ".gitignore").write_text(".roam/\n")
+        body = (
+            "    if value:\n"
+            "        if value:\n"
+            "            if value:\n"
+            "                if value:\n"
+            "                    if value:\n"
+            "                        return value\n"
+            "    return None\n"
+        )
+        (project / "complex.py").write_text(
+            "def first(value):\n" + body + "\ndef second(value):\n" + body + "\ndef third(value):\n" + body
+        )
+        git_init(project)
+        monkeypatch.chdir(project)
+        assert index_in_process(project, "--force")[1] == 0
+
+        text_result = invoke_cli(
+            cli_runner,
+            ["verify", "--checks", "complexity", "--threshold", "0", "complex.py"],
+            cwd=project,
+        )
+        assert text_result.exit_code == 5, text_result.output
+        assert "complex.py has 3 complex functions" in text_result.output
+        assert text_result.output.count("fn `") == 0
+        assert "FIX_HINT: extract L" in text_result.output
+
+        verbose_result = invoke_cli(
+            cli_runner,
+            ["verify", "--verbose", "--checks", "complexity", "--threshold", "0", "complex.py"],
+            cwd=project,
+        )
+        assert verbose_result.exit_code == 5, verbose_result.output
+        assert verbose_result.output.count("fn `") == 3
+
+        json_result = invoke_cli(
+            cli_runner,
+            ["verify", "--checks", "complexity", "--threshold", "0", "complex.py"],
+            cwd=project,
+            json_mode=True,
+        )
+        assert json_result.exit_code == 5, json_result.output
+        data = json.loads(json_result.stdout)
+        complexity_findings = [item for item in data["violations"] if item.get("category") == "complexity"]
+        assert len(complexity_findings) == 3
+        assert all(item["fix_hint"]["kind"] == "extract" for item in complexity_findings)
+
+    def test_repeated_file_findings_use_smallest_extraction_target(self, tmp_path, monkeypatch):
+        from roam.commands import cmd_verify
+        from roam.index import complexity_extract
+
+        hints = {
+            "first": SimpleNamespace(
+                label="if block",
+                line_start=4,
+                line_end=8,
+                line_count=5,
+                reduction=12.0,
+                parent_after=10.0,
+                helper_cc=3.0,
+            ),
+            "second": SimpleNamespace(
+                label="for loop",
+                line_start=20,
+                line_end=22,
+                line_count=3,
+                reduction=11.0,
+                parent_after=4.0,
+                helper_cc=2.0,
+            ),
+            "third": SimpleNamespace(
+                label="while loop",
+                line_start=35,
+                line_end=41,
+                line_count=7,
+                reduction=14.0,
+                parent_after=13.0,
+                helper_cc=4.0,
+            ),
+        }
+
+        def fake_hints(path, line_start, line_end, *, max_hints):
+            name = {4: "first", 20: "second", 35: "third"}[line_start]
+            return [hints[name]]
+
+        monkeypatch.setattr(complexity_extract, "hints_for_symbol", fake_hints)
+        findings = [
+            {
+                "category": "complexity",
+                "severity": "WARN",
+                "file": "service.py",
+                "line": line,
+                "line_end": line + 10,
+                "symbol": name,
+                "cognitive_complexity": score,
+            }
+            for name, line, score in (("first", 4, 22), ("second", 20, 19), ("third", 35, 21))
+        ]
+
+        displayed = cmd_verify._complexity_display_violations(findings, tmp_path)
+
+        assert len(displayed) == 1
+        cluster = displayed[0]
+        assert cluster["file"] == "service.py"
+        assert cluster["complexity_count"] == 3
+        assert cluster["functions"] == ["first", "third", "second"]
+        assert "service.py has 3 complex functions" in cluster["message"]
+        assert "extract for loop from `second`" in cluster["message"]
+        assert "smallest high-leverage target" in cluster["message"]
+
+    def test_single_file_finding_is_unchanged(self, tmp_path):
+        from roam.commands import cmd_verify
+
+        finding = {
+            "category": "complexity",
+            "severity": "WARN",
+            "file": "service.py",
+            "line": 4,
+            "line_end": 14,
+            "symbol": "only_function",
+            "cognitive_complexity": 22,
+        }
+
+        displayed = cmd_verify._complexity_display_violations([finding], tmp_path)
+
+        assert displayed == [finding]
+
+
+# ---------------------------------------------------------------------------
 # Test: Threshold gating (EXIT_GATE_FAILURE)
 # ---------------------------------------------------------------------------
 
@@ -401,7 +542,7 @@ class TestJsonOutput:
         out, rc = index_in_process(verify_project, "--force")
         assert rc == 0
 
-        # Use --threshold 0 so the gate doesn't fail (exit code 5)
+        # Thresholds cannot launder a surviving FAIL finding into exit zero.
         result = invoke_cli(
             cli_runner,
             ["verify", "--threshold", "0", "violation.py"],
@@ -409,7 +550,8 @@ class TestJsonOutput:
             json_mode=True,
         )
 
-        data = parse_json_output(result, "verify")
+        assert result.exit_code == 5, result.output
+        data = json.loads(result.stdout)
         violations = data.get("violations", [])
         assert len(violations) > 0, "Expected violations for this file"
         for v in violations:
@@ -431,20 +573,22 @@ class TestNoChangedFiles:
     def test_no_files_text_output(self, verify_project, cli_runner, monkeypatch):
         """No changed files should produce PASS verdict in text mode."""
         monkeypatch.chdir(verify_project)
-        # Pass a nonexistent file to trigger no-match
+        # An explicit nonexistent target is incomplete evidence, not no work.
         result = invoke_cli(cli_runner, ["verify", "nonexistent.py"], cwd=verify_project)
-        # Should still show VERDICT line even with no matching files
-        assert "VERDICT" in result.output
+        assert result.exit_code == 5
+        assert "VERDICT: FAIL" in result.output
 
     def test_no_files_json_output(self, verify_project, cli_runner, monkeypatch):
         """No changed files should produce valid JSON with PASS."""
         monkeypatch.chdir(verify_project)
         result = invoke_cli(cli_runner, ["verify", "nonexistent.py"], cwd=verify_project, json_mode=True)
 
-        data = parse_json_output(result, "verify")
+        assert result.exit_code == 5, result.output
+        data = json.loads(result.stdout)
         summary = data["summary"]
-        # Should be PASS with score 100 when no matched files
-        assert summary["verdict"] in ("PASS", "WARN", "FAIL")
+        assert summary["verdict"] == "FAIL"
+        assert summary["verification_complete"] is False
+        assert "explicit_target_missing" in summary["incomplete_reasons"]
 
 
 # ---------------------------------------------------------------------------
@@ -577,6 +721,25 @@ class TestMultipleFiles:
 class TestEdgeCases:
     """Tests for edge cases and robustness."""
 
+    def test_promoted_checks_are_clean_on_empty_index(self, monkeypatch):
+        """Default/auto-promoted checks return clean results with no indexed findings."""
+        import sqlite3
+
+        from roam.commands.cmd_verify import _check_dead, _check_n1, _check_restore_loss
+        from roam.db.connection import ensure_schema
+
+        monkeypatch.delenv("ROAM_VERIFY_DEAD", raising=False)
+        monkeypatch.delenv("ROAM_VERIFY_N1", raising=False)
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        ensure_schema(conn)
+
+        clean = {"score": 100, "violations": []}
+        assert _check_restore_loss(conn, []) == clean
+        assert _check_dead(conn, ["src/missing.py"]) == clean
+        assert _check_n1(conn, ["src/missing.py"]) == clean
+        conn.close()
+
     def test_empty_file(self, verify_project, cli_runner, monkeypatch):
         """Empty file should not crash."""
         (verify_project / "empty.py").write_text("")
@@ -599,3 +762,124 @@ class TestEdgeCases:
         result = invoke_cli(cli_runner, ["verify", "readme.txt"], cwd=verify_project)
         # Should handle non-indexed files gracefully
         assert "VERDICT" in result.output
+
+
+class TestReportMode:
+    """`roam verify --report` — NON-gating whole-repo punch-list the agent acts on."""
+
+    def test_report_is_non_gating_and_flags_import_side_effect(self, verify_project, cli_runner, monkeypatch):
+        # a module that performs I/O at import time (the C6 class)
+        (verify_project / "boot.py").write_text(
+            "import requests\nrequests.post('http://x', json={})\n\ndef helper():\n    return 1\n"
+        )
+        git_commit(verify_project, "add boot")
+        monkeypatch.chdir(verify_project)
+        out, rc = index_in_process(verify_project, "--force")
+        assert rc == 0
+
+        result = invoke_cli(cli_runner, ["verify", "--report"], cwd=verify_project)
+        # NON-gating: exit 0 even when findings exist
+        assert result.exit_code == 0
+        assert "REPORT" in result.output
+        assert "import_side_effects" in result.output or "module-load side effect" in result.output
+
+    def test_report_scoped_to_path(self, verify_project, cli_runner, monkeypatch):
+        result = invoke_cli(cli_runner, ["verify", "--report", "service.py"], cwd=verify_project)
+        assert result.exit_code == 0
+        assert "REPORT" in result.output
+
+    def test_report_severity_filter_shows_only_fail(self, verify_project, cli_runner, monkeypatch):
+        # camelCase fn in a snake_case codebase → a FAIL-severity naming finding
+        (verify_project / "cammod.py").write_text("def getStuffNow():\n    return 1\n")
+        git_commit(verify_project, "add cam")
+        monkeypatch.chdir(verify_project)
+        out, rc = index_in_process(verify_project, "--force")
+        assert rc == 0
+        res = invoke_cli(cli_runner, ["verify", "--report", "--severity", "fail"], cwd=verify_project)
+        assert res.exit_code == 0  # report is non-gating
+        assert "REPORT" in res.output
+        # fail-only: no WARN/INFO lines leak through the filter
+        assert "[WARN]" not in res.output and "[INFO]" not in res.output
+
+
+def _prepare_file_remaining_fixture(verify_project, monkeypatch):
+    """Create three committed residual findings and two new target findings."""
+    path = verify_project / "cleanup.py"
+    path.write_text(
+        "def old_one():\n"
+        "    try:\n"
+        "        return int('1')\n"
+        "    except Exception:\n"
+        "        return 0\n\n"
+        "def old_two():\n"
+        "    try:\n"
+        "        return int('2')\n"
+        "    except Exception:\n"
+        "        return 0\n\n"
+        "def old_three():\n"
+        "    try:\n"
+        "        return int('3')\n"
+        "    except Exception:\n"
+        "        return 0\n"
+    )
+    git_commit(verify_project, "add cleanup baseline")
+    monkeypatch.chdir(verify_project)
+    out, rc = index_in_process(verify_project, "--force")
+    assert rc == 0, out
+    path.write_text(
+        path.read_text()
+        + "\n"
+        + "def new_one():\n"
+        + "    try:\n"
+        + "        return int('4')\n"
+        + "    except:\n"
+        + "        return 0\n\n"
+        + "def new_two():\n"
+        + "    try:\n"
+        + "        return int('5')\n"
+        + "    except:\n"
+        + "        return 0\n"
+    )
+
+
+def test_file_remaining_adds_residual_findings_without_re_gating(verify_project, cli_runner, monkeypatch):
+    _prepare_file_remaining_fixture(verify_project, monkeypatch)
+    result = invoke_cli(
+        cli_runner,
+        [
+            "verify",
+            "--checks",
+            "error_handling",
+            "--diff-only",
+            "--file-remaining",
+            "cleanup.py",
+        ],
+        cwd=verify_project,
+        json_mode=True,
+    )
+    assert result.exit_code == 5, result.output
+    data = json.loads(result.stdout)
+
+    assert len(data["violations"]) == 5
+    assert len(data["residual_findings"]) == 3
+    assert sum(v["finding_scope"] == "target-wave" for v in data["violations"]) == 2
+    assert all(v["finding_scope"] == "pre-existing/residual" for v in data["residual_findings"])
+    assert [v["severity"] for v in data["violations"][:2]] == ["FAIL", "FAIL"]
+    assert data["summary"]["residual_findings_non_gating"] is True
+    assert data["summary"]["score"] == 40
+
+
+def test_file_remaining_is_opt_in(verify_project, cli_runner, monkeypatch):
+    _prepare_file_remaining_fixture(verify_project, monkeypatch)
+    result = invoke_cli(
+        cli_runner,
+        ["verify", "--checks", "error_handling", "--diff-only", "cleanup.py"],
+        cwd=verify_project,
+        json_mode=True,
+    )
+    assert result.exit_code == 5, result.output
+    data = json.loads(result.stdout)
+
+    assert len(data["violations"]) == 2
+    assert "residual_findings" not in data
+    assert all("finding_scope" not in violation for violation in data["violations"])

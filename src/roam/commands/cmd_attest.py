@@ -1,4 +1,12 @@
-"""Proof-carrying PR attestation — bundle all evidence into one artifact."""
+"""Proof-carrying PR attestation — bundle all evidence into one artifact.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because attest outputs are in-toto attestations — not per-location
+violations. SARIF is reserved for findings with file:line coordinates;
+attest's primary deliverable is the in-toto attestation. See action.yml
+_SUPPORTED_SARIF allowlist + W1175-RESEARCH Bucket C propagation plan +
+W1148 audit memo.
+"""
 
 from __future__ import annotations
 
@@ -10,14 +18,97 @@ from pathlib import Path
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.changed_files import (
-    get_changed_files,
+    GitComparisonError,
+    get_changed_files_status,
+    git_changed_files_against_ref,
+    git_comparison_base,
     is_test_file,
     resolve_changed_to_db,
 )
 from roam.commands.resolve import ensure_index
-from roam.db.connection import find_project_root, open_db
-from roam.output.formatter import abbrev_kind, json_envelope, to_json
+from roam.db.connection import batched_in, find_project_root, open_db
+from roam.output.formatter import ENVELOPE_SCHEMA_VERSION, abbrev_kind, json_envelope, to_json
+from roam.output.risk import normalize_risk_level, risk_rank
+from roam.runs.helpers import auto_log
+
+# ---------------------------------------------------------------------------
+# W641-followup-D — canonical risk-LEVEL projection (cluster closer)
+# ---------------------------------------------------------------------------
+#
+# Pattern-3a structural close-out (cluster-closer, fifth+ axis after W641 +
+# followup-A/B/C):
+#
+# W641 shipped canonical risk-LEVEL emission on ``cmd_pr_risk`` (third axis
+# after W547 severity + W596 confidence). Follow-ups extended the discipline
+# to ``cmd_impact`` (W641-followup-A), ``cmd_critique`` (W641-followup-B),
+# and ``cmd_pr_bundle`` (W641-followup-C). ``cmd_attest`` is the natural
+# cluster closer: it aggregates risk + breaking + budget + fitness signals
+# into a single proof-carrying artifact and emits its own internal risk
+# level (``LOW``/``MODERATE``/``HIGH``/``CRITICAL`` from ``_collect_risk``),
+# but never projected onto the canonical W631 set so agents comparing
+# attest's worst-case against pr-risk / impact / critique on a single floor
+# had to re-derive the rank.
+#
+# The attest internal vocabulary is already a near-mirror of W631's
+# 4-tier set — the only domain alias is ``MODERATE`` → canonical
+# ``medium`` (resolved via ``RISK_ALIASES``).
+#
+# Conservative-on-critical: ``_collect_risk`` IS allowed to emit
+# ``CRITICAL`` (the composite-risk score's >75/100 tier) — unlike
+# critique / impact, attest's composite is a multi-factor blend that
+# can legitimately reach the critical threshold. We preserve that
+# escalation through the projection (do NOT saturate at ``high``).
+#
+# Safe-floor: missing risk (``_collect_risk`` returned None because
+# networkx isn't installed, or a degraded-resolution path produced an
+# empty bundle) collapses to ``low`` (W531 CI-safety floor: a
+# typo'd / absent label MUST NOT promote into a CI-gating rank).
+# Emitted unconditionally — agents can call
+# ``risk_rank(summary["risk_level_canonical"])`` without None-handling.
+
+
+def _attest_risk_level(
+    risk: dict | None,
+    *,
+    warnings_out: list[str] | None = None,
+) -> str:
+    """Project attest's internal risk dict onto the canonical W631 risk-LEVEL set.
+
+    Returns a string in :data:`roam.output.risk.RISK_LEVELS`
+    (``critical``/``high``/``medium``/``low``). Missing / unknown
+    inputs safe-floor to ``low`` (the W531 CI-safety lesson: a typo'd
+    or absent label MUST NOT promote a finding into a CI-failing rank).
+
+    Unknown ``risk.level`` strings accumulate a marker on *warnings_out*
+    (when provided) under the ``attest_unknown_status:<value>`` key so
+    Pattern-2 silent-fallback discipline stays loud — the projection
+    safe-floors to ``low`` but the marker disambiguates a real-low
+    finding from an unrecognised-label drop (mirrors W641-followup-B
+    critique + W989 pr-risk + W918 alerts).
+
+    Conservative-on-critical: unlike critique / impact which saturate
+    at ``high``, the attest composite-risk score IS allowed to reach
+    ``critical`` (the >75/100 tier of ``_collect_risk``). We preserve
+    that escalation through the projection.
+    """
+    if risk is None:
+        # Missing risk evidence — networkx import failed OR degraded
+        # path. Safe-floor to ``low``; never None.
+        return "low"
+    level_raw = risk.get("level") if isinstance(risk, dict) else None
+    if not level_raw:
+        return "low"
+    canonical = normalize_risk_level(level_raw)
+    if canonical is None:
+        # Unknown label — safe-floor + record marker so the silent
+        # fallback stays loud.
+        if warnings_out is not None:
+            warnings_out.append(f"attest_unknown_status:{level_raw}")
+        return "low"
+    return canonical
+
 
 # ---------------------------------------------------------------------------
 # Evidence collectors
@@ -48,8 +139,18 @@ def _collect_blast_radius(conn, file_map):
     all_affected_files = set()
     sym_by_file = {}
 
+    # Bulk-fetch symbols for all changed files in one query (was N+1:
+    # one SELECT per changed file), then bucket by file_id.
+    syms_by_fid: dict = {}
+    for row in batched_in(
+        conn,
+        "SELECT id, name, kind, file_id FROM symbols WHERE file_id IN ({ph})",
+        list(file_map.values()),
+    ):
+        syms_by_fid.setdefault(row["file_id"], []).append(row)
+
     for path, fid in file_map.items():
-        syms = conn.execute("SELECT id, name, kind FROM symbols WHERE file_id = ?", (fid,)).fetchall()
+        syms = syms_by_fid.get(fid, [])
         sym_by_file[path] = syms
 
         for s in syms:
@@ -88,7 +189,6 @@ def _collect_risk(conn, root, file_map, staged, commit_range):
             _detect_author,
         )
         from roam.graph.builder import build_symbol_graph
-        from roam.graph.layers import detect_layers  # noqa: F401
     except ImportError:
         return None
 
@@ -152,20 +252,26 @@ def _collect_risk(conn, root, file_map, staged, commit_range):
             author_counts.append(len(authors))
     bus_factor_risk = _author_count_risk(author_counts) if author_counts else 0.0
 
-    # Test coverage
+    # Test coverage — bulk-fetch incoming source paths for all source files
+    # in one query (was N+1: one SELECT per source file).
     source_files = [p for p in file_map if not is_test_file(p) and not is_low_risk_file(p)]
     covered_files = 0
-    for path in source_files:
-        fid = file_map[path]
-        has_test = any(
-            is_test_file(r["path"])
-            for r in conn.execute(
-                "SELECT f.path FROM file_edges fe JOIN files f ON fe.source_file_id = f.id WHERE fe.target_file_id = ?",
-                (fid,),
-            ).fetchall()
+    if source_files:
+        source_fids = [file_map[p] for p in source_files]
+        rows = batched_in(
+            conn,
+            "SELECT fe.target_file_id, f.path FROM file_edges fe "
+            "JOIN files f ON fe.source_file_id = f.id "
+            "WHERE fe.target_file_id IN ({ph})",
+            source_fids,
         )
-        if has_test:
-            covered_files += 1
+        incoming_by_fid: dict = {}
+        for r in rows:
+            incoming_by_fid.setdefault(r["target_file_id"], []).append(r["path"])
+        for path in source_files:
+            fid = file_map[path]
+            if any(is_test_file(p) for p in incoming_by_fid.get(fid, ())):
+                covered_files += 1
     test_coverage = covered_files / len(source_files) if source_files else 0.0
 
     # Coupling
@@ -217,69 +323,48 @@ def _collect_risk(conn, root, file_map, staged, commit_range):
     return {"score": risk, "level": level}
 
 
-def _collect_breaking(conn, root, base_ref):
-    """Detect breaking changes vs base_ref.
+def _collect_breaking(conn, root, base_ref, head_ref=None, changed=None):
+    """Detect breaking changes against the current index or a committed endpoint."""
+    from roam.commands.cmd_breaking import collect_breaking_changes
 
-    Returns {removed, signature_changed, renamed} lists.
-    """
     try:
-        from roam.commands.cmd_breaking import (
-            _compare_file,
-            _extract_old_symbols,
-            _get_current_symbols,
-            _git_changed_files,
-            _git_show,
-        )
-    except ImportError:
-        return {"removed": [], "signature_changed": [], "renamed": []}
-
-    changed = _git_changed_files(root, base_ref)
-    if not changed:
-        return {"removed": [], "signature_changed": [], "renamed": []}
-
-    all_removed = []
-    all_sig_changed = []
-    all_renamed = []
-
-    for fpath in changed:
-        old_source = _git_show(root, base_ref, fpath)
-        if old_source is None:
-            continue
-        old_symbols = _extract_old_symbols(old_source, fpath)
-        if not old_symbols:
-            continue
-        new_symbols = _get_current_symbols(conn, fpath)
-        removed, sig_changed, renamed = _compare_file(fpath, old_symbols, new_symbols)
-        all_removed.extend(removed)
-        all_sig_changed.extend(sig_changed)
-        all_renamed.extend(renamed)
-
-    return {
-        "removed": all_removed,
-        "signature_changed": all_sig_changed,
-        "renamed": all_renamed,
-    }
+        if changed is None:
+            changed = git_changed_files_against_ref(root, base_ref)
+        return collect_breaking_changes(conn, root, changed, base_ref, head_ref)
+    except GitComparisonError as exc:
+        return {
+            "removed": [],
+            "signature_changed": [],
+            "renamed": [],
+            "state": "git_error",
+            "git_error": exc.kind,
+            "git_error_detail": exc.detail,
+            "partial_success": True,
+        }
 
 
 def _collect_affected_tests_evidence(conn, sym_by_file):
     """Gather affected tests.
 
-    Returns {selected, direct, transitive, colocated, command, tests}.
+    Returns {selected, direct, transitive, colocated, cli_invoke,
+    module_import, cli_possible, command, test_run, tests}.
     """
+    from roam.commands.cmd_affected_tests import count_kinds
     from roam.commands.cmd_diff import _collect_affected_tests
 
-    test_results, pytest_cmd = _collect_affected_tests(conn, sym_by_file)
-
-    direct = sum(1 for t in test_results if t["kind"] == "DIRECT")
-    transitive = sum(1 for t in test_results if t["kind"] == "TRANSITIVE")
-    colocated = sum(1 for t in test_results if t["kind"] == "COLOCATED")
+    test_results, run_fields = _collect_affected_tests(conn, sym_by_file)
+    kind_counts = count_kinds(test_results)
 
     return {
         "selected": len(test_results),
-        "direct": direct,
-        "transitive": transitive,
-        "colocated": colocated,
-        "command": pytest_cmd,
+        "direct": kind_counts["direct"],
+        "transitive": kind_counts["transitive"],
+        "colocated": kind_counts["colocated"],
+        "cli_invoke": kind_counts["cli_invoke"],
+        "module_import": kind_counts["module_import"],
+        "cli_possible": kind_counts["cli_possible"],
+        "command": run_fields["pytest_command"],
+        "test_run": run_fields,
         "tests": [
             {
                 "file": t["file"],
@@ -292,64 +377,87 @@ def _collect_affected_tests_evidence(conn, sym_by_file):
     }
 
 
-def _collect_budget_evidence(conn, root):
+def _collect_budget_evidence(conn, root, base_ref):
     """Evaluate budget rules.
 
     Returns {rules_checked, passed, failed, skipped, rules}.
     """
-    try:
-        from roam.commands.cmd_budget import _DEFAULT_BUDGETS, _evaluate_rule, _load_budgets
-        from roam.commands.metrics_history import collect_metrics
-        from roam.graph.diff import find_before_snapshot
-    except ImportError:
-        return {"rules_checked": 0, "passed": 0, "failed": 0, "skipped": 0, "rules": []}
+    from roam.commands.cmd_budget import _DEFAULT_BUDGETS, _evaluate_rule, _load_budgets
+    from roam.commands.metrics_history import collect_metrics
+    from roam.graph.diff import find_before_snapshot
 
     cfg = root / ".roam" / "budget.yaml"
     if not cfg.exists():
         cfg = root / ".roam" / "budget.yml"
 
-    budgets = _load_budgets(cfg) if cfg.exists() else []
-    if not budgets:
+    config_warnings: list[str] = []
+    budgets = _load_budgets(cfg, warnings_out=config_warnings) if cfg.exists() else []
+    if not budgets and not config_warnings:
         budgets = list(_DEFAULT_BUDGETS)
 
-    before = find_before_snapshot(conn, root)
-    after = collect_metrics(conn)
+    before = find_before_snapshot(conn, root, base_ref, exact=True)
+    if before is None:
+        results = [
+            {"name": rule.get("name", "unnamed"), "status": "SKIP", "reason": "base snapshot unavailable"}
+            for rule in budgets
+        ]
+    else:
+        after = collect_metrics(conn)
+        results = [_evaluate_rule(rule, before, after) for rule in budgets]
+        for result in results:
+            # The standalone budget gate fails a rule with an unmeasured metric.
+            # Attest distinguishes missing evidence from a measured exceedance.
+            if result["status"] == "FAIL" and result["delta"] is None:
+                result["status"] = "SKIP"
 
-    if not before:
-        return {
-            "rules_checked": len(budgets),
-            "passed": 0,
-            "failed": 0,
-            "skipped": len(budgets),
-            "rules": [{"name": b.get("name", "unnamed"), "status": "SKIP"} for b in budgets],
-        }
-
-    results = [_evaluate_rule(b, before, after) for b in budgets]
-    passed = sum(1 for r in results if r["status"] == "PASS")
-    failed = sum(1 for r in results if r["status"] == "FAIL")
-    skipped = sum(1 for r in results if r["status"] == "SKIP")
-
-    return {
+    evidence = {
         "rules_checked": len(results),
-        "passed": passed,
-        "failed": failed,
-        "skipped": skipped,
+        "passed": sum(result["status"] == "PASS" for result in results),
+        "failed": sum(result["status"] == "FAIL" for result in results),
+        "skipped": sum(result["status"] == "SKIP" for result in results),
         "rules": results,
     }
+    if config_warnings:
+        evidence.update(partial_success=True, warnings=config_warnings)
+    return evidence
+
+
+#: How many individual fitness violations the attestation carries. The cap is
+#: kept -- a signed artifact should not grow without bound -- but W1467 makes
+#: it disclosed: ``violations_total`` travels beside the truncated list and is
+#: what the verdict and the rendered section count.
+_FITNESS_EVIDENCE_CAP = 50
 
 
 def _collect_fitness_evidence(conn, file_map, root):
     """Evaluate fitness rules scoped to changed files.
 
-    Returns {rules, violations}.
+    Returns ``{rules, violations, violations_total, violations_truncated}``.
+
+    W1467: the list was capped at 50 and ``_compute_verdict`` then derived the
+    reported number with ``len(fitness_data["violations"])`` -- i.e. over the
+    TRUNCATED list. Measured on roam-code's own index with every indexed file
+    in scope, the checker returned 909 violations and the signed attestation
+    said "50 fitness violations in changed files". ``_collect_test_evidence``
+    in this same module already gets this right: it caps ``tests[:50]`` and
+    publishes ``selected: len(test_results)``. A signed artifact is the last
+    place a count may be quietly smaller than the measurement it names.
     """
     try:
         from roam.commands.cmd_diff import _collect_fitness_violations
 
         rule_results, violations = _collect_fitness_violations(conn, file_map, root)
-        return {"rules": rule_results, "violations": violations[:50]}
-    except Exception:
-        return {"rules": [], "violations": []}
+        return {
+            "rules": rule_results,
+            "violations": violations[:_FITNESS_EVIDENCE_CAP],
+            "violations_total": len(violations),
+            "violations_truncated": len(violations) > _FITNESS_EVIDENCE_CAP,
+        }
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_attest:fitness_violations", _exc)
+        return {"rules": [], "violations": [], "violations_total": 0, "violations_truncated": False}
 
 
 def _collect_effects_evidence(conn, file_map):
@@ -387,8 +495,10 @@ def _collect_effects_evidence(conn, file_map):
                     sym_effects[name]["transitive_effects"].append(r["effect_type"])
 
             effects_list.extend(sym_effects.values())
-    except Exception:
-        pass
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_attest:effects_query", _exc)
 
     return effects_list
 
@@ -410,13 +520,10 @@ def _content_hash(evidence: dict) -> str:
 
 
 def _resolve_git_range(root, commit_range):
-    """Parse a commit range like 'main..HEAD' into (base_ref, head_ref).
-
-    Returns (base_ref, head_ref) tuple. For single refs, returns (ref, 'HEAD').
-    """
+    """Resolve the commit endpoints, using a merge base for three-dot ranges."""
     if commit_range and ".." in commit_range:
-        parts = commit_range.split("..", 1)
-        return parts[0], parts[1]
+        delimiter = "..." if "..." in commit_range else ".."
+        return git_comparison_base(root, commit_range), commit_range.split(delimiter, 1)[1] or "HEAD"
     return commit_range or "HEAD", "HEAD"
 
 
@@ -436,14 +543,145 @@ def _get_git_hashes(root, base_ref, head_ref):
             )
             if result.returncode == 0:
                 hashes[label] = result.stdout.strip()
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             pass
     return hashes
+
+
+def _build_staleness_contract(root, hashes, tool_version, conn, evidence, budget, tests):
+    """Issue #58: record the evidence baseline INSIDE the attestation so a
+    downstream agent/reviewer reading it LATER can answer "can I still use this
+    as authority, or must I re-run the evidence?" -- without parsing prose.
+
+    Every signal here is already computed by roam (``index_status``, the index
+    manifest, the rule/config hashes); this promotes them into one stable,
+    named contract. It lives on the ``attestation`` dict, NOT ``evidence`` -- so
+    the ``--sign`` ``content_hash`` (which hashes only ``evidence``) stays
+    byte-stable and the two axes stay clean: content_hash = tamper, stale_if =
+    freshness. Every lookup is best-effort: staleness metadata must never crash
+    the attestation build.
+    """
+    from roam.observability import log_swallowed
+
+    idx = {}
+    freshness = None
+    try:
+        from roam.db.connection import find_project_root
+        from roam.db.freshness import project_index_freshness, query_index_freshness
+
+        freshness = query_index_freshness() or project_index_freshness(find_project_root())
+        idx = freshness.legacy_status() if freshness is not None else {}
+    except Exception as exc:  # noqa: BLE001 -- best-effort freshness, never fatal
+        log_swallowed("attest.staleness.index_status", exc)
+    # Compare full commit ids: the source snapshot can be fresh after HEAD moved, and short ids differ in length.
+    indexed_behind_head = bool(
+        freshness is not None
+        and freshness.indexed_commit
+        and freshness.head_commit
+        and freshness.indexed_commit != freshness.head_commit
+    )
+    indexed_commit = idx.get("indexed_commit")
+    head_commit = hashes.get("head") or idx.get("head_commit")
+    base_commit = hashes.get("base")
+
+    man = {}
+    try:
+        from roam.index.manifest import latest_manifest
+
+        man = latest_manifest(conn) or {}
+    except Exception as exc:  # noqa: BLE001
+        log_swallowed("attest.staleness.manifest", exc)
+    config_hash = man.get("config_hash")
+    schema_version = man.get("schema_version")
+    enabled_extras = man.get("enabled_extras")
+    baseline_version = man.get("roam_version") or tool_version
+
+    rule_hashes = {}
+    try:
+        from roam.evidence import config_hashes
+
+        rule_hashes = config_hashes.stamp_all(root) or {}
+    except Exception as exc:  # noqa: BLE001
+        log_swallowed("attest.staleness.config_hashes", exc)
+
+    stale_if = [
+        {
+            "condition": "head_commit_changed",
+            "baseline": head_commit,
+            "check": "current git HEAD differs from baseline",
+        },
+        {
+            "condition": "indexed_commit_behind_head",
+            "baseline": {"indexed_commit": indexed_commit, "head_commit": head_commit},
+            "already_true": indexed_behind_head,
+        },
+        {
+            "condition": "working_tree_dirty",
+            "baseline": {"dirty_files": idx.get("dirty_files")},
+            "check": "source files differ from the index snapshot",
+        },
+        {
+            "condition": "rule_config_hash_changed",
+            "baseline": {"index_config_hash": config_hash, **rule_hashes},
+            "check": "recompute config/rule hashes and compare",
+        },
+        {
+            "condition": "roam_version_major_changed",
+            "baseline": baseline_version,
+            "check": "major component of the running roam version differs",
+        },
+        {
+            "condition": "coverage_import_changed",
+            "baseline": {"enabled_extras": enabled_extras, "schema_version": schema_version},
+            "check": "graph extras (e.g. networkx) or the index schema changed",
+        },
+        {
+            "condition": "target_branch_moved",
+            "baseline": base_commit,
+            "check": "the resolved base ref now points at a different commit",
+        },
+    ]
+
+    not_checked = []
+    if evidence.get("risk") is None:
+        not_checked += ["risk_score", "blast_radius"]
+    if not (isinstance(budget, dict) and budget.get("rules_checked")):
+        not_checked.append("budget_rules")
+    if not (isinstance(tests, dict) and tests.get("selected")):
+        not_checked.append("affected_tests")
+
+    git_range = f"{base_commit or ''}..{head_commit or ''}"
+    return {
+        "indexed_commit": indexed_commit,
+        "head_commit": head_commit,
+        "stale_if": stale_if,
+        "not_checked": not_checked,
+        "verification_command": f"roam attest {git_range} --format json",
+        "privacy": {
+            "source_code_included": False,
+            "identifiers_included": True,
+            "content": (
+                "sha256 hashes, counts, and symbol/identifier names only "
+                "-- no source bodies, prompts, transcripts, or secrets"
+            ),
+            "telemetry": "none",
+            "network_required": False,
+            "remote_url_credentials_stripped": True,
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
 # Verdict computation
 # ---------------------------------------------------------------------------
+
+
+def _breaking_change_count(breaking):
+    return sum(len(breaking.get(kind, [])) for kind in ("removed", "signature_changed", "renamed"))
+
+
+def _budget_incomplete(budget):
+    return bool(budget.get("partial_success") or budget.get("skipped"))
 
 
 def _compute_verdict(risk, breaking_data, fitness_data, budget_data):
@@ -456,16 +694,15 @@ def _compute_verdict(risk, breaking_data, fitness_data, budget_data):
     safe = True
 
     # Breaking changes
-    total_breaking = (
-        len(breaking_data.get("removed", []))
-        + len(breaking_data.get("signature_changed", []))
-        + len(breaking_data.get("renamed", []))
-    )
+    total_breaking = _breaking_change_count(breaking_data)
     if total_breaking > 0:
+        safe = False
         warnings.append(f"{total_breaking} breaking changes detected")
 
-    # Risk level
+    # High-risk changes require review before attest can clear them.
     if risk and risk.get("level") in ("HIGH", "CRITICAL"):
+        safe = False
+        conditions.append("review high-risk changes")
         warnings.append(f"risk level is {risk['level']} ({risk['score']}/100)")
 
     # Budget violations
@@ -473,14 +710,37 @@ def _compute_verdict(risk, breaking_data, fitness_data, budget_data):
     if budget_failed > 0:
         safe = False
         conditions.append(f"{budget_failed} budget(s) exceeded")
+    if budget_data.get("partial_success"):
+        warnings.append("budget evidence incomplete")
+    warnings.extend(budget_data.get("warnings", ()))
+    if skipped_budgets := budget_data.get("skipped", 0):
+        warnings.append(f"{skipped_budgets} budget(s) skipped")
+    if risk is None:
+        warnings.append("risk evidence unavailable")
 
-    # Fitness violations
-    fitness_violations = len(fitness_data.get("violations", []))
+    # Fitness violations. W1467: count the MEASUREMENT, not the truncated
+    # evidence list. ``violations_total`` falls back to the list length only
+    # for evidence built before this field existed.
+    fitness_violations = fitness_data.get("violations_total")
+    if fitness_violations is None:
+        fitness_violations = len(fitness_data.get("violations", []))
     if fitness_violations > 0:
         warnings.append(f"{fitness_violations} fitness violations in changed files")
 
     # Tests needed
     conditions.append("run selected tests")
+
+    kind = breaking_data.get("git_error") or breaking_data.get("state")
+    if kind:
+        warnings.append(f"breaking comparison could not run: {kind}")
+    if safe and (
+        risk is None
+        or _budget_incomplete(budget_data)
+        or kind
+        or breaking_data.get("files_not_analyzed")
+        or breaking_data.get("partial_success")
+    ):
+        safe = None
 
     return {
         "safe_to_merge": safe,
@@ -494,108 +754,220 @@ def _compute_verdict(risk, breaking_data, fitness_data, budget_data):
 # ---------------------------------------------------------------------------
 
 
+def _attestation_render_model_for_format_parity(evidence):
+    """Project shared evidence facts once so text and markdown stay aligned."""
+    breaking = evidence.get("breaking_changes", {})
+    removed = breaking.get("removed", [])
+    signature_changed = breaking.get("signature_changed", [])
+    renamed = breaking.get("renamed", [])
+    effects = evidence.get("effects", [])
+
+    return {
+        "risk": evidence.get("risk"),
+        "blast": evidence.get("blast_radius", {}),
+        "breaking_error": {key: breaking[key] for key in ("state", "git_error", "git_error_detail") if key in breaking},
+        "breaking_skipped": breaking.get("files_not_analyzed", []),
+        "removed": removed,
+        "signature_changed": signature_changed,
+        "renamed": renamed,
+        "removed_count": len(removed),
+        "signature_changed_count": len(signature_changed),
+        "renamed_count": len(renamed),
+        "total_breaking": len(removed) + len(signature_changed) + len(renamed),
+        "fitness": evidence.get("fitness", {}),
+        "budget": evidence.get("budget", {}),
+        "tests": evidence.get("tests", {}),
+        "effects": effects,
+        "effect_items": [
+            (effect, effect.get("direct_effects", []) + effect.get("transitive_effects", [])) for effect in effects
+        ],
+    }
+
+
+def _attestation_report_plan_for_evidence_parity(attestation, evidence, verdict):
+    """Collect report decisions once so text and markdown cannot drift."""
+    model = _attestation_render_model_for_format_parity(evidence)
+    budget = model["budget"]
+    tests = model["tests"]
+    effect_items = model["effect_items"]
+    total_breaking = model["total_breaking"]
+
+    return {
+        "safe_to_merge": verdict["safe_to_merge"],
+        "conditions": verdict["conditions"],
+        "warnings": verdict["warnings"],
+        "risk": model["risk"],
+        "blast": model["blast"],
+        "breaking": {
+            "removed": model["removed_count"],
+            "signature_changed": model["signature_changed_count"],
+            "renamed": model["renamed_count"],
+            "total": total_breaking,
+            **model["breaking_error"],
+        },
+        "has_breaking_changes": total_breaking > 0,
+        "breaking_skipped": model["breaking_skipped"],
+        "removed_preview": model["removed"][:5],
+        "budget": budget,
+        "budget_rules": budget.get("rules", []),
+        "has_budget": budget.get("rules_checked", 0) > 0,
+        "fitness_violations": model["fitness"].get("violations", []),
+        # W1467: the rendered header must name the measurement, not the slice.
+        "fitness_violations_total": model["fitness"].get(
+            "violations_total", len(model["fitness"].get("violations", []))
+        ),
+        "tests": tests,
+        "has_tests": tests.get("selected", 0) > 0,
+        "test_command": tests.get("command", ""),
+        "effect_items": effect_items,
+        "has_effects": bool(effect_items),
+        "tool_version": attestation.get("tool_version", "?"),
+        "timestamp": attestation.get("timestamp", "?"),
+        "content_hash": attestation.get("content_hash"),
+        "git_range": attestation.get("git_range", "?"),
+    }
+
+
+def _attestation_report_lines(attestation, evidence, verdict, fmt):
+    """Build the rendered attestation report lines for the given format."""
+    plan = _attestation_report_plan_for_evidence_parity(attestation, evidence, verdict)
+    return _render_attestation_report(plan, fmt)
+
+
 def _format_markdown(attestation, evidence, verdict):
     """Format attestation as GitHub/GitLab compatible markdown."""
-    lines = []
-    lines.append("## Roam Attestation")
-    lines.append("")
+    return "\n".join(_attestation_report_lines(attestation, evidence, verdict, "markdown"))
 
-    # Verdict banner
-    safe_icon = "PASS" if verdict["safe_to_merge"] else "FAIL"
-    lines.append(f"**Verdict: {safe_icon}**")
-    if verdict["conditions"]:
-        lines.append("")
-        lines.append("Conditions:")
-        for c in verdict["conditions"]:
-            lines.append(f"- {c}")
-    if verdict["warnings"]:
-        lines.append("")
-        lines.append("Warnings:")
-        for w in verdict["warnings"]:
-            lines.append(f"- {w}")
 
-    lines.append("")
+def _run_attest_boundary_for_evidence_continuity(
+    phase: str,
+    marker_bucket: list[str],
+    fn,
+    *args,
+    default=None,
+    **kwargs,
+):
+    """Run an attest boundary while preserving partial evidence on failure."""
+    try:
+        return fn(*args, **kwargs)
+    except Exception as exc:  # noqa: BLE001 -- top-level disclosure
+        marker_bucket.append(f"attest_{phase}_failed:{type(exc).__name__}:{exc}")
+        return default
 
-    # Risk
-    risk = evidence.get("risk")
-    if risk:
-        lines.append(f"### Risk: {risk['level']} ({risk['score']}/100)")
-        lines.append("")
 
-    # Blast radius
-    br = evidence.get("blast_radius", {})
-    lines.append("### Blast Radius")
-    lines.append("")
-    lines.append("| Metric | Value |")
-    lines.append("|--------|-------|")
-    lines.append(f"| Changed files | {br.get('changed_files', 0)} |")
-    lines.append(f"| Affected symbols | {br.get('affected_symbols', 0)} |")
-    lines.append(f"| Affected files | {br.get('affected_files', 0)} |")
-    lines.append("")
+def _combined_attest_warnings_for_evidence_continuity(
+    attest_warnings_out: list[str],
+    substrate_warnings_out: list[str],
+    aggregation_warnings_out: list[str],
+) -> list[str]:
+    """Merge attest warning buckets in the emitted contract order."""
+    return list(attest_warnings_out) + list(substrate_warnings_out) + list(aggregation_warnings_out)
 
-    # Breaking changes
-    bc = evidence.get("breaking_changes", {})
-    removed = len(bc.get("removed", []))
-    sig_changed = len(bc.get("signature_changed", []))
-    renamed = len(bc.get("renamed", []))
-    total_bc = removed + sig_changed + renamed
-    if total_bc > 0:
-        lines.append(f"### Breaking Changes ({total_bc})")
-        lines.append("")
-        if removed:
-            lines.append(f"- {removed} removed")
-        if sig_changed:
-            lines.append(f"- {sig_changed} signature changed")
-        if renamed:
-            lines.append(f"- {renamed} renamed")
-        lines.append("")
-    else:
-        lines.append("### Breaking Changes: None")
-        lines.append("")
 
-    # Budget
-    bg = evidence.get("budget", {})
-    if bg.get("rules_checked", 0) > 0:
-        lines.append(f"### Budget ({bg['passed']} passed, {bg['failed']} failed, {bg['skipped']} skipped)")
-        lines.append("")
-        for r in bg.get("rules", []):
-            status = r.get("status", "?")
-            name = r.get("name", "unnamed")
-            lines.append(f"- [{status}] {name}")
-        lines.append("")
+def _mark_attest_partial_evidence(summary_block: dict, envelope_kwargs: dict, warnings_out: list[str]) -> None:
+    """Mirror warning markers where agents read degraded attest evidence."""
+    if not warnings_out:
+        return
+    summary_block["warnings_out"] = list(warnings_out)
+    summary_block["partial_success"] = True
+    envelope_kwargs["warnings_out"] = list(warnings_out)
+    envelope_kwargs["partial_success"] = True
 
-    # Tests
-    tests = evidence.get("tests", {})
-    if tests.get("selected", 0) > 0:
-        lines.append(f"### Affected Tests ({tests['selected']})")
-        lines.append("")
-        lines.append(
-            f"- {tests.get('direct', 0)} direct, {tests.get('transitive', 0)} transitive, {tests.get('colocated', 0)} colocated"
-        )
-        cmd = tests.get("command", "")
-        if cmd:
-            lines.append(f"- `{cmd}`")
-        lines.append("")
 
-    # Effects
-    effects = evidence.get("effects", [])
-    if effects:
-        lines.append(f"### Effects ({len(effects)} symbols)")
-        lines.append("")
-        for e in effects[:20]:
-            all_eff = e.get("direct_effects", []) + e.get("transitive_effects", [])
-            lines.append(f"- {e['symbol']}: {', '.join(all_eff)}")
-        lines.append("")
-
-    # Attestation metadata
-    lines.append("---")
-    lines.append(
-        f"*Generated by roam-code v{attestation.get('tool_version', '?')} at {attestation.get('timestamp', '?')}*"
+def _build_attest_envelope_that_preserves_late_markers(
+    *,
+    summary_block: dict,
+    attestation: dict,
+    evidence: dict,
+    verdict: dict,
+    risk_level_canonical: str | None,
+    risk_rank_int: int | None,
+    attest_verdict_str: str,
+    attest_warnings_out: list[str],
+    substrate_warnings_out: list[str],
+    aggregation_warnings_out: list[str],
+    _run_check_bt,
+    target: str,
+    root: Path,
+) -> dict:
+    """Build the attest envelope so late disclosure markers still emit."""
+    combined_warnings_out = _combined_attest_warnings_for_evidence_continuity(
+        attest_warnings_out,
+        substrate_warnings_out,
+        aggregation_warnings_out,
     )
-    if attestation.get("content_hash"):
-        lines.append(f"*Hash: `{attestation['content_hash']}`*")
+    envelope_kwargs: dict = dict(
+        summary=summary_block,
+        attestation=attestation,
+        evidence=evidence,
+        verdict=verdict,
+        # W641-followup-D — top-level mirrors of summary.risk_level_canonical /
+        # summary.risk_rank so consumers that read the top-level envelope head
+        # see the canonical bucket without descending into ``summary``.
+        risk_level_canonical=risk_level_canonical,
+        risk_rank=risk_rank_int,
+        **(
+            {"files_not_analyzed": evidence["breaking_changes"]["files_not_analyzed"]}
+            if evidence.get("breaking_changes", {}).get("files_not_analyzed")
+            else {}
+        ),
+    )
+    _mark_attest_partial_evidence(summary_block, envelope_kwargs, combined_warnings_out)
 
-    return "\n".join(lines)
+    envelope_floor: dict = {
+        "command": "attest",
+        "schema_version": ENVELOPE_SCHEMA_VERSION,
+        "summary": {
+            "verdict": attest_verdict_str,
+            "partial_success": True,
+            "warnings_out": list(combined_warnings_out),
+        },
+        "warnings_out": list(combined_warnings_out),
+    }
+    attest_envelope = _run_check_bt(
+        "serialize_envelope",
+        json_envelope,
+        "attest",
+        default=envelope_floor,
+        **envelope_kwargs,
+    )
+    if attest_envelope is envelope_floor and aggregation_warnings_out:
+        combined_warnings_out = _combined_attest_warnings_for_evidence_continuity(
+            attest_warnings_out,
+            substrate_warnings_out,
+            aggregation_warnings_out,
+        )
+        envelope_floor["summary"]["warnings_out"] = list(combined_warnings_out)
+        envelope_floor["warnings_out"] = list(combined_warnings_out)
+        attest_envelope = envelope_floor
+
+    _run_check_bt(
+        "auto_log",
+        auto_log,
+        attest_envelope,
+        action="attest",
+        target=target,
+        repo_root=root,
+        default=None,
+    )
+    if aggregation_warnings_out and not any(
+        m.startswith("attest_auto_log_failed:") for m in (summary_block.get("warnings_out") or [])
+    ):
+        combined_warnings_out = _combined_attest_warnings_for_evidence_continuity(
+            attest_warnings_out,
+            substrate_warnings_out,
+            aggregation_warnings_out,
+        )
+        _mark_attest_partial_evidence(summary_block, envelope_kwargs, combined_warnings_out)
+        attest_envelope = _run_check_bt(
+            "serialize_envelope",
+            json_envelope,
+            "attest",
+            default=envelope_floor,
+            **envelope_kwargs,
+        )
+
+    return attest_envelope
 
 
 # ---------------------------------------------------------------------------
@@ -603,6 +975,31 @@ def _format_markdown(attestation, evidence, verdict):
 # ---------------------------------------------------------------------------
 
 
+def _emit_attestation_output(output, output_file):
+    """Emit an attestation, writing file artifacts atomically."""
+    if output_file:
+        from roam.atomic_io import atomic_write_text
+
+        atomic_write_text(Path(output_file), output)
+        click.echo(f"Attestation written to {output_file}")
+    else:
+        click.echo(output)
+
+
+@roam_capability(
+    name="attest",
+    category="workflow",
+    summary="Generate a proof-carrying PR attestation",
+    maturity="stable",
+    mcp_expose=False,
+    mcp_preset=("core", "compliance"),
+    side_effect=True,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=False,
+    requires_index=True,
+)
 @click.command("attest")
 @click.argument("commit_range", required=False, default=None)
 @click.option("--staged", is_flag=True, help="Attest staged changes only.")
@@ -616,21 +1013,39 @@ def _format_markdown(attestation, evidence, verdict):
 @click.option("--sign", is_flag=True, help="Include SHA-256 content hash for tamper detection.")
 @click.option("--output", "output_file", default=None, help="Write attestation to file.")
 @click.pass_context
-def attest(ctx, commit_range, staged, output_format, sign, output_file):
+def attest_cmd(ctx, commit_range, staged, output_format, sign, output_file):
     """Generate a proof-carrying PR attestation.
 
     Bundles blast radius, risk score, breaking changes, fitness violations,
     budget consumed, affected tests, and effects into a single verifiable
     evidence artifact. Use --format markdown for PR comments.
 
-    \\b
+    Unlike ``pr-risk`` (which produces a single composite risk score),
+    this command assembles multiple independent evidence dimensions into
+    one auditable artifact.
+
+    The JSON envelope emits ``summary.risk_level_canonical`` +
+    ``summary.risk_rank`` on the canonical W631 risk-LEVEL axis
+    (``critical``/``high``/``medium``/``low``) so cross-command floor
+    comparators against ``pr-risk`` / ``impact`` / ``critique`` /
+    ``pr-bundle`` work on a single floor. Missing risk safe-floors to
+    ``low`` (the W531 CI-safety lesson); the verdict line terminates on
+    ``(risk_level <canonical>)`` per LAW 6 (standalone-parseable).
+
+    \b
     Examples:
       roam attest                          # attest uncommitted changes
       roam attest --staged                 # attest staged changes
       roam attest main..HEAD               # attest full branch
       roam attest --format markdown        # PR comment format
       roam attest --sign --output a.json   # signed JSON artifact
+
+    See also ``cga`` (CodeGraph attestation), ``pr-risk`` (single
+    composite risk score), and ``audit-trail-verify`` (verify a
+    previously-signed artifact).
     """
+    if commit_range == "":
+        raise click.BadParameter("Git ref or range cannot be empty", param_hint="COMMIT_RANGE")
     json_mode = ctx.obj.get("json") if ctx.obj else False
     # --format json is equivalent to --json
     if output_format == "json":
@@ -638,66 +1053,386 @@ def attest(ctx, commit_range, staged, output_format, sign, output_file):
     ensure_index()
     root = find_project_root()
 
-    # Resolve git range
-    base_ref, head_ref = _resolve_git_range(root, commit_range)
-    hashes = _get_git_hashes(root, base_ref, head_ref)
+    # -- W607-AD substrate-boundary plumbing --------------------------
+    #
+    # cmd_attest is the proof-carrying PR attestation aggregator: it
+    # composes blast-radius / risk / breaking / fitness / budget / tests
+    # / effects evidence into a single auditable artifact. Each collector
+    # is a substrate boundary that can raise -- e.g. a malformed graph
+    # row inside ``_collect_blast_radius`` or a missing optional import
+    # propagating through ``_collect_risk`` previously crashed the whole
+    # attestation build. W607-AD wraps each collector + the
+    # ``get_changed_files`` shared-helper boundary with ``_run_check_ad``
+    # so a raise becomes a structured
+    # ``attest_<phase>_failed:<exc_class>:<detail>`` marker on
+    # ``_w607ad_warnings_out`` -- the envelope still emits cleanly with
+    # whatever signal the remaining substrates produced.
+    #
+    # cmd_attest sits on the W805 cross-artifact consistency family
+    # (CGA / VSA / Rekor pipeline): the W607-AD markers fire AT RUNTIME
+    # when an emission boundary raises, complementing the W805 xfail-
+    # strict pins that catch structural inconsistency at the dataclass
+    # level.
+    #
+    # Marker prefix discipline: every W607-AD substrate marker uses the
+    # canonical ``attest_<phase>_failed:<exc_class>:<detail>`` shape.
+    # The accumulator is intentionally distinct from the pre-existing
+    # ``_attest_warnings_out`` bucket (W641-followup-D unknown-status
+    # tracking) so the two axes don't entangle: unknown-status is a
+    # data-shape disclosure (a risk.level couldn't be mapped to the
+    # canonical W631 set), while W607-AD is a substrate-CALL disclosure
+    # (a helper raised before producing its floor value). Both feed the
+    # same envelope ``warnings_out`` field on emission; ``partial_success``
+    # flips when EITHER bucket is non-empty.
+    _w607ad_warnings_out: list[str] = []
 
-    changed = get_changed_files(root, staged=staged, commit_range=commit_range)
+    def _run_check_ad(phase: str, fn, *args, default=None, **kwargs):
+        """Run one substrate helper with W607-AD marker emission.
+
+        On a clean call the result is returned as-is. On an uncaught
+        exception, surface an ``attest_<phase>_failed:<exc_class>:<detail>``
+        marker via ``_w607ad_warnings_out`` and return *default* -- the
+        envelope still emits cleanly with the remaining substrates.
+        """
+        return _run_attest_boundary_for_evidence_continuity(
+            phase,
+            _w607ad_warnings_out,
+            fn,
+            *args,
+            default=default,
+            **kwargs,
+        )
+
+    # W607-BT -- ADDITIVE aggregation-phase plumbing on top of the
+    # W607-AD substrate-CALL markers. W607-AD already wrapped the 11
+    # substrate-helper boundaries (get_changed_files / resolve_changed_to_db /
+    # collect_blast_radius / collect_risk / collect_breaking /
+    # collect_fitness / collect_budget / collect_tests / collect_effects /
+    # content_hash / compute_verdict); W607-BT extends marker coverage to
+    # the AGGREGATION-PHASE boundaries that W607-AD left unguarded:
+    #
+    #   - ``score_classify``       -- per-factor classification of the
+    #                                 internal attest risk-LEVEL set
+    #                                 (``LOW``/``MODERATE``/``HIGH``/
+    #                                 ``CRITICAL``) via ``_attest_risk_level``
+    #                                 -- mirror of cmd_diff's W607-BP
+    #                                 severity_classify pattern with
+    #                                 default=None driving the
+    #                                 score_classification "unknown" sentinel
+    #   - ``severity_normalize``   -- canonical W631 risk-LEVEL projection
+    #                                 (``normalize_risk_level`` + ``risk_rank``)
+    #                                 -- CRITICAL-PATH instrumentation: this
+    #                                 is the only edit-loop command where
+    #                                 the projection legitimately reaches
+    #                                 ``critical`` (the composite-risk score
+    #                                 >75/100 tier). Mirror of cmd_diff
+    #                                 W607-BP / cmd_critique W607-BL but
+    #                                 without saturation-at-high
+    #   - ``compute_verdict``      -- augmented_verdict text build with the
+    #                                 canonical risk_level suffix (LAW 6
+    #                                 standalone-parse) via ``_make_verdict_str``
+    #   - ``auto_log``             -- active-run ledger write (silent no-op
+    #                                 if no run is active, but the underlying
+    #                                 ``auto_log`` can still raise on HMAC
+    #                                 chain misshape or filesystem failures)
+    #   - ``serialize_envelope``   -- ``json_envelope("attest", ...)`` projection
+    #                                 (downstream contract changes / shape
+    #                                 regressions)
+    #
+    # cmd_attest is the proof-carrying PR attestation aggregator: it
+    # composes blast-radius / risk / breaking / fitness / budget / tests /
+    # effects evidence into a single auditable artifact. With W607-BT
+    # landed, the full W631 risk-LEVEL vocabulary range is now dual-bucket
+    # plumbed -- cmd_attest is the only command in the W607-* family that
+    # legitimately reaches ``risk_level "critical"`` (the >75/100 tier of
+    # ``_collect_risk``).
+    #
+    # Marker family ``attest_*`` -- same family as W607-AD (additive,
+    # not a separate prefix). Empty bucket -> byte-identical envelope.
+    _w607bt_warnings_out: list[str] = []
+
+    def _run_check_bt(phase: str, fn, *args, default=None, **kwargs):
+        """Run one aggregation-phase boundary with W607-BT marker emission.
+
+        Mirror of ``_run_check_ad`` shape (same ``attest_<phase>_failed:``
+        marker family) but writes into ``_w607bt_warnings_out`` so the
+        additive bucket stays distinguishable in tests + audits.
+        """
+        return _run_attest_boundary_for_evidence_continuity(
+            phase,
+            _w607bt_warnings_out,
+            fn,
+            *args,
+            default=default,
+            **kwargs,
+        )
+
+    # W805-OOOO: use get_changed_files_status so a bogus commit-range emits
+    # state="git_error" + git_error=<kind> instead of being byte-identical to
+    # a genuinely clean working tree (both previously got state="no_changes").
+    # A raise inside the lookup floors to the same "could not ask" answer.
+    git_details: list[str] = []
+    changed, _git_err_kind = _run_check_ad(
+        "get_changed_files",
+        get_changed_files_status,
+        root,
+        staged=staged,
+        commit_range=commit_range,
+        error_details=git_details,
+        default=([], None),
+    )
+    if changed:
+        try:
+            base_ref, head_ref = _resolve_git_range(root, commit_range)
+        except GitComparisonError as exc:
+            changed, _git_err_kind = [], exc.kind
+            git_details.append(exc.detail)
     if not changed:
+        # Pattern 1D / Pattern 2: no-changes is a degraded-resolution path,
+        # NOT a fully-assessed "safe to merge" verdict. An agent reading
+        # ``summary.safe_to_merge`` must not see ``True`` when the underlying
+        # check never ran (there was nothing to assess). Disclose state +
+        # partial_success explicitly so the verdict and the field agree.
         label = commit_range or ("staged" if staged else "uncommitted")
-        if json_mode or output_format == "json":
-            click.echo(
-                to_json(
-                    json_envelope(
-                        "attest",
-                        summary={"verdict": f"no changes found for {label}", "safe_to_merge": True},
-                    )
-                )
+        # Keep canonical risk keys on every exit. A valid empty diff retains
+        # its historical low floor; an unavailable comparison has unknown risk.
+        _empty_risk_level_canonical = "low"
+        _empty_risk_rank = risk_rank(_empty_risk_level_canonical)
+        # W805-OOOO: distinguish git-error (bogus ref) from genuinely clean
+        # tree by emitting state="git_error" + git_error=<kind> on the error
+        # path. Clean tree still gets state="no_changes".
+        comparison_failed = _git_err_kind is not None or bool(_w607ad_warnings_out)
+        if comparison_failed:
+            _empty_state = "git_error" if _git_err_kind else "changed_files_unavailable"
+            _empty_risk_level_canonical = None
+            _empty_risk_rank = None
+            _empty_summary_extra: dict = (
+                {"git_error": _git_err_kind, "git_error_detail": "\n".join(git_details)} if _git_err_kind else {}
             )
         else:
-            click.echo(f"No changes found for {label}.")
+            _empty_state = "no_changes"
+            _empty_summary_extra = {}
+        _empty_summary: dict = {
+            "verdict": (
+                f"could not read changed files for {label}: {_git_err_kind or _empty_state}"
+                if comparison_failed
+                else f"no changes found for {label} (risk_level {_empty_risk_level_canonical})"
+            ),
+            "state": _empty_state,
+            "partial_success": True,
+            "safe_to_merge": None,
+            "risk_level_canonical": _empty_risk_level_canonical,
+            "risk_rank": _empty_risk_rank,
+            **_empty_summary_extra,
+        }
+        _empty_envelope_kwargs: dict = {
+            "summary": _empty_summary,
+            "risk_level_canonical": _empty_risk_level_canonical,
+            "risk_rank": _empty_risk_rank,
+        }
+        # This branch returns before the full envelope is built, so a marker
+        # raised by the lookup above is carried here or it reaches nobody.
+        _mark_attest_partial_evidence(_empty_summary, _empty_envelope_kwargs, _w607ad_warnings_out)
+        _attest_empty_envelope = json_envelope("attest", **_empty_envelope_kwargs)
+        auto_log(_attest_empty_envelope, action="attest", target=label, repo_root=root)
+        if json_mode or output_format == "json":
+            output = to_json(_attest_empty_envelope)
+        elif comparison_failed:
+            output = "\n".join([f"VERDICT: {_empty_summary['verdict']}", *git_details, *_w607ad_warnings_out])
+        else:
+            output = f"No changes found for {label}."
+        _emit_attestation_output(output, output_file)
         return
 
+    hashes = _get_git_hashes(root, base_ref, head_ref)
     with open_db(readonly=True) as conn:
-        file_map = resolve_changed_to_db(conn, changed)
+        is_range = bool(commit_range and ".." in commit_range)
+        breaking = _run_check_ad(
+            "collect_breaking",
+            _collect_breaking,
+            conn,
+            root,
+            base_ref,
+            head_ref if is_range else None,
+            changed if is_range else None,
+            default=None,
+        )
+        if breaking is None:
+            breaking = {
+                "removed": [],
+                "signature_changed": [],
+                "renamed": [],
+                "state": "breaking_unavailable",
+                "partial_success": True,
+            }
+        skipped = breaking.get("files_not_analyzed", [])
+        if breaking.get("partial_success") and not (skipped or breaking.get("state") or breaking.get("git_error")):
+            breaking = {**breaking, "state": "breaking_unavailable"}
+        breaking_failure = {key: breaking[key] for key in ("state", "git_error", "git_error_detail") if key in breaking}
+        file_map = _run_check_ad("resolve_changed_to_db", resolve_changed_to_db, conn, changed, default={}) or {}
 
         if not file_map:
-            click.echo("Changed files not found in index. Run `roam index` first.")
+            # Pattern-1C / Pattern-1D: emit a structured envelope on the
+            # degraded-resolution path so JSON consumers see a non-empty
+            # response (not empty stdout) and the verdict discloses that
+            # none of the changed files resolved against the index. Mirrors
+            # the empty-changeset envelope above at L686-694.
+            label = commit_range or ("staged" if staged else "uncommitted")
+            # W641-followup-D — unresolved path still emits canonical
+            # risk-LEVEL fields. The W531 CI-safety floor applies even
+            # on a degraded-resolution branch: a typo'd / absent label
+            # must NOT promote a finding into a CI-failing rank. The
+            # underlying risk was never assessed (the resolver failed),
+            # so the floor lands on ``low`` — the verdict + safe_to_merge
+            # carry the actionable disclosure.
+            _unresolved_risk_level_canonical = "low"
+            _unresolved_risk_rank = risk_rank(_unresolved_risk_level_canonical)
+            comparison_details = {}
+            breaking_count = _breaking_change_count(breaking)
+            partial_verdict = _compute_verdict(None, breaking, {}, {})
+            if skipped:
+                comparison_details["files_not_analyzed"] = skipped
+            if is_range or breaking_failure or breaking_count:
+                comparison_details["evidence"] = {"breaking_changes": breaking}
+            breaking_failure_kind = breaking_failure.get("git_error") or breaking_failure.get("state")
+            verdict_suffix = ""
+            if breaking_failure_kind:
+                _unresolved_risk_level_canonical = None
+                _unresolved_risk_rank = None
+                verdict_suffix = f" (breaking comparison could not run: {breaking_failure_kind})"
+            if skipped:
+                verdict_suffix += f" (breaking comparison skipped {len(skipped)} submodule path(s))"
+            _attest_unresolved_envelope = json_envelope(
+                "attest",
+                summary={
+                    "verdict": (
+                        f"{_make_verdict_str(partial_verdict, None)}. "
+                        f"{len(changed)} changed files unresolved against the index "
+                        f"({label}); run `roam index` then re-attest{verdict_suffix}"
+                    ),
+                    "safe_to_merge": partial_verdict["safe_to_merge"],
+                    "partial_success": True,
+                    "resolution": "unresolved",
+                    "unresolved_file_count": len(changed),
+                    "breaking_changes": breaking_count or (None if breaking_failure else 0),
+                    "risk_level_canonical": _unresolved_risk_level_canonical,
+                    "risk_rank": _unresolved_risk_rank,
+                    **breaking_failure,
+                },
+                risk_level_canonical=_unresolved_risk_level_canonical,
+                risk_rank=_unresolved_risk_rank,
+                unresolved_files=sorted(changed),
+                verdict=partial_verdict,
+                **comparison_details,
+            )
+            _mark_attest_partial_evidence(
+                _attest_unresolved_envelope["summary"], _attest_unresolved_envelope, _w607ad_warnings_out
+            )
+            auto_log(_attest_unresolved_envelope, action="attest", target=label, repo_root=root)
+            if json_mode or output_format == "json":
+                output = to_json(_attest_unresolved_envelope)
+            else:
+                lines: list[str] = []
+                _append_attestation_verdict_section(lines, partial_verdict, output_format == "markdown")
+                lines.append(f"{len(changed)} changed files not found in index ({label}). Run `roam index` first.")
+                lines.extend(f"Skipped {entry['file']} (submodule pointer)." for entry in skipped)
+                if breaking_failure_kind:
+                    if detail := breaking_failure.get("git_error_detail"):
+                        lines.append(detail)
+                lines.extend(_w607ad_warnings_out)
+                output = "\n".join(lines)
+            _emit_attestation_output(output, output_file)
             return
 
-        # ── Collect all evidence ──────────────────────────────────────
+        # -- Collect all evidence --------------------------------------
+        # W607-AD wraps every collector. Each collector's documented
+        # empty-floor (matching its happy-path return shape) is passed
+        # as ``default=`` so a raise degrades cleanly and the envelope
+        # still emits whatever signal the remaining collectors produced.
 
         # 1. Blast radius
-        blast = _collect_blast_radius(conn, file_map)
+        blast = _run_check_ad(
+            "collect_blast_radius",
+            _collect_blast_radius,
+            conn,
+            file_map,
+            default={
+                "changed_files": len(file_map),
+                "affected_symbols": 0,
+                "affected_files": 0,
+                "per_file": [],
+            },
+        )
         sym_by_file = blast.pop("sym_by_file", {})
 
         # 2. Risk score
-        risk = _collect_risk(conn, root, file_map, staged, commit_range)
-
-        # 3. Breaking changes
-        breaking_ref = base_ref if commit_range else "HEAD"
-        breaking = _collect_breaking(conn, root, breaking_ref)
+        risk = _run_check_ad(
+            "collect_risk",
+            _collect_risk,
+            conn,
+            root,
+            file_map,
+            staged,
+            commit_range,
+            default=None,
+        )
 
         # 4. Fitness violations
-        fitness = _collect_fitness_evidence(conn, file_map, root)
+        fitness = _run_check_ad(
+            "collect_fitness",
+            _collect_fitness_evidence,
+            conn,
+            file_map,
+            root,
+            default={"rules": [], "violations": []},
+        )
 
         # 5. Budget consumed
-        budget = _collect_budget_evidence(conn, root)
+        budget = _run_check_ad(
+            "collect_budget",
+            _collect_budget_evidence,
+            conn,
+            root,
+            base_ref,
+            default={"rules_checked": 0, "passed": 0, "failed": 0, "skipped": 0, "rules": [], "partial_success": True},
+        )
 
         # 6. Affected tests
-        tests = _collect_affected_tests_evidence(conn, sym_by_file)
+        tests = _run_check_ad(
+            "collect_tests",
+            _collect_affected_tests_evidence,
+            conn,
+            sym_by_file,
+            default={
+                "selected": 0,
+                "direct": 0,
+                "transitive": 0,
+                "colocated": 0,
+                "cli_invoke": 0,
+                "module_import": 0,
+                "cli_possible": 0,
+                "command": "",
+                "tests": [],
+            },
+        )
 
         # 7. Effects
-        effects = _collect_effects_evidence(conn, file_map)
+        effects = _run_check_ad(
+            "collect_effects",
+            _collect_effects_evidence,
+            conn,
+            file_map,
+            default=[],
+        )
 
-        # ── Build attestation ─────────────────────────────────────────
+        # -- Build attestation -----------------------------------------
 
         # Tool version
         try:
             import roam
 
             tool_version = roam.__version__
-        except Exception:
+        except (ImportError, AttributeError):
             tool_version = "unknown"
 
         now = datetime.now(timezone.utc)
@@ -720,63 +1455,190 @@ def attest(ctx, commit_range, staged, output_format, sign, output_file):
             "git_range": f"{hashes.get('base', base_ref)}..{hashes.get('head', head_ref)}",
         }
 
+        # Issue #58: promote roam's scattered freshness signals (index_status,
+        # the index manifest, config hashes) into one stable, first-class
+        # staleness contract on the attestation body -- so a downstream agent
+        # reading this later can decide whether to trust it or re-run.
+        attestation.update(_build_staleness_contract(root, hashes, tool_version, conn, evidence, budget, tests))
+
         if sign:
-            attestation["content_hash"] = _content_hash(evidence)
+            # W607-AD: signing boundary -- the CRYPTOGRAPHIC core. A
+            # raise here previously crashed the whole attestation build
+            # (e.g. unserialisable evidence dict).
+            def _stamp_content_hash() -> None:
+                attestation["content_hash"] = _content_hash(evidence)
 
-        verdict = _compute_verdict(risk, breaking, fitness, budget)
+            _run_check_ad("content_hash", _stamp_content_hash, default=None)
 
-        # ── Output ────────────────────────────────────────────────────
+        verdict = _run_check_ad(
+            "compute_verdict",
+            _compute_verdict,
+            risk,
+            breaking,
+            fitness,
+            budget,
+            default={"safe_to_merge": False, "conditions": [], "warnings": []},
+        )
+
+        # W641-followup-D — canonical W631 risk-LEVEL projection from the
+        # internal attest risk dict. Conservative-on-critical: unlike
+        # critique / impact which saturate at ``high``, attest's
+        # composite-risk score IS allowed to reach ``critical`` (the
+        # >75/100 tier of ``_collect_risk``). Missing risk (networkx
+        # import failed OR degraded path) safe-floors to ``low``.
+        # Unknown ``risk.level`` strings accumulate a marker on
+        # ``_attest_warnings_out`` so Pattern-2 silent-fallback stays
+        # loud (mirrors W641-followup-B critique).
+        _attest_warnings_out: list[str] = []
+        # W607-BT -- score_classify boundary. Wraps the ``_attest_risk_level``
+        # projection so a future closed-enum vocabulary refactor surfaces a
+        # marker rather than crashing the envelope. Floors to ``None`` so
+        # the score_classification "unknown" sentinel disambiguates a
+        # degraded outcome from a real ``"low"`` classification (mirror of
+        # cmd_diff W607-BP severity_classify pattern).
+        _bt_score_probe = _run_check_bt(
+            "score_classify",
+            _attest_risk_level,
+            risk,
+            warnings_out=_attest_warnings_out,
+            default=None,
+        )
+        # When the BT probe raised (None floor), mark classification unknown.
+        # Clean path -> classification is "classified". This sentinel rides
+        # the summary block below.
+        _score_classification_state = "unknown" if risk is None or _bt_score_probe is None else "classified"
+        # When the W607-BT probe returned a clean tier we reuse it. When it
+        # raised (None floor), do NOT re-call ``_attest_risk_level`` -- the
+        # same call would re-raise (W978 first-hypothesis check: don't
+        # re-trip the same boundary that just raised). Safe-floor to "low"
+        # directly, since the W641-followup-D unknown-status bucket couldn't
+        # be populated by the helper on a raise anyway.
+        _attest_domain_level = _bt_score_probe if _bt_score_probe is not None else "low"
+        # W607-BT -- severity_normalize boundary. Wraps the canonical W631
+        # ``normalize_risk_level`` + ``risk_rank`` projections so a future
+        # signature change / closed-enum vocabulary drift surfaces a marker
+        # rather than crashing the envelope. CRITICAL-PATH instrumentation:
+        # this is the only edit-loop command where the projection
+        # legitimately reaches ``critical`` (the composite-risk score
+        # >75/100 tier). Floors to ``"low"`` / rank ``1`` so downstream
+        # comparators stay non-null.
+        risk_level_canonical = _run_check_bt(
+            "severity_normalize",
+            lambda level: normalize_risk_level(level) or "low",
+            _attest_domain_level,
+            default="low",
+        )
+        risk_rank_int = _run_check_bt(
+            "severity_normalize",
+            risk_rank,
+            risk_level_canonical,
+            default=1,
+        )
+
+        # W607-BT -- compute_verdict boundary. Wraps the canonical
+        # ``_make_verdict_str`` build so a future format-spec regression on
+        # the components (e.g. non-string risk_level_canonical from a
+        # vocabulary refactor) surfaces a marker rather than crashing the
+        # envelope. Floor must NOT re-format ``risk_level_canonical`` --
+        # the same value that tripped the closure (e.g. a __format__-
+        # raising sentinel under test) would re-raise inside the default
+        # f-string. Use a literal "low" floor instead (LAW 6 still holds:
+        # the line works standalone; the W631 floor is "low"). Mirror of
+        # cmd_diff W607-BP compute_verdict discipline (W978 first-hypothesis
+        # check: the canonical floor MUST NOT re-interpolate the same value
+        # that raised on the BadLevel sentinel test).
+        _attest_verdict_str = _run_check_bt(
+            "compute_verdict",
+            _make_verdict_str,
+            verdict,
+            risk,
+            risk_level_canonical,
+            default="attest completed (risk_level low)",
+        )
+
+        summary_block = {
+            "verdict": _attest_verdict_str,
+            "safe_to_merge": verdict["safe_to_merge"],
+            "risk_score": risk["score"] if risk else None,
+            "risk_level": risk["level"] if risk else None,
+            # W641-followup-D — canonical W631 risk-LEVEL projection +
+            # integer rank. The internal ``risk_level`` field above is
+            # the domain-specific 4-tier (``LOW``/``MODERATE``/``HIGH``/
+            # ``CRITICAL``); ``risk_level_canonical`` is the W631 closed-
+            # enum mirror so cross-command floor comparators
+            # (``risk_rank(summary.risk_level_canonical) >= 3`` to gate
+            # on high-or-worse) work without re-deriving the rank
+            # vocabulary at the call site (Pattern-3a).
+            "risk_level_canonical": risk_level_canonical,
+            "risk_rank": risk_rank_int,
+            # W607-BT -- SCORE-CLASSIFY DEGRADATION sentinel. When the
+            # ``score_classify`` boundary raises (and the classify result
+            # floors to ``None``), surface
+            # ``score_classification: "unknown"`` so the agent sees the
+            # degraded outcome alongside the canonical floor (``"low"``)
+            # rather than mistaking the floor for a real classification.
+            # Clean path -> ``"classified"``. Mirror of cmd_diff's
+            # ``severity_classification`` / cmd_impact's
+            # ``risk_classification`` sentinel.
+            "score_classification": _score_classification_state,
+            "breaking_changes": _breaking_change_count(breaking),
+            "budget_failed": budget.get("failed", 0),
+            "affected_tests": tests.get("selected", 0),
+            "effects_count": len(effects),
+        }
+        if risk is None or _budget_incomplete(budget):
+            summary_block["partial_success"] = True
+        if breaking_failure:
+            if not risk:
+                risk_level_canonical = None
+                risk_rank_int = None
+            kind = breaking_failure.get("git_error") or breaking_failure["state"]
+            _attest_verdict_str += f" (breaking comparison could not run: {kind})"
+            summary_block.update(
+                verdict=_attest_verdict_str,
+                breaking_changes=summary_block["breaking_changes"] or None,
+                partial_success=True,
+                risk_level_canonical=risk_level_canonical,
+                risk_rank=risk_rank_int,
+                **breaking_failure,
+            )
+        elif skipped:
+            _attest_verdict_str += f" (breaking comparison skipped {len(skipped)} submodule path(s))"
+            summary_block.update(verdict=_attest_verdict_str, partial_success=True)
+        _attest_target = commit_range or ("staged" if staged else "uncommitted")
+        attest_envelope = _build_attest_envelope_that_preserves_late_markers(
+            summary_block=summary_block,
+            attestation=attestation,
+            evidence=evidence,
+            verdict=verdict,
+            risk_level_canonical=risk_level_canonical,
+            risk_rank_int=risk_rank_int,
+            attest_verdict_str=_attest_verdict_str,
+            attest_warnings_out=_attest_warnings_out,
+            substrate_warnings_out=_w607ad_warnings_out,
+            aggregation_warnings_out=_w607bt_warnings_out,
+            _run_check_bt=_run_check_bt,
+            target=_attest_target,
+            root=root,
+        )
+
+        # -- Output ----------------------------------------------------
 
         if output_format == "markdown":
             output = _format_markdown(attestation, evidence, verdict)
-            if output_file:
-                Path(output_file).write_text(output, encoding="utf-8")
-                click.echo(f"Attestation written to {output_file}")
-            else:
-                click.echo(output)
+            _emit_attestation_output(output, output_file)
             return
 
         if json_mode or output_format == "json":
-            envelope = json_envelope(
-                "attest",
-                summary={
-                    "verdict": _make_verdict_str(verdict, risk),
-                    "safe_to_merge": verdict["safe_to_merge"],
-                    "risk_score": risk["score"] if risk else None,
-                    "risk_level": risk["level"] if risk else None,
-                    "breaking_changes": (
-                        len(breaking.get("removed", []))
-                        + len(breaking.get("signature_changed", []))
-                        + len(breaking.get("renamed", []))
-                    ),
-                    "budget_failed": budget.get("failed", 0),
-                    "affected_tests": tests.get("selected", 0),
-                    "effects_count": len(effects),
-                },
-                attestation=attestation,
-                evidence=evidence,
-                verdict=verdict,
-            )
-            output = to_json(envelope)
-            if output_file:
-                Path(output_file).write_text(output, encoding="utf-8")
-                click.echo(f"Attestation written to {output_file}")
-            else:
-                click.echo(output)
+            output = to_json(attest_envelope)
+            _emit_attestation_output(output, output_file)
             return
 
-        # ── Text output ───────────────────────────────────────────────
+        # -- Text output -----------------------------------------------
         _emit_text(
             attestation,
             evidence,
             verdict,
-            risk,
-            blast,
-            breaking,
-            fitness,
-            budget,
-            tests,
-            effects,
             output_file,
         )
 
@@ -786,128 +1648,269 @@ def attest(ctx, commit_range, staged, output_format, sign, output_file):
 # ---------------------------------------------------------------------------
 
 
-def _make_verdict_str(verdict, risk):
-    """Build a short verdict string."""
-    safe = "safe to merge" if verdict["safe_to_merge"] else "NOT safe to merge"
+def _make_verdict_str(verdict, risk, risk_level_canonical: str = "low"):
+    """Build a short verdict string.
+
+    LAW 6 (compression forces domain neutrality): the verdict line must
+    work without any other envelope field. W641-followup-D augments the
+    string with a closed-enum ``(risk_level <canonical>)`` parenthesis
+    so a consumer parsing only the verdict string sees the canonical
+    W631 risk_level directly. *risk_level_canonical* must already be a
+    member of :data:`roam.output.risk.RISK_LEVELS`.
+    """
+    decision = verdict["safe_to_merge"]
+    if decision is None:
+        safe = "merge clearance unavailable"
+    else:
+        safe = "safe to merge" if decision else "NOT safe to merge"
     risk_str = f" (risk: {risk['level']} {risk['score']}/100)" if risk else ""
-    return f"{safe}{risk_str}"
+    return f"{safe}{risk_str} (risk_level {risk_level_canonical})"
+
+
+def _append_attestation_verdict_section(lines, plan, is_md):
+    decision = plan["safe_to_merge"]
+    if is_md:
+        lines.append("## Roam Attestation")
+        lines.append("")
+        safe_icon = "[UNKNOWN]" if decision is None else ("[PASS]" if decision else "[FAIL]")
+        lines.append(f"**Verdict: {safe_icon}**")
+        if plan["conditions"]:
+            lines.append("")
+            lines.append("Conditions:")
+            for c in plan["conditions"]:
+                lines.append(f"- {c}")
+        if plan["warnings"]:
+            lines.append("")
+            lines.append("Warnings:")
+            for w in plan["warnings"]:
+                lines.append(f"- {w}")
+        lines.append("")
+    else:
+        if decision is None:
+            safe = "MERGE CLEARANCE UNAVAILABLE"
+        else:
+            safe = "SAFE TO MERGE" if decision else "NOT SAFE TO MERGE"
+        lines.append(f"VERDICT: {safe}")
+        if plan["conditions"]:
+            lines.append(f"  Conditions: {'; '.join(plan['conditions'])}")
+        if plan["warnings"]:
+            lines.append(f"  Warnings: {'; '.join(plan['warnings'])}")
+        lines.append("")
+
+
+def _append_attestation_risk_section(lines, plan, is_md):
+    risk = plan["risk"]
+    if risk:
+        if is_md:
+            lines.append(f"### Risk: {risk['level']} ({risk['score']}/100)")
+            lines.append("")
+        else:
+            lines.append(f"RISK: {risk['level']} ({risk['score']}/100)")
+            lines.append("")
+
+
+def _append_attestation_blast_section(lines, plan, is_md):
+    blast = plan["blast"]
+    if is_md:
+        lines.append("### Blast Radius")
+        lines.append("")
+        lines.append("| Metric | Value |")
+        lines.append("|--------|-------|")
+        lines.append(f"| Changed files | {blast.get('changed_files', 0)} |")
+        lines.append(f"| Affected symbols | {blast.get('affected_symbols', 0)} |")
+        lines.append(f"| Affected files | {blast.get('affected_files', 0)} |")
+        lines.append("")
+    else:
+        lines.append("BLAST RADIUS:")
+        lines.append(f"  Changed files:    {blast.get('changed_files', 0)}")
+        lines.append(f"  Affected symbols: {blast.get('affected_symbols', 0)}")
+        lines.append(f"  Affected files:   {blast.get('affected_files', 0)}")
+        lines.append("")
+
+
+def _append_attestation_breaking_section(lines, plan, is_md):
+    breaking = plan["breaking"]
+    if breaking.get("state") or breaking.get("git_error"):
+        kind = breaking.get("git_error") or breaking["state"]
+        lines.append(f"Breaking comparison could not run: {kind}")
+        if detail := breaking.get("git_error_detail"):
+            lines.append(detail)
+        return
+    for entry in plan["breaking_skipped"]:
+        lines.append(f"Skipped {entry['file']} (submodule pointer).")
+    if plan["has_breaking_changes"]:
+        total_bc = breaking["total"]
+        if is_md:
+            lines.append(f"### Breaking Changes ({total_bc})")
+            lines.append("")
+            if breaking["removed"]:
+                lines.append(f"- {breaking['removed']} removed")
+            if breaking["signature_changed"]:
+                lines.append(f"- {breaking['signature_changed']} signature changed")
+            if breaking["renamed"]:
+                lines.append(f"- {breaking['renamed']} renamed")
+            lines.append("")
+        else:
+            lines.append(f"BREAKING CHANGES ({total_bc}):")
+            if breaking["removed"]:
+                lines.append(f"  {breaking['removed']} removed")
+                for r in plan["removed_preview"]:
+                    lines.append(f"    {abbrev_kind(r.get('kind', ''))} {r['name']}  {r.get('file', '')}")
+            if breaking["signature_changed"]:
+                lines.append(f"  {breaking['signature_changed']} signature changed")
+            if breaking["renamed"]:
+                lines.append(f"  {breaking['renamed']} renamed")
+            lines.append("")
+    else:
+        if is_md:
+            lines.append("### Breaking Changes: None")
+            lines.append("")
+        else:
+            lines.append("BREAKING CHANGES: none")
+            lines.append("")
+
+
+def _append_attestation_budget_section(lines, plan, is_md):
+    budget = plan["budget"]
+    if plan["has_budget"]:
+        if is_md:
+            lines.append(
+                f"### Budget ({budget['passed']} passed, {budget['failed']} failed, {budget['skipped']} skipped)"
+            )
+            lines.append("")
+            for r in plan["budget_rules"]:
+                status = r.get("status", "?")
+                name = r.get("name", "unnamed")
+                lines.append(f"- [{status}] {name}")
+            lines.append("")
+        else:
+            lines.append(f"BUDGET ({budget['passed']} pass, {budget['failed']} fail, {budget['skipped']} skip):")
+            for r in plan["budget_rules"]:
+                status = r.get("status", "?")
+                name = r.get("name", "unnamed")
+                detail = ""
+                if r.get("delta") is not None:
+                    detail = f"  (delta: {r['delta']}, {r.get('budget', '')})"
+                lines.append(f"  [{status}] {name}{detail}")
+            lines.append("")
+
+
+def _append_attestation_fitness_section(lines, plan, is_md):
+    if not is_md:
+        fitness_v = plan["fitness_violations"]
+        if fitness_v:
+            total = plan.get("fitness_violations_total", len(fitness_v))
+            lines.append(f"FITNESS VIOLATIONS ({total}):")
+            for v in fitness_v[:10]:
+                lines.append(f"  {v.get('rule', '?')}: {v.get('message', '')}")
+            if total > len(fitness_v):
+                # Say that the artifact carries fewer than it counted, rather
+                # than letting a reader infer the list IS the total.
+                lines.append(f"  (evidence carries the first {len(fitness_v)} of {total})")
+            lines.append("")
+
+
+def _append_attestation_tests_section(lines, plan, is_md):
+    tests = plan["tests"]
+    if plan["has_tests"]:
+        if is_md:
+            lines.append(f"### Affected Tests ({tests['selected']})")
+            lines.append("")
+            lines.append(
+                f"- {tests.get('direct', 0)} direct, "
+                f"{tests.get('transitive', 0)} transitive, "
+                f"{tests.get('colocated', 0)} colocated, "
+                f"{tests.get('cli_invoke', 0) + tests.get('module_import', 0)} cli/import, "
+                f"{tests.get('cli_possible', 0)} possible"
+            )
+            cmd = plan["test_command"]
+            if cmd:
+                lines.append(f"- `{cmd}`")
+            lines.append("")
+        else:
+            lines.append(
+                f"AFFECTED TESTS ({tests['selected']}: "
+                f"{tests.get('direct', 0)} direct, "
+                f"{tests.get('transitive', 0)} transitive, "
+                f"{tests.get('colocated', 0)} colocated, "
+                f"{tests.get('cli_invoke', 0) + tests.get('module_import', 0)} cli/import, "
+                f"{tests.get('cli_possible', 0)} possible):"
+            )
+            cmd = plan["test_command"]
+            if cmd:
+                lines.append(f"  Run: {cmd}")
+            lines.append("")
+    else:
+        if is_md:
+            pass  # markdown omits the tests section when none
+        else:
+            lines.append("AFFECTED TESTS: none found")
+            lines.append("")
+
+
+def _append_attestation_effects_section(lines, plan, is_md):
+    if plan["has_effects"]:
+        effect_items = plan["effect_items"]
+        limit = 20 if is_md else 15
+        if is_md:
+            lines.append(f"### Effects ({len(effect_items)} symbols)")
+            lines.append("")
+            for e, all_eff in effect_items[:limit]:
+                lines.append(f"- {e['symbol']}: {', '.join(all_eff)}")
+            lines.append("")
+        else:
+            lines.append(f"EFFECTS ({len(effect_items)} symbols):")
+            for e, all_eff in effect_items[:limit]:
+                lines.append(f"  {e.get('symbol', '?')}: {', '.join(all_eff)}")
+            lines.append("")
+
+
+def _append_attestation_metadata_section(lines, plan, is_md):
+    if is_md:
+        lines.append("---")
+        lines.append(f"*Generated by roam-code v{plan['tool_version']} at {plan['timestamp']}*")
+        if plan["content_hash"]:
+            lines.append(f"*Hash: `{plan['content_hash']}`*")
+    else:
+        lines.append("---")
+        lines.append(f"Attested by roam-code v{plan['tool_version']} at {plan['timestamp']}")
+        if plan["content_hash"]:
+            lines.append(f"Hash: {plan['content_hash']}")
+        lines.append(f"Range: {plan['git_range']}")
+
+
+def _render_attestation_report(plan, fmt):
+    """Build attestation report lines for *fmt* (``markdown`` or ``text``).
+
+    Centralizes the evidence-section ordering and content decisions so the
+    markdown and text formatters cannot drift. Format-specific branches are
+    limited to cosmetic tokens.
+    """
+    is_md = fmt == "markdown"
+    lines = []
+    for append_section in (
+        _append_attestation_verdict_section,
+        _append_attestation_risk_section,
+        _append_attestation_blast_section,
+        _append_attestation_breaking_section,
+        _append_attestation_budget_section,
+        _append_attestation_fitness_section,
+        _append_attestation_tests_section,
+        _append_attestation_effects_section,
+        _append_attestation_metadata_section,
+    ):
+        append_section(lines, plan, is_md)
+
+    return lines
 
 
 def _emit_text(
     attestation,
     evidence,
     verdict,
-    risk,
-    blast,
-    breaking,
-    fitness,
-    budget,
-    tests,
-    effects,
     output_file,
 ):
     """Emit plain text attestation."""
-    lines = []
+    text = "\n".join(_attestation_report_lines(attestation, evidence, verdict, "text"))
 
-    # Verdict line
-    safe = "SAFE TO MERGE" if verdict["safe_to_merge"] else "NOT SAFE TO MERGE"
-    lines.append(f"VERDICT: {safe}")
-    if verdict["conditions"]:
-        lines.append(f"  Conditions: {'; '.join(verdict['conditions'])}")
-    if verdict["warnings"]:
-        lines.append(f"  Warnings: {'; '.join(verdict['warnings'])}")
-    lines.append("")
-
-    # Risk
-    if risk:
-        lines.append(f"RISK: {risk['level']} ({risk['score']}/100)")
-        lines.append("")
-
-    # Blast radius
-    lines.append("BLAST RADIUS:")
-    lines.append(f"  Changed files:    {blast.get('changed_files', 0)}")
-    lines.append(f"  Affected symbols: {blast.get('affected_symbols', 0)}")
-    lines.append(f"  Affected files:   {blast.get('affected_files', 0)}")
-    lines.append("")
-
-    # Breaking changes
-    removed = len(breaking.get("removed", []))
-    sig_changed = len(breaking.get("signature_changed", []))
-    renamed = len(breaking.get("renamed", []))
-    total_bc = removed + sig_changed + renamed
-    if total_bc > 0:
-        lines.append(f"BREAKING CHANGES ({total_bc}):")
-        if removed:
-            lines.append(f"  {removed} removed")
-            for r in breaking["removed"][:5]:
-                lines.append(f"    {abbrev_kind(r.get('kind', ''))} {r['name']}  {r.get('file', '')}")
-        if sig_changed:
-            lines.append(f"  {sig_changed} signature changed")
-        if renamed:
-            lines.append(f"  {renamed} renamed")
-        lines.append("")
-    else:
-        lines.append("BREAKING CHANGES: none")
-        lines.append("")
-
-    # Budget
-    if budget.get("rules_checked", 0) > 0:
-        lines.append(f"BUDGET ({budget['passed']} pass, {budget['failed']} fail, {budget['skipped']} skip):")
-        for r in budget.get("rules", []):
-            status = r.get("status", "?")
-            name = r.get("name", "unnamed")
-            detail = ""
-            if r.get("delta") is not None:
-                detail = f"  (delta: {r['delta']}, {r.get('budget', '')})"
-            lines.append(f"  [{status}] {name}{detail}")
-        lines.append("")
-
-    # Fitness
-    fitness_v = fitness.get("violations", [])
-    if fitness_v:
-        lines.append(f"FITNESS VIOLATIONS ({len(fitness_v)}):")
-        for v in fitness_v[:10]:
-            lines.append(f"  {v.get('rule', '?')}: {v.get('message', '')}")
-        lines.append("")
-
-    # Affected tests
-    if tests.get("selected", 0) > 0:
-        lines.append(
-            f"AFFECTED TESTS ({tests['selected']}: "
-            f"{tests.get('direct', 0)} direct, "
-            f"{tests.get('transitive', 0)} transitive, "
-            f"{tests.get('colocated', 0)} colocated):"
-        )
-        cmd = tests.get("command", "")
-        if cmd:
-            lines.append(f"  Run: {cmd}")
-        lines.append("")
-    else:
-        lines.append("AFFECTED TESTS: none found")
-        lines.append("")
-
-    # Effects
-    if effects:
-        lines.append(f"EFFECTS ({len(effects)} symbols):")
-        for e in effects[:15]:
-            all_eff = e.get("direct_effects", []) + e.get("transitive_effects", [])
-            lines.append(f"  {e.get('symbol', '?')}: {', '.join(all_eff)}")
-        lines.append("")
-
-    # Attestation metadata
-    lines.append("---")
-    lines.append(
-        f"Attested by roam-code v{attestation.get('tool_version', '?')} at {attestation.get('timestamp', '?')}"
-    )
-    if attestation.get("content_hash"):
-        lines.append(f"Hash: {attestation['content_hash']}")
-    git_range = attestation.get("git_range", "?")
-    lines.append(f"Range: {git_range}")
-
-    text = "\n".join(lines)
-
-    if output_file:
-        Path(output_file).write_text(text, encoding="utf-8")
-        click.echo(f"Attestation written to {output_file}")
-    else:
-        click.echo(text)
+    _emit_attestation_output(text, output_file)

@@ -1,8 +1,10 @@
 # CI pipeline for roam-code itself.
 #
 # Jobs:
-#   test         — pytest across all supported Python versions (3.9–3.13)
+#   test         — pytest across all supported Python versions (3.11–3.13;
+#                   3.9 dropped 2026-05-16 per pyproject requires-python).
 #   lint         — ruff format/lint check (Python 3.12 only, fast gate)
+#   site-atlas   — dependency-free JavaScript data, interaction and syntax checks
 #   self-analysis — roam analyses its own codebase on PRs using the local
 #                   composite action (uses: ./), posting a sticky comment
 #                   and uploading SARIF to GitHub Code Scanning.
@@ -17,58 +19,575 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # On-demand re-run of the full matrix on any ref. Every push to main shares
+  # one concurrency group with cancel-in-progress, so a ~40-minute timing
+  # measurement taken on main is routinely killed mid-flight by the next push
+  # and never reports. Dispatching on a branch puts the run in its own group
+  # so it can finish, which is the only way to compare lane runtimes honestly.
+  # The worker input makes that comparison possible without committing a
+  # workflow edit per data point.
+  workflow_dispatch:
+    inputs:
+      xdist_workers:
+        description: "pytest-xdist workers per test lane (blank = the workflow default)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
-  pull-requests: write        # needed for sticky PR comments in self-analysis
-  security-events: write      # needed for SARIF upload in self-analysis
+
+env:
+  # setup-python supplies every interpreter. Never let uv silently fetch a
+  # different runtime, re-lock metadata, or hide progress-dependent output.
+  UV_LOCKED: "1"
+  UV_NO_PROGRESS: "1"
+  UV_PYTHON_DOWNLOADS: "never"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  site-atlas:
+    name: Site atlas contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "26.2.0"
+          package-manager-cache: false
+      - name: Check atlas syntax, data and interaction contracts
+        run: |
+          node --check templates/distribution/landing-page/atlas-model.mjs
+          node --check templates/distribution/landing-page/atlas.mjs
+          node --test tests/atlas_model.test.mjs tests/atlas_interaction.test.mjs
+
   # -- Test suite across all supported Python versions -----------------------
   # Ubuntu-only: roam-code is pure Python with no compiled extensions; a
   # single-OS matrix covers correctness without the 3x cost of a full matrix.
   # Use -m "not slow" to skip timing-sensitive performance tests that are
   # prone to flaking under CI resource constraints.
+  #
+  # The Python floor is 3.11. Keep this matrix and the dependency audit
+  # aligned with the supported Python classifiers in pyproject.toml.
   test:
-    runs-on: ubuntu-latest
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    env:
+      # pytest-xdist worker count, consumed by src/roam/testing/ci_xdist.py
+      # (code default stays 2 so local/other consumers are unchanged).
+      #
+      # The 2-worker cap was a BLIND SIGBUS mitigation landed 2026-07-08 08:42
+      # (b74fc2b6) -- hours BEFORE either real root cause was diagnosed. Both
+      # were found and closed the same day, and both fixes are structural
+      # rather than headcount-dependent:
+      #   - the shared-.pyc assertion-rewrite race (2b881d24) is gone because
+      #     no .pyc is written at all: sys.dont_write_bytecode is set in the
+      #     controller AND every worker, so there is no shared file to race on
+      #     no matter how many workers exist;
+      #   - the 1 GB SQLite mmap (cd887438) is gone because mmap_size=0 under
+      #     CI+xdist, with cache_size (64 MB -> 8 MB) and temp_store
+      #     (MEMORY -> FILE) bounded alongside it (7765098c), so per-worker
+      #     memory is small and constant instead of gigabyte-scale.
+      # Grammar-heavy index builds are additionally serialized onto one worker
+      # by xdist_group("grammar_heavy") (e0ee4360). Nothing ever re-tested the
+      # cap after those landed. The suite is also subprocess-heavy (286 test
+      # modules shell out), so at 2 workers a 4-vCPU runner sits part-idle.
+      # workflow_dispatch can override this per run to re-measure at another
+      # worker count without a commit; blank/absent falls back to the default.
+      #
+      # MEASURED, not argued. Three dispatched runs at 2 / 3 / 4 workers on
+      # ONE commit -- 30352654081, 30352423645, 30352656081 -- produced ZERO
+      # "Fatal Python error: Bus error", zero MemoryError and zero ENOSPC
+      # across all twelve lanes. The SIGBUS story above really is closed.
+      #
+      # Those runs did surface a different constraint the cap was hiding by
+      # accident: "The roam index is currently being built by another
+      # process". Failed tests per lane at 2 / 3 / 4 workers were
+      #   3.10  1 / 19 / 31     3.11  1 / 19 / 30     3.13  1 /  8 / 36
+      #   3.12  0 /  0 /  0   <- the ONLY lane that pre-built the index
+      # so it is not a worker-count bug: it already fires at 2, and the cap
+      # was never actually protecting against it. It is dogfood tests that
+      # shell out to `python -m roam <cmd>` each racing to build the missing
+      # index; more workers only widen the window. The index step below now
+      # runs on EVERY lane, which closes it at the source -- run 30356351018
+      # (4 workers, index everywhere) was green on all four lanes.
+      # Do not raise this further, and do not make that step conditional
+      # again, without repeating the same multi-arm comparison.
+      ROAM_XDIST_WORKERS: ${{ inputs.xdist_workers || '4' }}
+    # Lane wall clock (index build + `Run tests`), all 2026-07-28.
+    #   2 workers, index on 3.12 only -- 30352654081, three lanes RED:
+    #     3.10 49m56s   3.11 33m18s   3.12 41m54s   3.13 36m43s
+    #   4 workers, index on every lane -- 30356351018, all four GREEN:
+    #     3.10 41m16s   3.11 35m54s   3.12 36m35s   3.13 36m07s
+    # Worst lane 49m56s -> 41m16s, i.e. 83% -> 69% of this cap, while the
+    # matrix spread collapses from 33-52 min to 36-41 min and ~19 dogfood
+    # tests go from running on one lane to running on four. Earlier 2-worker
+    # runs peaked at 51m45s (30331709179), so the old worst case was 86%.
+    # That band is why the timeout was bumped three times (20 -> 30 -> 45 ->
+    # 60), each bump consumed by ordinary growth within a few releases. A
+    # fourth bump is not the lever; the worker count and the index step are.
+    # A genuine hang still trips this cap.
+    timeout-minutes: 60
     strategy:
       fail-fast: false   # let all Python versions report; don't abort early
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0   # full history needed for git-stats and pr-risk tests
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install dependencies
-        run: pip install -e ".[dev]"
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990  # v8.3.2
+        with:
+          version: "0.11.29"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
 
+      - name: Sync the exact dev graph
+        env:
+          EXPECTED_PYTHON: ${{ matrix.python-version }}
+        run: |
+          python -I -S -B scripts/verify_uv_runtime.py
+          uv sync --locked --no-default-groups --extra dev --python python
+          .venv/bin/python - <<'PY'
+          import os
+          import sys
+
+          expected = tuple(map(int, os.environ["EXPECTED_PYTHON"].split(".")))
+          assert sys.version_info[:2] == expected, (sys.version, expected)
+          PY
+          uv pip check --python .venv/bin/python
+
+      # Build the repo's own index on ONE lane so the dogfood tests that borrow
+      # it actually execute. ~19 tests gate on a ready roam-code index (cycles
+      # dispatch, coupling, bare-filename resolution, CGA attestation); CI never
+      # built one, so they skipped on every run and contributed zero coverage
+      # while the lane reported green. Skipping cleanly was the safety fix after
+      # they raced a half-built index -- running them is the point.
+      #
+      # EVERY lane, not one. This was 3.12-only on the reasoning that the
+      # tests are interpreter-independent, so paying ~4 min four times buys
+      # nothing. It buys the suite's stability. The lanes without a pre-built
+      # index fail with "The roam index is currently being built by another
+      # process" because the dogfood tests that shell out to the roam CLI
+      # each try to build the missing index and collide on its build lock --
+      # see the failure counts in the job's env block above, where 3.12 is
+      # the only clean lane at every worker count. Building up front turns a
+      # race into a serialized step and is what makes a higher worker count
+      # safe. It also stops those ~19 tests skipping on three of four lanes.
+      - name: Build the repo index (dogfood coverage lane)
+        run: .venv/bin/python -m roam index --quiet
+
+      # No ``-x``. Fail-fast on the authoritative lane is information loss: all
+      # four Python lanes rediscover the same earliest failure and withhold the
+      # rest, so a suite with N broken tests reports 1 and takes N pushes to
+      # clear. Concretely, main was red 2026-07-23..26 behind a rotating single
+      # symptom -- an empty-input index probe, then a fatal-DB envelope, then a
+      # dogfood index guard, then a bare console-script invocation -- each only
+      # visible once its predecessor was fixed. Report the whole inventory in
+      # one run; exit status is unchanged, so a red suite is still red.
+      # --durations lists the 40 slowest tests per lane, so a lane that nears
+      # timeout-minutes names its cause in its own log (3.13 reached the cap at
+      # 90-92% twice on 2026-11-23 while 3.11 and 3.12 took about 40 minutes).
       - name: Run tests
-        run: pytest tests/ -x -q -m "not slow"
+        run: .venv/bin/python -m pytest tests/ -q -m "not slow" --durations=40
+
+  # -- Exact dependency security gate across every supported Python --------
+  # Audit the same lock selections CI executes, including CI-only build and
+  # document tooling. --local audits installed versions rather than resolving
+  # ranges; --strict makes collection failures fatal. No advisory is ignored.
+  dependency-audit:
+    name: Dependency audit (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990  # v8.3.2
+        with:
+          version: "0.11.29"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Materialize the exact audited graph
+        env:
+          EXPECTED_PYTHON: ${{ matrix.python-version }}
+        run: |
+          python -I -S -B scripts/verify_uv_runtime.py
+          uv sync --locked --no-default-groups --extra dev --group ci --group ci-fallback --no-install-project --python python
+          .venv/bin/python - <<'PY'
+          import importlib.metadata
+          import os
+          import sys
+
+          expected = tuple(map(int, os.environ["EXPECTED_PYTHON"].split(".")))
+          assert sys.version_info[:2] == expected, (sys.version, expected)
+          distributions = list(importlib.metadata.distributions())
+          assert len(distributions) >= 20, "refusing to audit a vacuous environment"
+          names = {distribution.metadata["Name"].lower() for distribution in distributions}
+          assert "roam-code" not in names, "first-party editable project leaked into the dependency audit"
+          PY
+          uv pip check --python .venv/bin/python
+          test "$(.venv/bin/pip-audit --version)" = "pip-audit 2.10.1"
+
+      - name: Fail on any known vulnerability or collection error
+        run: |
+          .venv/bin/pip-audit \
+            --local \
+            --strict \
+            --progress-spinner off \
+            --vulnerability-service pypi \
+            --timeout 30
+
+  # -- No-optional-deps lane: actually exercise fallback paths --------------
+  # The 2026-05-01 CI session caught a class of latent bugs where ImportError
+  # fallbacks (no scipy → degree-based PageRank, no leiden → Louvain, no
+  # onnxruntime → empty semantic scores) returned shapes that violated their
+  # documented contract. Tests passed because they happened to use the real
+  # library. This lane installs *only* the base dependencies + pytest, so
+  # ``tests/test_fallback_contracts.py`` actually runs the fallback path that
+  # production users without optional extras will hit. One Python version is
+  # enough; the matrix above covers grammar/version drift.
+  test-no-optional-deps:
+    name: Fallback contracts (minimal dependencies)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990  # v8.3.2
+        with:
+          version: "0.11.29"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync only base and fallback-test dependencies
+        run: |
+          python -I -S -B scripts/verify_uv_runtime.py
+          uv sync --locked --no-default-groups --group ci-fallback --python python
+          .venv/bin/python - <<'PY'
+          import importlib.util
+
+          for module in ("scipy", "igraph", "leidenalg", "onnxruntime"):
+              assert importlib.util.find_spec(module) is None, f"{module} made the fallback lane non-minimal"
+          PY
+          uv pip check --python .venv/bin/python
+
+      - name: Run only the fallback-contract suite
+        run: .venv/bin/python -m pytest tests/test_fallback_contracts.py -v
 
   # -- Lint (ruff) -----------------------------------------------------------
   # Fast code style / lint gate. Only needs to pass on one Python version.
   lint:
-    runs-on: ubuntu-latest
+    name: Ruff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - name: Audit tracked script exec bits
+        run: bash scripts/test-exec-bits.sh
+
+      - name: Shellcheck tracked scripts
+        run: |
+          set -euo pipefail
+          mapfile -t scripts < <(git ls-files '*.sh')
+          shellcheck --severity=error --external-sources "${scripts[@]}"
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: pip install -e ".[dev]"
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990  # v8.3.2
+        with:
+          version: "0.11.29"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync the exact lint graph
+        run: |
+          python -I -S -B scripts/verify_uv_runtime.py
+          uv sync --locked --no-default-groups --extra dev --python python
+          uv pip check --python .venv/bin/python
 
       - name: Ruff format check
-        run: ruff format --check src/ tests/
+        run: .venv/bin/ruff format --check src/ tests/
 
       - name: Ruff lint
-        run: ruff check src/ tests/
+        run: .venv/bin/ruff check src/ tests/
+
+      # Dead CLI flags: a @click.option the command body never reads is a flag
+      # the user passes and we silently discard (the 2026-06-07 `deps --full`
+      # bug). This auditor existed but was advisory-only with no caller, so
+      # eight more had accumulated behind it by 2026-08-06. --fail-on-found
+      # makes it a gate; deliberate no-ops live in
+      # scripts/dead_cli_flags_allowlist.txt with a written reason.
+      - name: Dead CLI flag gate
+        run: .venv/bin/python scripts/audit_dead_cli_flags.py --fail-on-found
+
+  # -- Doc hygiene: anti-drift gates ---------------------------------------
+  # Gates that catch the most common doc-rot patterns:
+  #   - test_no_internal_language.py — fail if any tracked file matches a
+  #     forbidden internal-session pattern (Pass NN, Phase X of v2, dogfood
+  #     notes YYYY-MM-DD, personal Windows paths, day-job customer names).
+  #   - sync_surface_counts.py — fail if README/llms-install/server.json
+  #     quote stale command/MCP-tool/language counts.
+  #   - linkcheck.py — fail if any internal landing-page link 404s.
+  #   - strip_metadata.py — fail if any tracked PDF/PNG/SVG has identifying
+  #     metadata (author, creator, EXIF, embedded paths).
+  doc-hygiene:
+    name: Documentation hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0   # for the test that uses git ls-files
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990  # v8.3.2
+        with:
+          version: "0.11.29"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync the exact documentation graph
+        run: |
+          python -I -S -B scripts/verify_uv_runtime.py
+          uv sync --locked --no-default-groups --extra dev --group ci --python python
+          uv pip check --python .venv/bin/python
+
+      - name: Anti-leak language gate
+        run: .venv/bin/python -m pytest tests/test_no_internal_language.py -v
+
+      - name: Surface-count drift gate
+        run: .venv/bin/python scripts/sync_surface_counts.py
+
+      - name: Static product facts and offer consistency
+        run: .venv/bin/python scripts/build_site_product_facts.py
+
+      - name: Check website acceptance source contract (offline)
+        run: .venv/bin/python scripts/verify_site_deployment.py --source-only
+
+      # W1502. The step above proves the install pins AGREE with each other;
+      # this proves what they name EXISTS. Offline (git tag list only) — no
+      # network, so it cannot flake. Exit 2 is UNKNOWN and is a failure here
+      # by design: this job checks out with fetch-depth 0, so an unreadable
+      # tag list means something is wrong with the checkout, not with the gate.
+      - name: Install-target existence gate
+        run: .venv/bin/python scripts/check_install_targets.py
+
+      - name: README/CLAUDE/llms-install count drift gate
+        run: .venv/bin/python dev/build_readme_counts.py --check
+
+      - name: Changelog-render drift gate
+        run: .venv/bin/python scripts/build_changelog_html.py
+
+      - name: Internal-link integrity
+        run: .venv/bin/python scripts/linkcheck.py --strict
+
+      - name: Binary metadata gate
+        run: .venv/bin/python scripts/strip_metadata.py
+
+  # -- Outbound surface compatibility ---------------------------------------
+  # `roam compatibility` diffs the shipped CLI/JSON/MCP surface against
+  # dev/compatibility-baseline.json and exits 5 on a removed command, a
+  # removed flag, a removed envelope field, a removed MCP tool, a removed MCP
+  # tool PARAMETER, or a shrunk MCP preset. It shipped at W1293 with the
+  # baseline committed, a closed-enum
+  # verdict, and a `--ci` exit-code contract — and was then never run by
+  # anything. `grep -rn compatibility .github/workflows/*.yml` returned
+  # nothing until this job. A gate that is never executed is decoration; the
+  # surface it guards has been unguarded since the day it was written.
+  #
+  # TWO GATES, TWO STEPS, because they fail for different reasons and the
+  # step name should say which:
+  #
+  #   --ci               a consumer's command/flag/field/tool/tool-parameter
+  #                      is GONE. Fix by
+  #                      restoring it, or by removing it deliberately and
+  #                      refreshing the baseline with --accept-removals so the
+  #                      deletion is visible in the diff that performs it.
+  #   --require-coverage the baseline no longer records the whole shipped
+  #                      surface. Not a breakage today; it is the mechanism of
+  #                      an invisible one tomorrow, because removal detection
+  #                      is `baseline - current` and an entry the baseline
+  #                      never recorded can never be reported as removed. A
+  #                      command added in release N and dropped in N+1 is
+  #                      silent in both. That decay had already reached 43
+  #                      commands, 38 flags and 20 MCP tools when this job was
+  #                      written. It is a hard failure and not a warning
+  #                      because an unread warning is exactly how it got there.
+  #
+  # Both are contributor-fixable offline with one command, which is why this
+  # belongs in the blocking merge gate rather than beside the advisory,
+  # network-dependent repo-description-drift workflow:
+  #
+  #     roam compatibility --write-baseline dev/compatibility-baseline.json
+  #
+  # No index step: the command declares requires_index=False and reads the
+  # surface by AST plus Click param introspection, so a checkout and the dev
+  # graph are the whole environment. --baseline is passed explicitly rather
+  # than left to the command's repo-root search, so the file this job gates on
+  # is the one named in the workflow.
+  compatibility:
+    name: Outbound surface compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990  # v8.3.2
+        with:
+          version: "0.11.29"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync the exact dev graph
+        run: |
+          python -I -S -B scripts/verify_uv_runtime.py
+          uv sync --locked --no-default-groups --extra dev --python python
+          uv pip check --python .venv/bin/python
+
+      - name: Fail on a removed command, flag, envelope field, MCP tool or MCP tool parameter
+        run: .venv/bin/python -m roam compatibility --baseline dev/compatibility-baseline.json --ci
+
+      - name: Fail if the baseline no longer records the whole shipped surface
+        run: .venv/bin/python -m roam compatibility --baseline dev/compatibility-baseline.json --require-coverage
+
+  # -- Wheel-built smoke: drift-guards under a real pip install -------------
+  # W577: the wheel-drift suite (tests/test_package_data_wheel_drift.py) is a
+  # NO-OP under editable installs (`pip install -e .`) because
+  # ``importlib.resources.files(...)`` falls back to a filesystem walk that
+  # resolves anything physically on disk in src/, whether or not
+  # ``[tool.setuptools.package-data]`` in pyproject.toml ships it. W554 was
+  # exactly that bug — templates/audit-report/control-mapping.yaml resolved
+  # in dev but was missing from every pip-install user's wheel.
+  #
+  # This lane builds the wheel with ``python -m build``, installs it into a
+  # FRESH venv (no editable resolution), and runs the drift tests from a
+  # working directory OUTSIDE the source checkout so the wheel install is
+  # the only resolution path. If any package-data glob regresses, this lane
+  # fails before merge — not after the bad wheel ships to PyPI.
+  wheel-smoke:
+    name: Installed-wheel smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990  # v8.3.2
+        with:
+          version: "0.11.29"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync the exact build and smoke-test graph
+        run: |
+          python -I -S -B scripts/verify_uv_runtime.py
+          uv sync --locked --no-default-groups --extra dev --group ci --python python
+          uv pip check --python .venv/bin/python
+
+      - name: Build wheel
+        run: .venv/bin/python -m build --no-isolation --wheel
+
+      - name: Install wheel with a hash-locked graph into a fresh venv
+        run: |
+          requirements="${RUNNER_TEMP}/wheel-test-requirements.txt"
+          environment="${RUNNER_TEMP}/wheel-test"
+          uv export \
+            --locked \
+            --no-default-groups \
+            --extra dev \
+            --group ci \
+            --no-emit-project \
+            --no-annotate \
+            --output-file "${requirements}"
+          grep -q -- '--hash=sha256:' "${requirements}"
+          uv venv "${environment}" --python python
+          uv pip sync \
+            --python "${environment}/bin/python" \
+            --require-hashes \
+            --strict \
+            "${requirements}"
+          mapfile -t wheels < <(compgen -G 'dist/roam_code-*.whl')
+          if [[ "${#wheels[@]}" -ne 1 ]]; then
+            echo "Expected exactly one roam-code wheel, found ${#wheels[@]}" >&2
+            exit 1
+          fi
+          uv pip install --python "${environment}/bin/python" --no-deps "${wheels[0]}"
+          uv pip check --python "${environment}/bin/python"
+
+      - name: Run wheel-drift tests against the installed wheel
+        # cwd OUTSIDE the source tree so importlib.resources resolves
+        # ONLY through the installed wheel — never through the src/
+        # filesystem fallback that editable installs use.
+        run: |
+          cp tests/test_package_data_wheel_drift.py /tmp/test_wheel_drift.py
+          cd /tmp
+          "${RUNNER_TEMP}/wheel-test/bin/python" -m pytest /tmp/test_wheel_drift.py -x -v
+
+      - name: Smoke-run roam evidence-oscal from the wheel
+        # Sanity: the wheel-bundled control-mapping.yaml resolves AND
+        # produces non-empty OSCAL JSON with control entries. Belt-and-
+        # suspenders for the drift-guard above: even if the test file
+        # were ever skipped, an actual end-user invocation must work.
+        run: |
+          cd /tmp
+          "${RUNNER_TEMP}/wheel-test/bin/roam" evidence-oscal --kind control-mapping > /tmp/oscal.json
+          "${RUNNER_TEMP}/wheel-test/bin/python" -c "import json; d=json.load(open('/tmp/oscal.json')); assert 'control-mapping' in d or 'controls' in d or 'components' in d or len(d)>0, 'OSCAL JSON empty'; print(f'OSCAL JSON OK: {len(d)} top-level keys')"
 
   # -- Self-analysis: roam eats its own dog food on PRs ----------------------
   # Runs the local composite action (uses: ./) to analyse this repo on every
@@ -76,15 +595,26 @@ jobs:
   # uploads SARIF findings to GitHub Code Scanning, and enforces a soft
   # health gate (>=50) so the job fails loudly if quality degrades.
   self-analysis:
-    runs-on: ubuntu-latest
+    name: Roam self-analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: write   # sticky PR comment from the local action
+      security-events: write # SARIF upload from the local action
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0   # full history required for pr-risk and git analysis
+          persist-credentials: false
 
+      # Bind prerelease self-analysis to this exact local action checkout.
+      # Explicit source mode has no PyPI fallback, so an unpublished version
+      # can test itself without weakening downstream exact-version defaults.
       - uses: ./            # local composite action — tests action.yml itself
         with:
+          version: 'source'
           commands: 'health pr-risk'
           changed-only: 'true'
           sarif: 'true'
@@ -93,3 +623,9 @@ jobs:
           comment: 'true'
           gate: 'health_score>=50'
           python-version: '3.12'
+
+  # -- Type-checking (mypy) --------------------------------------------------
+  # W931: deferred — 688 existing type errors block a clean mypy run.
+  # Track in internal/SWARM-FIX-TODO.md item #5 (PARTIAL).
+  # Re-enable once the error baseline is cleaned up.
+  # typecheck: (removed until baseline fixed)

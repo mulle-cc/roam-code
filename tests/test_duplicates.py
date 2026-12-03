@@ -503,7 +503,15 @@ class TestEdgeCases:
         assert "VERDICT:" in result.output
 
     def test_single_function(self, tmp_path, cli_runner):
-        """Project with only one function should report no duplicates."""
+        """Project with only one function should report no duplicates.
+
+        W805 Pattern-2 sweep: the previous verdict ``"No duplicate
+        candidates found"`` was a silent SAFE on a degraded run (the
+        detector needs at least 2 candidates to compare). The new
+        verdict names the absent input state explicitly. Accept either
+        the legacy phrasing OR the new "only 1 candidate" / "no
+        candidates" wording.
+        """
         proj = tmp_path / "single_proj"
         proj.mkdir()
         (proj / ".gitignore").write_text(".roam/\n")
@@ -516,7 +524,12 @@ class TestEdgeCases:
 
         result = invoke_cli(cli_runner, ["duplicates"], cwd=proj)
         assert result.exit_code == 0
-        assert "No" in result.output or "0" in result.output
+        assert (
+            "No" in result.output
+            or "0" in result.output
+            or "only 1 candidate" in result.output
+            or "no candidates" in result.output
+        )
 
     def test_identical_functions_different_files(self, tmp_path, cli_runner):
         """Identical functions in different files should be top-similarity."""
@@ -593,8 +606,7 @@ class TestInternalFunctions:
         uf = _UnionFind()
         uf.union(1, 2)
         uf.union(2, 3)
-        clusters = uf.clusters()
-        # 1, 2, 3 should be in the same cluster
+        # 1, 2, 3 should resolve to the same root
         roots = {uf.find(1), uf.find(2), uf.find(3)}
         assert len(roots) == 1
 
@@ -616,10 +628,16 @@ class TestInternalFunctions:
         assert 0.0 < _param_similarity(2, 3) < 1.0
 
     def test_body_similarity_identical(self):
-        """Identical body vectors should give 1.0."""
+        """Identical body vectors should give 1.0.
+
+        ``_body_similarity`` consumes the flat structure tuple produced by
+        ``_body_structure_vector`` (the perf hoist that lifted the per-row
+        vector build out of the 1M-pair scoring loop). Identical operands
+        still score a perfect 1.0.
+        """
         from roam.commands.cmd_duplicates import _body_similarity
 
-        v = {"line_count": 10, "param_count": 2, "nesting_depth": 1}
+        v = (10, 2, 1, 4, 1, 0, 0, 0, 0, 0)
         assert _body_similarity(v, v) == 1.0
 
     def test_infer_pattern(self):
@@ -630,3 +648,340 @@ class TestInternalFunctions:
         pattern = _infer_pattern(names)
         assert isinstance(pattern, str)
         assert len(pattern) > 0
+
+
+class TestPatternInferenceDeterminism:
+    """Regression: ``_infer_pattern`` / ``_suggest_refactor`` must be
+    deterministic regardless of ``PYTHONHASHSEED``.
+
+    Root cause (sealed here): both functions fed a ``Counter`` from
+    ``_name_tokens(name) - _STOP_WORDS`` — a ``set`` whose iteration order
+    varies with ``PYTHONHASHSEED``. ``Counter.most_common`` breaks
+    frequency ties by insertion order, so on a tie the emitted pattern /
+    suggestion string flipped process-to-process (e.g. ``shared emit
+    logic`` vs ``shared seed logic``). The fix routes both through
+    ``_ranked_common_tokens``, which pins the tie-break to a ``(-count,
+    token)`` sort — mirroring the same fix already landed on
+    ``roam.graph.clone_detect._ranked_common_tokens``.
+    """
+
+    def test_ranked_common_tokens_tie_break_is_alphabetical(self):
+        """On a frequency tie the lower token text wins, not insertion order."""
+        from roam.commands.cmd_duplicates import _ranked_common_tokens
+
+        # ``zebra`` and ``apple`` both appear twice; ``apple`` must rank first.
+        names = ["zebra_apple_one", "zebra_apple_two"]
+        ranked = _ranked_common_tokens(names)
+        assert ranked[0] == "apple"
+        assert ranked[1] == "zebra"
+
+    def test_clear_winner_unchanged(self):
+        """A clear frequency winner is unaffected by the tie-break sort."""
+        from roam.commands.cmd_duplicates import _infer_pattern, _suggest_refactor
+
+        names = ["parse_json_config", "parse_yaml_config", "parse_toml_config"]
+        # ``parse`` (3x) and ``config`` (3x) tie at top frequency; ``config``
+        # sorts before ``parse`` alphabetically so it is the deterministic verb.
+        assert _infer_pattern(names) == "shared config logic with json, yaml, toml"
+        assert _suggest_refactor(names, "") == ("Extract common logic into a generic config_parse() helper")
+
+    def test_deterministic_across_input_orderings(self):
+        """Same token multiset, different name orderings (a stand-in for
+        ``set`` iteration-order drift under varying ``PYTHONHASHSEED``)
+        must produce identical output."""
+        from roam.commands.cmd_duplicates import _infer_pattern, _suggest_refactor
+
+        names = ["alpha_gamma", "alpha_delta", "beta_gamma", "beta_delta"]
+        forward_pattern = _infer_pattern(names)
+        reverse_pattern = _infer_pattern(list(reversed(names)))
+        forward_suggest = _suggest_refactor(names, "")
+        reverse_suggest = _suggest_refactor(list(reversed(names)), "")
+        assert forward_pattern == reverse_pattern
+        assert forward_suggest == reverse_suggest
+
+    def test_deterministic_across_hash_seeds(self):
+        """Run the pure functions in fresh subprocesses with distinct
+        ``PYTHONHASHSEED`` values; the pattern/suggestion strings must be
+        byte-identical across all seeds."""
+        import os
+        import subprocess
+        import sys
+
+        snippet = (
+            "from roam.commands.cmd_duplicates import _infer_pattern, _suggest_refactor;"
+            "names = ['alpha_gamma', 'alpha_delta', 'beta_gamma', 'beta_delta'];"
+            "print(_infer_pattern(names));"
+            "print(_suggest_refactor(names, ''))"
+        )
+        outputs = set()
+        for seed in ("0", "1", "42", "1337"):
+            env = dict(os.environ)
+            env["PYTHONHASHSEED"] = seed
+            proc = subprocess.run(
+                [sys.executable, "-c", snippet],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            assert proc.returncode == 0, f"seed={seed} failed: {proc.stderr}"
+            outputs.add(proc.stdout)
+        assert len(outputs) == 1, f"pattern inference varied across PYTHONHASHSEED: {outputs}"
+
+
+# ---------------------------------------------------------------------------
+# #40 — semantic-non-equivalence annotation
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def divergent_pair_project(tmp_path):
+    """A structurally near-identical query/mutation pair that is
+    BEHAVIOURALLY distinct.
+
+    ``get_user`` reads (calls ``_open_conn`` + ``db_read``); ``save_user``
+    writes (calls ``_open_conn`` + ``db_write``). Identical control flow +
+    line shape => the metric-weighted similarity clusters them, but the
+    call-target sets diverge (Jaccard 1/3) AND the names split query vs
+    mutation. The cluster MUST still be reported (hard constraint) and
+    carry the ``semantic_review`` caveat.
+    """
+    proj = tmp_path / "divergent_proj"
+    proj.mkdir()
+    (proj / ".gitignore").write_text(".roam/\n")
+
+    data = proj / "data"
+    data.mkdir()
+
+    (data / "user_read.py").write_text(
+        "def get_user(user_id):\n"
+        '    """Read a user by id."""\n'
+        "    conn = _open_conn()\n"
+        "    row = db_read(conn, user_id)\n"
+        "    if row is None:\n"
+        "        return None\n"
+        "    return row\n"
+    )
+    (data / "user_write.py").write_text(
+        "def save_user(user_id):\n"
+        '    """Persist a user by id."""\n'
+        "    conn = _open_conn()\n"
+        "    row = db_write(conn, user_id)\n"
+        "    if row is None:\n"
+        "        return None\n"
+        "    return row\n"
+    )
+    (data / "helpers.py").write_text(
+        "def _open_conn():\n"
+        "    return object()\n"
+        "\n"
+        "def db_read(conn, uid):\n"
+        '    return {"id": uid}\n'
+        "\n"
+        "def db_write(conn, uid):\n"
+        '    return {"id": uid}\n'
+    )
+
+    git_init(proj)
+    out, rc = index_in_process(proj)
+    assert rc == 0, f"roam index failed:\n{out}"
+    return proj
+
+
+def _find_cluster_with(clusters, names):
+    """Return the first cluster whose function-name set equals *names*."""
+    want = set(names)
+    for c in clusters:
+        got = {f["name"] for f in c.get("functions", [])}
+        if got == want:
+            return c
+    return None
+
+
+class TestSemanticNonEquivalence:
+    """#40 — high-similarity but behaviourally distinct clusters get a
+    'review before merging' annotation without ever being suppressed."""
+
+    def test_divergent_pair_still_reported(self, divergent_pair_project, cli_runner):
+        """HARD CONSTRAINT: the divergent pair is STILL a reported cluster."""
+        result = invoke_cli(
+            cli_runner,
+            ["duplicates", "--threshold", "0.5"],
+            cwd=divergent_pair_project,
+            json_mode=True,
+        )
+        data = parse_json_output(result, "duplicates")
+        assert data["summary"]["total_clusters"] >= 1
+        cluster = _find_cluster_with(data["clusters"], ["get_user", "save_user"])
+        assert cluster is not None, "divergent pair must still cluster as a duplicate"
+
+    def test_divergent_pair_annotated(self, divergent_pair_project, cli_runner):
+        """The divergent cluster carries semantic_review.flag == true with a
+        non-empty reason mentioning call-targets or mutation/query."""
+        result = invoke_cli(
+            cli_runner,
+            ["duplicates", "--threshold", "0.5"],
+            cwd=divergent_pair_project,
+            json_mode=True,
+        )
+        data = parse_json_output(result, "duplicates")
+        cluster = _find_cluster_with(data["clusters"], ["get_user", "save_user"])
+        assert cluster is not None
+        review = cluster.get("semantic_review")
+        assert review is not None, "divergent cluster should carry semantic_review"
+        assert review.get("flag") is True
+        reason = review.get("reason", "")
+        assert reason, "reason must be non-empty"
+        assert any(tok in reason.lower() for tok in ("call target", "mutation", "query"))
+
+    def test_divergent_pair_text_note(self, divergent_pair_project, cli_runner):
+        """Text mode surfaces the review-before-merging note."""
+        result = invoke_cli(
+            cli_runner,
+            ["duplicates", "--threshold", "0.5"],
+            cwd=divergent_pair_project,
+        )
+        assert result.exit_code == 0
+        assert "review before merging" in result.output
+        # The suggestion line is NOT removed — the annotation is additive.
+        assert "Suggestion:" in result.output
+
+    def test_divergent_pair_envelope_valid(self, divergent_pair_project, cli_runner):
+        """Envelope stays schema-valid with the additive field present."""
+        result = invoke_cli(
+            cli_runner,
+            ["duplicates", "--threshold", "0.5"],
+            cwd=divergent_pair_project,
+            json_mode=True,
+        )
+        data = parse_json_output(result, "duplicates")
+        assert_json_envelope(data, "duplicates")
+
+    def test_genuine_duplicate_not_caveated(self, dup_project, cli_runner):
+        """LOAD-BEARING regression guard: a genuine duplicate (identical
+        callees, no query/mutation split) is reported AND NOT flagged."""
+        result = invoke_cli(
+            cli_runner,
+            ["duplicates", "--threshold", "0.5"],
+            cwd=dup_project,
+            json_mode=True,
+        )
+        data = parse_json_output(result, "duplicates")
+        assert data["summary"]["total_clusters"] >= 1
+        for cluster in data["clusters"]:
+            review = cluster.get("semantic_review")
+            # Absent or flag=false — never a positive caveat on a true dup.
+            assert not (review and review.get("flag")), (
+                f"genuine duplicate falsely caveated: {cluster.get('functions')}"
+            )
+
+    def test_no_semantic_review_key_when_not_divergent(self, dup_project, cli_runner):
+        """BYTE-IDENTICAL guard: non-divergent clusters carry NO
+        ``semantic_review`` key (additive-absent discipline)."""
+        result = invoke_cli(
+            cli_runner,
+            ["duplicates", "--threshold", "0.5"],
+            cwd=dup_project,
+            json_mode=True,
+        )
+        data = parse_json_output(result, "duplicates")
+        for cluster in data["clusters"]:
+            assert "semantic_review" not in cluster, "non-divergent cluster must omit semantic_review entirely"
+
+    def test_no_edges_db_does_not_crash(self, divergent_pair_project, cli_runner):
+        """DEGRADATION: with the ``edges`` table emptied (no call graph),
+        the command must not crash. The call-target signal goes silent, but
+        the DB-independent name-marker signal (query vs mutation) still
+        fires on this pair, which is acceptable."""
+        import sqlite3
+
+        from roam.db.connection import get_db_path
+
+        db_path = get_db_path(divergent_pair_project)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("DELETE FROM edges")
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = invoke_cli(
+            cli_runner,
+            ["duplicates", "--threshold", "0.5"],
+            cwd=divergent_pair_project,
+            json_mode=True,
+        )
+        assert result.exit_code == 0
+        data = parse_json_output(result, "duplicates")
+        assert_json_envelope(data, "duplicates")
+        cluster = _find_cluster_with(data["clusters"], ["get_user", "save_user"])
+        assert cluster is not None, "pair must still cluster with no edges"
+        # Name-marker signal is DB-independent and catches query-vs-mutation.
+        review = cluster.get("semantic_review")
+        assert review is not None and review.get("flag") is True
+        assert "mutation" in review.get("reason", "").lower() or "query" in review.get("reason", "").lower()
+
+    def test_behavioral_divergence_helper_conservative(self):
+        """Unit: identical callee sets and no query/mutation split never
+        flag — the conservative default that protects true duplicates."""
+        from roam.commands.cmd_duplicates import _behavioral_divergence
+
+        members = [{"id": 1, "name": "parse_json_config"}, {"id": 2, "name": "parse_yaml_config"}]
+        # Identical callee sets => call-target Jaccard 1.0 => no flag.
+        callees = {1: {"_parse_format", "_validate_schema"}, 2: {"_parse_format", "_validate_schema"}}
+        flag, reason = _behavioral_divergence(members, callees)
+        assert flag is False
+        assert reason == ""
+
+    def test_behavioral_divergence_helper_call_targets(self):
+        """Unit: disjoint callee sets on both members flags call-targets."""
+        from roam.commands.cmd_duplicates import _behavioral_divergence
+
+        members = [{"id": 1, "name": "handler_a"}, {"id": 2, "name": "handler_b"}]
+        callees = {1: {"db_read", "shared"}, 2: {"db_write", "other"}}
+        flag, reason = _behavioral_divergence(members, callees)
+        assert flag is True
+        assert "call target" in reason.lower()
+
+    def test_behavioral_divergence_helper_name_markers(self):
+        """Unit: query vs mutation name split flags even with no callees."""
+        from roam.commands.cmd_duplicates import _behavioral_divergence
+
+        members = [{"id": 1, "name": "get_thing"}, {"id": 2, "name": "save_thing"}]
+        flag, reason = _behavioral_divergence(members, {})
+        assert flag is True
+        assert "mutation" in reason.lower() or "query" in reason.lower()
+
+    def test_behavioral_divergence_two_mutations_no_name_flag(self):
+        """Unit: two mutation-siblings (useFinalize/useUnfinalize) do NOT
+        flag on the name-marker signal alone (both are mutations); the
+        call-target signal is the one that catches that motivating case."""
+        from roam.commands.cmd_duplicates import _behavioral_divergence
+
+        members = [
+            {"id": 1, "name": "useFinalizeKinisiMutation"},
+            {"id": 2, "name": "useUnfinalizeKinisiMutation"},
+        ]
+        # No call edges resolved => call-target signal silent; both names are
+        # mutations => no query/mutation split => no flag from names alone.
+        flag, reason = _behavioral_divergence(members, {})
+        assert flag is False
+        assert reason == ""
+
+    def test_behavioral_divergence_compound_verb_dupes_not_flagged(self):
+        """Unit (regression): two IDENTICAL compound-verb functions must NOT
+        draw the name-marker caveat. ``getOrCreateUser`` carries BOTH a query
+        marker (get) and a mutation marker (create) => it is MIXED, not pure,
+        so a cluster of two such genuine duplicates has no pure-query member
+        AND no pure-mutation member => no split => no flag. The prior
+        cluster-level OR-accumulation wrongly flagged these (any get* + any
+        *create* anywhere tripped it) even for byte-identical bodies."""
+        from roam.commands.cmd_duplicates import _behavioral_divergence
+
+        for compound in ("getOrCreateUser", "findOrCreateSession", "loadAndSaveConfig"):
+            members = [{"id": 1, "name": compound}, {"id": 2, "name": compound}]
+            # Identical callees => call-target signal silent; both names mixed
+            # => no pure query/mutation split => genuine dup, no caveat.
+            callees = {1: {"_lookup", "_persist"}, 2: {"_lookup", "_persist"}}
+            flag, reason = _behavioral_divergence(members, callees)
+            assert flag is False, f"{compound} genuine dup should not flag: {reason}"
+            assert reason == ""

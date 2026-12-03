@@ -4,18 +4,33 @@ Identifies files, symbols, and modules that become orphaned or under-owned
 when one or more developers depart.  Combines git blame ownership analysis,
 CODEOWNERS cross-referencing, PageRank-weighted symbol importance, and
 cluster-level impact to produce a comprehensive knowledge-loss risk report.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because simulate-departure outputs are invocation-scoped team-
+level counterfactual rollups (knowledge-loss risk under proposed
+developer departures, ranked by PageRank-weighted symbol importance
+plus cluster-level impact) — not per-location code violations. The
+simulation describes a what-if ownership-redistribution scenario that
+does not exist on disk, so there are no source coordinates to populate
+SARIF ``locations[]``. See ``cmd_simulate`` for the parallel
+counterfactual disclosure pattern (W1221) + action.yml _SUPPORTED_SARIF
+allowlist + W1224-audit memo.
 """
 
 from __future__ import annotations
 
-import fnmatch
 import math
 import time
 from collections import defaultdict
-from pathlib import Path
 
 import click
 
+from roam.capability import roam_capability
+from roam.commands.codeowners_helpers import (
+    find_codeowners,
+    parse_codeowners,
+    resolve_owners,
+)
 from roam.commands.resolve import ensure_index
 from roam.db.connection import batched_in, find_project_root, open_db
 from roam.output.formatter import (
@@ -31,19 +46,25 @@ from roam.output.formatter import (
 _HALF_LIFE_DAYS = 365  # weight halves every year
 
 
-def _decay_weight(epoch: int, now: int) -> float:
+def _decay_weight(epoch: int, now: int, half_life_days: float = _HALF_LIFE_DAYS) -> float:
     """Exponential time-decay weight for a commit timestamp."""
     if not epoch:
         return 0.0
     age_days = max(0, (now - epoch)) / 86400
-    return math.pow(0.5, age_days / _HALF_LIFE_DAYS)
+    return math.pow(0.5, age_days / half_life_days)
 
 
-def compute_file_ownership(conn, file_ids: list[int], now: int | None = None):
+def compute_file_ownership(
+    conn,
+    file_ids: list[int],
+    now: int | None = None,
+    half_life_days: float = _HALF_LIFE_DAYS,
+):
     """Compute per-file developer ownership with time-decayed blame.
 
     Returns ``{file_id: {author: ownership_share}}`` where shares sum to ~1.0
-    per file.  Uses churn (lines_added + lines_removed) weighted by recency.
+    per file. Uses churn (lines_added + lines_removed) weighted by recency.
+    ``half_life_days`` controls how quickly old contributions decay.
     """
     if now is None:
         now = int(time.time())
@@ -70,7 +91,7 @@ def compute_file_ownership(conn, file_ids: list[int], now: int | None = None):
         fid = r["file_id"]
         author = r["author"]
         churn = r["churn"] or 0
-        w = _decay_weight(r["timestamp"] or 0, now)
+        w = _decay_weight(r["timestamp"] or 0, now, half_life_days)
         file_author_weight[fid][author] += churn * w
 
     # Normalise to shares
@@ -84,97 +105,12 @@ def compute_file_ownership(conn, file_ids: list[int], now: int | None = None):
     return result
 
 
-# ---------------------------------------------------------------------------
-# CODEOWNERS parsing
-# ---------------------------------------------------------------------------
-
-
-def parse_codeowners(project_root: Path) -> list[tuple[str, list[str]]]:
-    """Parse a CODEOWNERS file and return (pattern, [owners]) pairs.
-
-    Searches for CODEOWNERS in standard locations:
-    - CODEOWNERS
-    - .github/CODEOWNERS
-    - docs/CODEOWNERS
-
-    Returns patterns in order (last match wins, as per GitHub convention).
-    """
-    candidates = [
-        project_root / "CODEOWNERS",
-        project_root / ".github" / "CODEOWNERS",
-        project_root / "docs" / "CODEOWNERS",
-    ]
-    codeowners_path = None
-    for c in candidates:
-        if c.exists():
-            codeowners_path = c
-            break
-
-    if codeowners_path is None:
-        return []
-
-    rules: list[tuple[str, list[str]]] = []
-    try:
-        text = codeowners_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        pattern = parts[0]
-        owners = parts[1:]
-        rules.append((pattern, owners))
-
-    return rules
-
-
 def resolve_codeowner(file_path: str, rules: list[tuple[str, list[str]]]) -> list[str]:
     """Resolve CODEOWNERS for a file path.  Last matching rule wins.
 
-    CODEOWNERS pattern semantics:
-    - ``*.py``        -- matches any .py file anywhere
-    - ``docs/``       -- matches anything under docs/
-    - ``/src/core/``  -- matches anything under src/core/ (anchored to root)
-    - ``src/app.py``  -- matches src/app.py exactly (or anywhere if no /)
+    Delegates to the shared ``resolve_owners`` helper.
     """
-    matched_owners: list[str] = []
-    normalised = file_path.replace("\\", "/")
-
-    for pattern, owners in rules:
-        raw = pattern
-
-        # Strip leading / (anchors to repo root — but paths are already relative)
-        if raw.startswith("/"):
-            raw = raw[1:]
-
-        # Directory pattern: "dir/" matches "dir/**"
-        if raw.endswith("/"):
-            if normalised.startswith(raw) or ("/" + raw) in ("/" + normalised):
-                matched_owners = owners
-                continue
-
-        # Use fnmatch for glob patterns (*, ?)
-        if fnmatch.fnmatch(normalised, raw):
-            matched_owners = owners
-            continue
-
-        # If pattern has no directory separator, match against basename too
-        if "/" not in raw:
-            basename = normalised.rsplit("/", 1)[-1]
-            if fnmatch.fnmatch(basename, raw):
-                matched_owners = owners
-                continue
-
-        # Also try matching with any prefix for non-anchored patterns
-        if fnmatch.fnmatch(normalised, "*/" + raw):
-            matched_owners = owners
-
-    return matched_owners
+    return resolve_owners(rules, file_path)
 
 
 def _normalise_identity(name: str) -> str:
@@ -259,7 +195,8 @@ def _analyse_departure(conn, project_root, developers: list[str]):
     ownership = compute_file_ownership(conn, file_ids, now=now)
 
     # 3. CODEOWNERS integration
-    codeowners_rules = parse_codeowners(project_root)
+    codeowners_path = find_codeowners(project_root)
+    codeowners_rules = parse_codeowners(codeowners_path) if codeowners_path else []
 
     # 4. Find files where departing devs have significant ownership
     critical_files = []  # sole CODEOWNER + >50%
@@ -466,6 +403,20 @@ def _generate_recommendations(critical, high, medium, affected_clusters):
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="simulate-departure",
+    category="reports",
+    summary="Simulate what happens when a developer leaves the team",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command()
 @click.argument("developers", nargs=-1, required=True)
 @click.option(
@@ -480,6 +431,10 @@ def simulate_departure(ctx, developers, limit):
     Identifies files, symbols, and modules at risk of becoming orphaned
     or under-owned.  Accepts one or more developer names or email addresses
     (matched against git blame authors).
+
+    Unlike ``bus-factor`` (which shows team-level ownership concentration),
+    this command simulates the concrete impact of a specific individual
+    departing.
 
     \b
     Examples:
@@ -573,7 +528,6 @@ def _output_json(result, developers):
 
 def _output_text(result, developers, limit):
     """Emit verdict-first text output."""
-    dev_str = ", ".join(developers)
     click.echo(f"VERDICT: {result['verdict']}")
     click.echo()
 

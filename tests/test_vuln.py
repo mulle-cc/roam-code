@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -122,20 +123,32 @@ class TestVulnIngestion:
         finally:
             os.chdir(old_cwd)
 
-    def test_ingest_matches_symbols(self, vuln_project, generic_vuln_report):
-        """Matched packages should have matched_symbol_id populated."""
+    def test_ingest_matches_imported_package(self, project_factory, tmp_path):
+        """A THIRD-PARTY package that IS imported gets import_site evidence
+        (production parity: the cmd path always passes project_root, so import
+        statements in the repo are scanned as file-level evidence). A
+        first-party module sharing the name would be excluded by the M10
+        shadow rule — hence ``vulnlib`` has no local file here.
+        """
+        import json as _json
+
         from roam.db.connection import open_db
         from roam.security.vuln_store import ingest_generic
 
+        proj = project_factory({"consumer.py": "import vulnlib\ndef use(): return vulnlib.go()\n"})
+        report = tmp_path / "vulnlib_vuln.json"
+        report.write_text(
+            _json.dumps([{"cve": "CVE-2024-0009", "package": "vulnlib", "severity": "high", "title": "x"}])
+        )
         old_cwd = os.getcwd()
         try:
-            os.chdir(str(vuln_project))
+            os.chdir(str(proj))
             with open_db(readonly=False) as conn:
-                results = ingest_generic(conn, generic_vuln_report)
-                # merge_data should be matched
-                merge_vuln = [r for r in results if r["package_name"] == "merge_data"]
-                assert len(merge_vuln) == 1
-                assert merge_vuln[0]["matched_symbol_id"] is not None
+                results = ingest_generic(conn, str(report), project_root=str(proj))
+                assert len(results) == 1
+                assert results[0]["match_kind"] == "import_site"
+                assert results[0]["matched_file"] is not None
+                assert results[0]["matched_line"] is not None
         finally:
             os.chdir(old_cwd)
 
@@ -152,6 +165,33 @@ class TestVulnIngestion:
                 unmatched = [r for r in results if r["package_name"] == "nonexistent_pkg"]
                 assert len(unmatched) == 1
                 assert unmatched[0]["matched_symbol_id"] is None
+        finally:
+            os.chdir(old_cwd)
+
+    def test_ingest_name_coincidence_is_not_import_evidence(self, vuln_project, generic_vuln_report):
+        """A symbol that merely SHARES the package's name must not seed the
+        reachability pipeline. Both ``merge_data`` and ``load_config`` exist as
+        symbol NAMES in this repo, but neither is imported as a PACKAGE
+        specifier: seeding matched_symbol_id from the coincidence let
+        reachability be computed from a coincidental symbol, and seeding
+        matched_file from it made cmd_vuln_reach's (no-symbol + matched_file)
+        heuristic read the coincidence as file-level import evidence. All
+        three fields must stay None — indistinguishable from a package that
+        is absent from the codebase.
+        """
+        from roam.db.connection import open_db
+        from roam.security.vuln_store import ingest_generic
+
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(str(vuln_project))
+            with open_db(readonly=False) as conn:
+                results = ingest_generic(conn, generic_vuln_report, project_root=str(vuln_project))
+                for pkg in ("merge_data", "load_config"):
+                    coincidence = next(r for r in results if r["package_name"] == pkg)
+                    assert coincidence["matched_symbol_id"] is None, pkg
+                    assert coincidence["matched_file"] is None, pkg
+                    assert coincidence["match_kind"] is None, pkg
         finally:
             os.chdir(old_cwd)
 
@@ -173,16 +213,38 @@ class TestVulnReachability:
         try:
             os.chdir(str(vuln_project))
             with open_db(readonly=False) as conn:
+                # The tiny fixture's index emits no import edges (module-scope
+                # imports at line 1 have no preceding symbol to attribute to),
+                # so give the engine a real one: process --import--> merge_data,
+                # exactly the shape the indexer emits on real repos.
+                sid = {
+                    r["name"]: r["id"]
+                    for r in conn.execute("SELECT id, name FROM symbols WHERE name IN ('process','merge_data')")
+                }
+                conn.execute(
+                    "INSERT INTO edges (source_id, target_id, kind) VALUES (?, ?, 'import')",
+                    (sid["process"], sid["merge_data"]),
+                )
                 ingest_generic(conn, generic_vuln_report)
                 G = build_symbol_graph(conn)
                 results = analyze_reachability(conn, G)
                 assert len(results) == 3
-                # At least one should be reachable (merge_data has callers)
-                reachable = [r for r in results if r["reachable"] == 1]
-                # merge_data is called by process which is called by handle
-                # so it should be reachable from handle (in-degree 0 entry)
-                matched_reachable = [r for r in reachable if r["package_name"] == "merge_data"]
-                assert len(matched_reachable) >= 0  # relaxed: depends on graph structure
+                # merge_data with a real import EDGE (inserted above): the seed
+                # is the importing symbol (process), which handle() reaches, so
+                # reachability is a definite positive. The previous assertion
+                # here (len >= 0) was vacuously true and could not fail.
+                merge = next(r for r in results if r["package_name"] == "merge_data")
+                assert merge["matched_symbol_id"] is not None
+                assert merge["reachable"] == 1
+                # load_config exists as a SYMBOL NAME in config.py but is never
+                # imported anywhere. A bare name coincidence must not seed
+                # reachability: that was the FP class where a CVE with zero
+                # import evidence got reported reachable=1 in the sold report's
+                # decision signal. It must stay unmatched/unknown, exactly like
+                # a package absent from the codebase.
+                coincidence = next(r for r in results if r["package_name"] == "load_config")
+                assert coincidence["matched_symbol_id"] is None
+                assert coincidence["reachable"] == 0
         finally:
             os.chdir(old_cwd)
 
@@ -331,3 +393,114 @@ class TestVulnReachCLI:
         result = runner.invoke(cli, ["vuln-reach", "--help"])
         assert result.exit_code == 0
         assert "reachability" in result.output.lower() or "vuln" in result.output.lower()
+
+
+class TestVulnStoreInputGuards:
+    """Defensive guards on the ingest path:
+    - LIKE wildcards in package names match themselves (not every symbol)
+    - Hostile / malformed scanner reports >50MB are refused.
+    """
+
+    def test_like_wildcard_in_package_name_does_not_match_explode(self, vuln_project):
+        """A package_name containing ``_`` would, without ESCAPE, match
+        every single symbol whose qualified_name has ANY single character —
+        i.e. every symbol. Verify the ESCAPE clause keeps the match scoped.
+        """
+        import sqlite3
+
+        from roam.security.vuln_store import match_vuln_to_symbols
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT);
+            CREATE TABLE symbols (
+                id INTEGER PRIMARY KEY,
+                file_id INTEGER,
+                name TEXT,
+                qualified_name TEXT
+            );
+            INSERT INTO files (id, path) VALUES (1, 'src/a.py');
+            -- Three symbols, only one with a literal underscore in qname.
+            INSERT INTO symbols (id, file_id, name, qualified_name)
+            VALUES
+                (1, 1, 'foo', 'src.foo'),
+                (2, 1, 'bar', 'src.bar'),
+                (3, 1, 'foo_bar', 'src.foo_bar'),
+                (4, 1, 'x', 'pkg._.x');
+            CREATE TABLE edges (id INTEGER PRIMARY KEY, source_id INTEGER, target_id INTEGER, kind TEXT);
+            """
+        )
+        # package_name = "_" — the LIKE wildcard. Two guards must both hold:
+        # (a) ESCAPE keeps '_' a literal, so it does NOT match every symbol;
+        # (b) dotted-segment anchoring means it only matches where '_' is a
+        # FULL path segment (``pkg._.x``), never a mid-identifier substring
+        # (``src.foo_bar``). Old behaviour matched ``src.foo_bar`` — that was
+        # the substring bug this test now pins closed.
+        matches = match_vuln_to_symbols(conn, "_")
+        qnames = {m["qualified_name"] for m in matches}
+        assert qnames == {"pkg._.x"}, (
+            f"package '_' must match only where it is a literal, full dotted "
+            f"segment — not a wildcard, not a mid-identifier substring; got {qnames}"
+        )
+
+    def test_short_package_name_matches_dotted_segments_not_substrings(self, vuln_project):
+        """A short package name (e.g. ``os``) must match dotted-path SEGMENTS
+        only -- ``os``, ``os.path.join`` -- and must NOT substring-match
+        unrelated symbols like ``positions`` / ``close`` / ``host``. That
+        false-positive class would poison a reachability report on a buyer's
+        repo (the exact deliverable being sold), so it is a correctness guard
+        on the paid product, not just a lint.
+        """
+        import sqlite3
+
+        from roam.security.vuln_store import match_vuln_to_symbols
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT);
+            CREATE TABLE symbols (
+                id INTEGER PRIMARY KEY, file_id INTEGER, name TEXT, qualified_name TEXT
+            );
+            INSERT INTO files (id, path) VALUES (1, 'src/a.py');
+            INSERT INTO symbols (id, file_id, name, qualified_name)
+            VALUES
+                (1, 1, 'positions', 'src.positions'),
+                (2, 1, 'close', 'src.close'),
+                (3, 1, 'host', 'net.host_pool'),
+                (4, 1, 'os', 'os'),
+                (5, 1, 'join', 'os.path.join'),
+                (6, 1, 'getenv', 'pkg.os.getenv');
+            CREATE TABLE edges (
+                id INTEGER PRIMARY KEY, source_id INTEGER, target_id INTEGER, kind TEXT
+            );
+            """
+        )
+        qnames = {m["qualified_name"] for m in match_vuln_to_symbols(conn, "os")}
+        assert qnames == {"os", "os.path.join", "pkg.os.getenv"}, (
+            f"short package name 'os' must match dotted segments only, not "
+            f"substrings like 'positions'/'close'/'host_pool'; got {qnames}"
+        )
+
+    def test_load_json_refuses_oversized_report(self, tmp_path):
+        """Hostile / malformed scanner output >50MB triggers a clean refusal,
+        not an OOM.
+        """
+        from roam.security import vuln_store
+
+        # Create a sparse oversized file without actually writing 50MB —
+        # ``stat().st_size`` only reads the inode metadata, so a truncated
+        # placeholder is enough to trigger the size guard.
+        path = tmp_path / "huge.json"
+        with path.open("wb") as fh:
+            fh.seek(vuln_store._MAX_REPORT_BYTES + 1)
+            fh.write(b"\0")
+
+        with pytest.raises(click.ClickException) as exc_info:
+            vuln_store._load_json(str(path))
+        msg = exc_info.value.message.lower()
+        assert "exceeding" in msg, f"size guard should fire, got: {msg}"
+        assert "cap" in msg, f"error should mention the cap, got: {msg}"

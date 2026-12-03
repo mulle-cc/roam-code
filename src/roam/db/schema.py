@@ -1,5 +1,7 @@
 """SQLite schema for the Roam index."""
 
+from __future__ import annotations
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -24,7 +26,20 @@ CREATE TABLE IF NOT EXISTS symbols (
     visibility TEXT DEFAULT 'public',
     is_exported INTEGER DEFAULT 1,
     parent_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
-    default_value TEXT
+    default_value TEXT,
+    -- Python pivot v12.4: is_async marks ``async def`` functions/methods.
+    -- Lets agents distinguish coroutines from sync calls without
+    -- regex'ing the source. Used by retrieve, context, search.
+    is_async INTEGER DEFAULT 0,
+    -- Decorators applied to the symbol, comma-joined ("@property,@cached").
+    -- Empty when none. Captured by the Python extractor; other languages
+    -- may populate when the concept maps (TypeScript decorators).
+    decorators TEXT DEFAULT '',
+    -- W81 / ROADMAP A6: extractor VERSION at the time this row was written
+    -- (see ``LanguageExtractor.VERSION`` in src/roam/languages/base.py).
+    -- Consumers comparing two indexes can spot rows produced under an
+    -- older extractor shape. NULL = pre-A6 row, treat as 1.0.0-compatible.
+    extractor_version TEXT
 );
 
 CREATE TABLE IF NOT EXISTS edges (
@@ -35,7 +50,12 @@ CREATE TABLE IF NOT EXISTS edges (
     line INTEGER,
     bridge TEXT,
     confidence REAL,
-    source_file_id INTEGER REFERENCES files(id) ON DELETE CASCADE
+    source_file_id INTEGER REFERENCES files(id) ON DELETE CASCADE,
+    -- W81 / ROADMAP A6: bridge VERSION at the time this edge was emitted
+    -- (see ``LanguageBridge.VERSION`` in src/roam/bridges/base.py). Only
+    -- populated for bridge-emitted edges (``bridge`` IS NOT NULL); plain
+    -- static-call edges leave this NULL.
+    bridge_version TEXT
 );
 
 CREATE TABLE IF NOT EXISTS file_edges (
@@ -120,7 +140,7 @@ CREATE INDEX IF NOT EXISTS idx_file_stats_churn ON file_stats(total_churn DESC);
 
 -- v11: composite indexes for hot query paths
 CREATE INDEX IF NOT EXISTS idx_edges_source_target ON edges(source_id, target_id);
-CREATE INDEX IF NOT EXISTS idx_edges_source_file ON edges(source_file_id);
+-- NOTE: idx_edges_source_file moved to connection.py ensure_schema() to run AFTER column migration
 CREATE INDEX IF NOT EXISTS idx_symbols_file_kind ON symbols(file_id, kind);
 CREATE INDEX IF NOT EXISTS idx_symbols_file_exported ON symbols(file_id, is_exported);
 CREATE INDEX IF NOT EXISTS idx_file_edges_source_target ON file_edges(source_file_id, target_file_id);
@@ -187,7 +207,8 @@ CREATE TABLE IF NOT EXISTS math_signals (
     loop_invariant_calls TEXT,
     loop_lookup_calls TEXT,
     front_ops_in_loop INTEGER DEFAULT 0,
-    loop_bound_small INTEGER DEFAULT 0
+    loop_bound_small INTEGER DEFAULT 0,
+    loop_eq_with_dependent_write INTEGER DEFAULT 0
 );
 
 -- Agentic memory: persistent annotations on symbols and files
@@ -236,7 +257,14 @@ CREATE TABLE IF NOT EXISTS snapshots (
     health_score INTEGER,
     tangle_ratio REAL,
     avg_complexity REAL,
-    brain_methods INTEGER
+    brain_methods INTEGER,
+    spectral_gap REAL,
+    -- W1460: which DEFINITION of these numbers produced this row. Bumped by
+    -- ``SNAPSHOT_METRICS_VERSION`` on any change to the health-score formula
+    -- OR to graph construction. Rows written before the column existed read
+    -- NULL and are treated as version 1 by every consumer. Comparing two rows
+    -- of different versions is not a regression signal, it is a unit error.
+    metrics_version INTEGER
 );
 
 -- Runtime trace statistics: ingested from OpenTelemetry/Jaeger/Zipkin/generic traces
@@ -332,4 +360,117 @@ CREATE TABLE IF NOT EXISTS taint_findings (
 );
 CREATE INDEX IF NOT EXISTS idx_taint_findings_source ON taint_findings(source_symbol_id);
 CREATE INDEX IF NOT EXISTS idx_taint_findings_sink ON taint_findings(sink_symbol_id);
+
+-- v12 (A.0): Persisted AST clone detection results.
+-- Populated by graph.clone_detect.store_clones(); queried by `roam clones`,
+-- `roam critique` (clone-not-edited check), and the retrieve reranker
+-- (clone-canonical-boost). Without this, every consumer re-runs detection
+-- (~5s on roam itself per query).
+CREATE TABLE IF NOT EXISTS clone_scan_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    metadata_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS clone_clusters (
+    id INTEGER PRIMARY KEY,
+    canonical_qname TEXT,
+    canonical_file TEXT,
+    canonical_func TEXT,
+    canonical_line INTEGER,
+    member_count INTEGER NOT NULL,
+    avg_similarity REAL NOT NULL,
+    pattern TEXT,
+    suggestion TEXT,
+    detected_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS clone_pairs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    qname_a TEXT NOT NULL,
+    qname_b TEXT NOT NULL,
+    file_a TEXT NOT NULL,
+    file_b TEXT NOT NULL,
+    func_a TEXT NOT NULL,
+    func_b TEXT NOT NULL,
+    line_a INTEGER NOT NULL,
+    line_end_a INTEGER,
+    line_b INTEGER NOT NULL,
+    line_end_b INTEGER,
+    similarity REAL NOT NULL,
+    cluster_id INTEGER REFERENCES clone_clusters(id) ON DELETE SET NULL,
+    detected_at TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_clone_pairs_qname_a ON clone_pairs(qname_a);
+CREATE INDEX IF NOT EXISTS idx_clone_pairs_qname_b ON clone_pairs(qname_b);
+CREATE INDEX IF NOT EXISTS idx_clone_pairs_cluster ON clone_pairs(cluster_id);
+CREATE INDEX IF NOT EXISTS idx_clone_pairs_file_a ON clone_pairs(file_a);
+CREATE INDEX IF NOT EXISTS idx_clone_pairs_file_b ON clone_pairs(file_b);
+
+-- Index manifest: one row per index run capturing the environment +
+-- project state at indexing time. Used by `roam doctor` to flag stale
+-- indexes (parser/grammar drift, schema bumps, version mismatches) and
+-- by drift checks on the agent contract surface.
+CREATE TABLE IF NOT EXISTS index_manifest (
+    id INTEGER PRIMARY KEY,
+    indexed_at INTEGER NOT NULL,
+    roam_version TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    parser_versions TEXT NOT NULL,
+    grammar_versions TEXT,
+    config_hash TEXT NOT NULL,
+    git_head TEXT,
+    git_dirty_hash TEXT,
+    enabled_extras TEXT NOT NULL,
+    index_profile TEXT DEFAULT 'all',
+    notes TEXT,
+    -- W82 / ROADMAP A8: per-sub-step completion status for the run that
+    -- wrote this row. JSON map of {step_name: {status, error_excerpt,
+    -- duration_ms}}. Lets `roam doctor` surface "your index is missing
+    -- taint analysis because that step failed" rather than the generic
+    -- stale-manifest signal. Older rows leave this NULL.
+    steps_status TEXT,
+    -- W81 / ROADMAP A6: JSON map of {"bridges": {name: ver},
+    -- "detectors": {task_id: ver}, "extractors": {language: ver}}
+    -- capturing every component's VERSION at index time. Compare row N
+    -- to row N-1 to spot a bump; any drift here means rows stamped
+    -- under the previous run carry a stale shape and consumers may want
+    -- to invalidate (cf. ``edges.bridge_version``, ``symbols.extractor_version``).
+    component_versions TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_index_manifest_at ON index_manifest(indexed_at);
+
+-- W90 / ROADMAP A4: Finding Registry hybrid table.
+--
+-- Every detector has its own emit shape (math_signals, taint_findings,
+-- clone_pairs, vuln rows, smells, etc.) so cross-detector dedup is
+-- impossible and suppression management has no audit trail. This table
+-- is the denormalised cross-detector surface: each detector continues
+-- to write to its detector-specific table AND emits one row here. That
+-- gives ``roam findings --filter ...`` a single index to query against
+-- + a central SARIF emit point + the substrate the queued WorkflowRun
+-- work will hang off.
+--
+-- ``finding_id_str`` is the deterministic stable key (detector + subject
+-- + a content hash); UNIQUE on it lets re-emits upsert evidence without
+-- duplicating rows. ``source_version`` was reserved by W81 (ROADMAP A6)
+-- specifically for this table — it stamps the detector VERSION that
+-- produced the row, so a consumer can spot rows produced under a stale
+-- detector shape without a full re-index.
+CREATE TABLE IF NOT EXISTS findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    finding_id_str TEXT NOT NULL UNIQUE,
+    subject_kind TEXT NOT NULL,
+    subject_id INTEGER,
+    claim TEXT NOT NULL,
+    evidence_json TEXT,
+    confidence TEXT,
+    source_detector TEXT NOT NULL,
+    source_version TEXT,
+    supersedes_id INTEGER REFERENCES findings(id) ON DELETE SET NULL,
+    suppressions_json TEXT DEFAULT '[]',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_findings_subject ON findings(subject_kind, subject_id);
+CREATE INDEX IF NOT EXISTS idx_findings_detector ON findings(source_detector);
+CREATE INDEX IF NOT EXISTS idx_findings_created ON findings(created_at);
 """

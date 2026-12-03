@@ -7,12 +7,14 @@ query the index DB and return plain dicts — no rendering or CLI I/O.
 from __future__ import annotations
 
 import re
-from collections import deque
+import sqlite3
+from collections import defaultdict, deque
 
 from roam.commands.changed_files import is_test_file
 from roam.commands.graph_helpers import build_forward_adj
 from roam.db.connection import batched_in
-from roam.output.formatter import loc
+from roam.output.formatter import json_envelope, loc
+from roam.output.metric_definitions import CALLER_METRIC_RAW
 
 _DEFAULT_REASON_WEIGHTS = {
     "definition": 1.0,
@@ -77,26 +79,54 @@ def _session_overlap(path, tokens):
     return min(matches / 3.0, 1.0)
 
 
-def _resolve_recent_symbol_paths(conn, recent_symbols):
-    if not recent_symbols:
-        return set()
-    paths = set()
+def _recent_symbol_lookup_keys(recent_symbols):
+    keys = []
+    seen = set()
     for sym_name in recent_symbols:
         name = (sym_name or "").strip()
         if not name:
             continue
-        row = conn.execute(
-            "SELECT f.path FROM symbols s "
-            "JOIN files f ON s.file_id = f.id "
-            "WHERE lower(s.name) = lower(?) "
-            "   OR lower(COALESCE(s.qualified_name, '')) = lower(?) "
-            "ORDER BY CASE WHEN lower(s.name) = lower(?) THEN 0 ELSE 1 END, s.id "
-            "LIMIT 1",
-            (name, name, name),
-        ).fetchone()
-        if row:
-            paths.add(row["path"].replace("\\", "/"))
-    return paths
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        keys.append(key)
+    return keys
+
+
+def _keep_best_recent_symbol_match(best_by_key, lookup_key, row, match_rank):
+    path = row["path"].replace("\\", "/")
+    candidate = (match_rank, row["id"], path)
+    current = best_by_key.get(lookup_key)
+    if current is None or candidate < current:
+        best_by_key[lookup_key] = candidate
+
+
+def _resolve_recent_symbol_paths(conn, recent_symbols):
+    lookup_keys = _recent_symbol_lookup_keys(recent_symbols)
+    if not lookup_keys:
+        return set()
+
+    requested = set(lookup_keys)
+    best_by_key = {}
+    rows = batched_in(
+        conn,
+        "SELECT s.id, "
+        "       lower(s.name) AS name_key, "
+        "       lower(COALESCE(s.qualified_name, '')) AS qualified_key, "
+        "       f.path AS path "
+        "FROM symbols s "
+        "JOIN files f ON s.file_id = f.id "
+        "WHERE lower(s.name) IN ({ph}) "
+        "   OR lower(COALESCE(s.qualified_name, '')) IN ({ph})",
+        lookup_keys,
+    )
+    for row in rows:
+        if row["name_key"] in requested:
+            _keep_best_recent_symbol_match(best_by_key, row["name_key"], row, 0)
+        if row["qualified_key"] in requested:
+            _keep_best_recent_symbol_match(best_by_key, row["qualified_key"], row, 1)
+    return {path for _match_rank, _sym_id, path in best_by_key.values()}
 
 
 def _recent_path_boost(path, recent_paths):
@@ -151,6 +181,106 @@ def _attach_rank_scores(items):
     return items
 
 
+def _rank_files_preserving_context_signal_parity(
+    conn,
+    files,
+    task,
+    session_hint,
+    recent_symbols,
+    propagation_scores,
+    score_file,
+    sort_key,
+):
+    """Apply shared context biases while each mode keeps its own relevance rule."""
+    if not files:
+        return []
+
+    hint_tokens = _tokenize_hint(session_hint)
+    recent_paths = _resolve_recent_symbol_paths(conn, recent_symbols)
+    file_pr = _file_pagerank_map(conn, [f["path"] for f in files])
+    max_pr = max(file_pr.values(), default=0.0)
+
+    prop_scores = propagation_scores or {}
+    has_prop = bool(prop_scores)
+    max_prop = max(prop_scores.values(), default=0.0) if has_prop else 0.0
+
+    ranked = []
+    for item in files:
+        path = item["path"].replace("\\", "/")
+        features = {
+            "has_prop": has_prop,
+            "prop_norm": (prop_scores.get(path, 0.0) / max_prop) if max_prop > 0 else 0.0,
+            "pr_norm": (file_pr.get(path, 0.0) / max_pr) if max_pr > 0 else 0.0,
+            "session_score": _session_overlap(path, hint_tokens),
+            "recent_score": _recent_path_boost(path, recent_paths),
+        }
+
+        ranked.append(
+            {
+                **item,
+                "path": path,
+                "score": round(score_file(item, task, features), 3),
+            }
+        )
+
+    ranked.sort(key=sort_key)
+    return _attach_rank_scores(ranked)
+
+
+def _score_single_file_for_symbol_context_budget(item, task, features):
+    reason = item.get("reason", "")
+    reason_score = _reason_weight(task, reason)
+
+    if features["has_prop"]:
+        score = (
+            (0.40 * reason_score)
+            + (0.25 * features["prop_norm"])
+            + (0.20 * features["pr_norm"])
+            + (0.10 * features["session_score"])
+            + (0.05 * features["recent_score"])
+        )
+    else:
+        score = (
+            (0.50 * reason_score)
+            + (0.30 * features["pr_norm"])
+            + (0.12 * features["session_score"])
+            + (0.08 * features["recent_score"])
+        )
+    if reason == "definition":
+        score = max(score, 1.25)
+    return score
+
+
+def _score_batch_file_for_density_context_budget(item, task, features):
+    reasons = item.get("reasons", [])
+    relevance = float(item.get("relevance") or 0.0)
+    reason_score = max(
+        (_reason_weight(task, r) for r in reasons),
+        default=_DEFAULT_REASON_WEIGHTS["callee"],
+    )
+
+    if features["has_prop"]:
+        score = (
+            (0.35 * relevance)
+            + (0.25 * features["prop_norm"])
+            + (0.22 * reason_score)
+            + (0.12 * features["pr_norm"])
+            + (0.04 * features["session_score"])
+            + (0.02 * features["recent_score"])
+        )
+    else:
+        score = (
+            (0.45 * relevance)
+            + (0.30 * reason_score)
+            + (0.15 * features["pr_norm"])
+            + (0.07 * features["session_score"])
+            + (0.03 * features["recent_score"])
+        )
+    if "definition" in reasons:
+        score = max(score, 1.2)
+    return score
+
+
 def _rank_single_files(
     conn,
     files_to_read,
@@ -165,50 +295,16 @@ def _rank_single_files(
     ``_get_propagation_scores_for_paths``), the score formula is extended to
     include a propagation component that rewards transitive callees/callers.
     """
-    if not files_to_read:
-        return []
-
-    hint_tokens = _tokenize_hint(session_hint)
-    recent_paths = _resolve_recent_symbol_paths(conn, recent_symbols)
-    file_pr = _file_pagerank_map(conn, [f["path"] for f in files_to_read])
-    max_pr = max(file_pr.values(), default=0.0)
-
-    has_prop = bool(propagation_scores)
-    max_prop = max(propagation_scores.values(), default=0.0) if has_prop else 0.0
-
-    ranked = []
-    for f in files_to_read:
-        path = f["path"].replace("\\", "/")
-        reason = f.get("reason", "")
-        reason_score = _reason_weight(task, reason)
-        pr_norm = (file_pr.get(path, 0.0) / max_pr) if max_pr > 0 else 0.0
-        session_score = _session_overlap(path, hint_tokens)
-        recent_score = _recent_path_boost(path, recent_paths)
-
-        if has_prop:
-            prop_norm = (propagation_scores.get(path, 0.0) / max_prop) if max_prop > 0 else 0.0
-            score = (
-                (0.40 * reason_score)
-                + (0.25 * prop_norm)
-                + (0.20 * pr_norm)
-                + (0.10 * session_score)
-                + (0.05 * recent_score)
-            )
-        else:
-            score = (0.50 * reason_score) + (0.30 * pr_norm) + (0.12 * session_score) + (0.08 * recent_score)
-        if reason == "definition":
-            score = max(score, 1.25)
-
-        ranked.append(
-            {
-                **f,
-                "path": path,
-                "score": round(score, 3),
-            }
-        )
-
-    ranked.sort(key=lambda x: (-x["score"], x["path"], x.get("start") or 0))
-    return _attach_rank_scores(ranked)
+    return _rank_files_preserving_context_signal_parity(
+        conn,
+        files_to_read,
+        task,
+        session_hint,
+        recent_symbols,
+        propagation_scores,
+        _score_single_file_for_symbol_context_budget,
+        lambda x: (-x["score"], x["path"], x.get("start") or 0),
+    )
 
 
 def _rank_batch_files(
@@ -224,61 +320,16 @@ def _rank_batch_files(
     When *propagation_scores* is provided, the score formula is extended to
     include a propagation component for transitive callee/caller weighting.
     """
-    if not files:
-        return []
-
-    hint_tokens = _tokenize_hint(session_hint)
-    recent_paths = _resolve_recent_symbol_paths(conn, recent_symbols)
-    file_pr = _file_pagerank_map(conn, [f["path"] for f in files])
-    max_pr = max(file_pr.values(), default=0.0)
-
-    has_prop = bool(propagation_scores)
-    max_prop = max(propagation_scores.values(), default=0.0) if has_prop else 0.0
-
-    ranked = []
-    for item in files:
-        path = item["path"].replace("\\", "/")
-        reasons = item.get("reasons", [])
-        relevance = float(item.get("relevance") or 0.0)
-        reason_score = max(
-            (_reason_weight(task, r) for r in reasons),
-            default=_DEFAULT_REASON_WEIGHTS["callee"],
-        )
-        pr_norm = (file_pr.get(path, 0.0) / max_pr) if max_pr > 0 else 0.0
-        session_score = _session_overlap(path, hint_tokens)
-        recent_score = _recent_path_boost(path, recent_paths)
-
-        if has_prop:
-            prop_norm = (propagation_scores.get(path, 0.0) / max_prop) if max_prop > 0 else 0.0
-            score = (
-                (0.35 * relevance)
-                + (0.25 * prop_norm)
-                + (0.22 * reason_score)
-                + (0.12 * pr_norm)
-                + (0.04 * session_score)
-                + (0.02 * recent_score)
-            )
-        else:
-            score = (
-                (0.45 * relevance)
-                + (0.30 * reason_score)
-                + (0.15 * pr_norm)
-                + (0.07 * session_score)
-                + (0.03 * recent_score)
-            )
-        if "definition" in reasons:
-            score = max(score, 1.2)
-
-        ranked.append(
-            {
-                **item,
-                "path": path,
-                "score": round(score, 3),
-            }
-        )
-
-    ranked.sort(key=lambda x: (-x["score"], -x["relevance"], x["path"]))
-    return _attach_rank_scores(ranked)
+    return _rank_files_preserving_context_signal_parity(
+        conn,
+        files,
+        task,
+        session_hint,
+        recent_symbols,
+        propagation_scores,
+        _score_batch_file_for_density_context_budget,
+        lambda x: (-x["score"], -x["relevance"], x["path"]),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +416,6 @@ def _get_propagation_scores_for_paths(conn, sym_ids, use_propagation, max_depth=
             chunk,
         ).fetchall()
         for row in rows:
-            fp = row[0] if not hasattr(row, "__getitem__") else row["id"]
             # Handle both sqlite3.Row and tuple
             try:
                 sym_id_val = row["id"]
@@ -406,6 +456,7 @@ def _load_neighborhood_edges(conn, seed_ids, forward, backward, max_depth):
             try:
                 src, tgt = row["source_id"], row["target_id"]
             except (KeyError, TypeError):
+                # Expected branch: positional tuple rows (no key access).
                 src, tgt = row[0], row[1]
             forward.setdefault(src, set()).add(tgt)
             backward.setdefault(tgt, set()).add(src)
@@ -421,6 +472,7 @@ def _load_neighborhood_edges(conn, seed_ids, forward, backward, max_depth):
             try:
                 src, tgt = row["source_id"], row["target_id"]
             except (KeyError, TypeError):
+                # Expected branch: positional tuple rows (no key access).
                 src, tgt = row[0], row[1]
             forward.setdefault(src, set()).add(tgt)
             backward.setdefault(tgt, set()).add(src)
@@ -435,7 +487,12 @@ def _load_neighborhood_edges(conn, seed_ids, forward, backward, max_depth):
 # ---------------------------------------------------------------------------
 
 
-def gather_annotations(conn, sym=None, file_path=None):
+def _is_old_index_without_annotations_table(exc: sqlite3.OperationalError) -> bool:
+    """Return True when annotations are absent because the index predates them."""
+    return "no such table: annotations" in str(exc).lower()
+
+
+def gather_annotations(conn: sqlite3.Connection, sym: dict | None = None, file_path: str | None = None):
     """Fetch active annotations for a symbol or file.
 
     Returns a list of annotation dicts (empty if none found).
@@ -464,8 +521,14 @@ def gather_annotations(conn, sym=None, file_path=None):
             f"SELECT * FROM annotations WHERE {where} ORDER BY created_at DESC",
             params,
         ).fetchall()
-    except Exception:
-        # Table may not exist in older DBs
+    except sqlite3.OperationalError as _exc:
+        if not _is_old_index_without_annotations_table(_exc):
+            raise
+        # Expected absence: the annotations table may not exist on an
+        # older index.
+        from roam.observability import log_swallowed
+
+        log_swallowed("context_helpers:gather_annotations:annotations_query", _exc)
         return []
 
     return [
@@ -484,7 +547,7 @@ def gather_annotations(conn, sym=None, file_path=None):
 # ---------------------------------------------------------------------------
 
 
-def get_symbol_metrics(conn, sym_id):
+def get_symbol_metrics(conn: sqlite3.Connection, sym_id: int):
     """Fetch symbol_metrics row for a symbol, or None."""
     row = conn.execute("SELECT * FROM symbol_metrics WHERE symbol_id = ?", (sym_id,)).fetchone()
     if row is None:
@@ -500,7 +563,7 @@ def get_symbol_metrics(conn, sym_id):
     }
 
 
-def get_graph_metrics(conn, sym_id):
+def get_graph_metrics(conn: sqlite3.Connection, sym_id: int):
     """Fetch graph_metrics row for a symbol, or None."""
     row = conn.execute("SELECT * FROM graph_metrics WHERE symbol_id = ?", (sym_id,)).fetchone()
     if row is None:
@@ -523,7 +586,7 @@ def get_graph_metrics(conn, sym_id):
     return out
 
 
-def get_file_churn(conn, file_path):
+def get_file_churn(conn: sqlite3.Connection, file_path: str):
     """Fetch git churn stats for the file containing the symbol."""
     frow = conn.execute("SELECT id FROM files WHERE path = ?", (file_path,)).fetchone()
     if frow is None:
@@ -538,8 +601,13 @@ def get_file_churn(conn, file_path):
     }
 
 
-def get_coupling(conn, file_path, limit=10):
-    """Fetch temporal coupling partners for the symbol's file."""
+def get_coupling(conn: sqlite3.Connection, file_path: str, limit: int = 10):
+    """Fetch temporal coupling partners for the symbol's file.
+
+    Bulk-fetches all partner ``commit_count`` values in one batched
+    ``IN (...)`` query so we never issue per-partner lookups inside the
+    loop (was N+1 — one query per partner).
+    """
     frow = conn.execute("SELECT id FROM files WHERE path = ?", (file_path,)).fetchone()
     if frow is None:
         return []
@@ -562,10 +630,20 @@ def get_coupling(conn, file_path, limit=10):
         (fid, fid, fid, fid, limit),
     ).fetchall()
 
+    if not partners:
+        return []
+
+    partner_fids = [p["partner_fid"] for p in partners]
+    pstats_rows = batched_in(
+        conn,
+        "SELECT file_id, commit_count FROM file_stats WHERE file_id IN ({ph})",
+        partner_fids,
+    )
+    pcommits_by_fid = {r["file_id"]: (r["commit_count"] or 1) for r in pstats_rows}
+
     results = []
     for p in partners:
-        pstats = conn.execute("SELECT commit_count FROM file_stats WHERE file_id = ?", (p["partner_fid"],)).fetchone()
-        partner_commits = (pstats["commit_count"] or 1) if pstats else 1
+        partner_commits = pcommits_by_fid.get(p["partner_fid"], 1)
         avg = (file_commits + partner_commits) / 2
         strength = round(p["cochange_count"] / avg, 2) if avg > 0 else 0
         results.append(
@@ -578,27 +656,57 @@ def get_coupling(conn, file_path, limit=10):
     return results
 
 
-def get_affected_tests_bfs(conn, sym_id, max_hops=8):
+def get_affected_tests_bfs(conn: sqlite3.Connection, sym_id: int, max_hops: int = 8):
     """BFS reverse-edge walk to find test symbols that transitively depend
-    on the target symbol."""
-    visited = {sym_id: (0, None)}
-    queue = deque([(sym_id, 0, None)])
+    on the target symbol.
+
+    Loads the reverse adjacency map once (single bulk query) and then
+    BFS-walks it in memory. The previous version issued one ``SELECT
+    source_id ... WHERE target_id = ?`` per pop — on a 17K-edge graph
+    that meant ~970 queries for a moderate-fan symbol.
+    """
+    # Load reverse adjacency + symbol names in one query. Pulling the
+    # name here saves a follow-up batched_in on caller_ids for the
+    # ``via`` chain (we still need a separate batched_in for kind/path).
+    rev_adj: dict[int, list[tuple[int, str]]] = {}
+    try:
+        for row in conn.execute(
+            "SELECT e.target_id, e.source_id, s.name FROM edges e JOIN symbols s ON e.source_id = s.id"
+        ).fetchall():
+            try:
+                tgt = row["target_id"]
+                src = row["source_id"]
+                name = row["name"]
+            except (KeyError, TypeError):
+                tgt, src, name = row[0], row[1], row[2]
+            rev_adj.setdefault(tgt, []).append((src, name))
+    except sqlite3.Error as _exc:
+        # A database-level failure (schema drift, missing table/column,
+        # locked DB) is the only thing this bulk load legitimately raises
+        # — row-shape errors are handled inside. Degrade gracefully to an
+        # empty adjacency (return no affected tests rather than
+        # re-introducing per-hop queries) and surface the cause so an
+        # empty result isn't mistaken for "no tests depend on this".
+        # Non-DB errors (a refactor typo, an API misuse) are real bugs and
+        # deliberately propagate instead of being silently swallowed.
+        from roam.observability import log_swallowed
+
+        log_swallowed("context_helpers:get_affected_tests_bfs:rev_adj_load", _exc)
+        rev_adj = {}
+
+    visited: dict[int, tuple[int, str | None]] = {sym_id: (0, None)}
+    queue: deque[tuple[int, int, str | None]] = deque([(sym_id, 0, None)])
 
     while queue:
         current_id, hops, via = queue.popleft()
         if hops >= max_hops:
             continue
-        callers = conn.execute(
-            "SELECT e.source_id, s.name FROM edges e JOIN symbols s ON e.source_id = s.id WHERE e.target_id = ?",
-            (current_id,),
-        ).fetchall()
-        for row in callers:
-            cid = row["source_id"]
+        for src, src_name in rev_adj.get(current_id, ()):
             new_hops = hops + 1
-            new_via = via if via else row["name"]
-            if cid not in visited or visited[cid][0] > new_hops:
-                visited[cid] = (new_hops, new_via)
-                queue.append((cid, new_hops, new_via))
+            new_via = via if via else src_name
+            if src not in visited or visited[src][0] > new_hops:
+                visited[src] = (new_hops, new_via)
+                queue.append((src, new_hops, new_via))
 
     caller_ids = [sid for sid in visited if sid != sym_id]
     if not caller_ids:
@@ -642,18 +750,40 @@ def get_affected_tests_bfs(conn, sym_id, max_hops=8):
     return tests
 
 
-def get_blast_radius(conn, sym_id):
-    """Compute downstream dependents count via BFS on reverse edges."""
+def get_blast_radius(conn: sqlite3.Connection, sym_id: int):
+    """Compute downstream dependents count via BFS on reverse edges.
+
+    Loads the reverse adjacency map in a single bulk query and walks it
+    in memory. The previous version issued one ``SELECT source_id
+    ... WHERE target_id = ?`` per pop — on a 17K-edge graph that meant
+    ~970 queries for a moderate-fan symbol.
+    """
+    rev_adj: dict[int, list[int]] = {}
+    try:
+        for row in conn.execute("SELECT source_id, target_id FROM edges").fetchall():
+            try:
+                src = row["source_id"]
+                tgt = row["target_id"]
+            except (KeyError, TypeError):
+                src, tgt = row[0], row[1]
+            rev_adj.setdefault(tgt, []).append(src)
+    except sqlite3.Error as _exc:
+        # Bulk edge load failed -> empty adjacency -> blast radius of 0.
+        # Surface the cause so a DB fault isn't mistaken for "no
+        # downstream dependents". Any non-DB failure is allowed to propagate.
+        from roam.observability import log_swallowed
+
+        log_swallowed("context_helpers:get_blast_radius:rev_adj_load", _exc)
+        rev_adj = {}
+
     visited = {sym_id}
-    queue = deque([sym_id])
+    queue: deque[int] = deque([sym_id])
     while queue:
         current = queue.popleft()
-        callers = conn.execute("SELECT source_id FROM edges WHERE target_id = ?", (current,)).fetchall()
-        for row in callers:
-            cid = row["source_id"]
-            if cid not in visited:
-                visited.add(cid)
-                queue.append(cid)
+        for src in rev_adj.get(current, ()):
+            if src not in visited:
+                visited.add(src)
+                queue.append(src)
 
     if len(visited) <= 1:
         return {"dependent_symbols": 0, "dependent_files": 0}
@@ -671,7 +801,7 @@ def get_blast_radius(conn, sym_id):
     }
 
 
-def get_cluster_info(conn, sym_id):
+def get_cluster_info(conn: sqlite3.Connection, sym_id: int):
     """Fetch cluster membership for a symbol."""
     row = conn.execute(
         "SELECT cluster_id, cluster_label FROM clusters WHERE symbol_id = ?",
@@ -697,7 +827,7 @@ def get_cluster_info(conn, sym_id):
     }
 
 
-def get_similar_symbols(conn, sym, limit=10):
+def get_similar_symbols(conn: sqlite3.Connection, sym: dict, limit: int = 10):
     """Find symbols of the same kind in the same parent module."""
     file_path = sym["file_path"].replace("\\", "/")
     dir_path = file_path.rsplit("/", 1)[0] if "/" in file_path else ""
@@ -727,7 +857,7 @@ def get_similar_symbols(conn, sym, limit=10):
     ]
 
 
-def get_entry_points_reaching(conn, sym_id, limit=5):
+def get_entry_points_reaching(conn: sqlite3.Connection, sym_id: int, limit: int = 5):
     """Find entry points (in_degree=0) that can reach this symbol via
     forward BFS."""
     entry_rows = conn.execute(
@@ -776,7 +906,7 @@ def get_entry_points_reaching(conn, sym_id, limit=5):
     return results
 
 
-def get_file_context(conn, file_id, sym_id):
+def get_file_context(conn: sqlite3.Connection, file_id: int, sym_id: int):
     """Get all exported symbols in the same file."""
     rows = conn.execute(
         "SELECT name, kind, line_start, signature, docstring "
@@ -793,72 +923,6 @@ def get_file_context(conn, file_id, sym_id):
         }
         for r in rows
     ]
-
-
-# ---------------------------------------------------------------------------
-# Task-mode: gather extra context based on task intent
-# ---------------------------------------------------------------------------
-
-
-def gather_task_extras(conn, sym, ctx_data, task):
-    """Gather task-specific extra context data.
-
-    Returns a dict of extra sections keyed by section name.  Keys
-    prefixed with ``_`` are rendering hints (e.g. ``_hide_callees``).
-    """
-    sym_id = sym["id"]
-    file_path = sym["file_path"]
-    extras = {}
-
-    # Annotations are included for all task modes
-    anns = gather_annotations(conn, sym=sym)
-    if anns:
-        extras["annotations"] = anns
-
-    if task == "refactor":
-        extras["complexity"] = get_symbol_metrics(conn, sym_id)
-        extras["graph_centrality"] = get_graph_metrics(conn, sym_id)
-        extras["coupling"] = get_coupling(conn, file_path, limit=10)
-        extras["_hide_callees"] = True
-
-    elif task == "debug":
-        extras["complexity"] = get_symbol_metrics(conn, sym_id)
-        extras["affected_tests"] = get_affected_tests_bfs(conn, sym_id)
-
-    elif task == "extend":
-        extras["similar_symbols"] = get_similar_symbols(conn, sym, limit=10)
-        extras["entry_points_reaching"] = get_entry_points_reaching(
-            conn,
-            sym_id,
-            limit=5,
-        )
-        extras["graph_centrality"] = get_graph_metrics(conn, sym_id)
-
-    elif task == "review":
-        extras["complexity"] = get_symbol_metrics(conn, sym_id)
-        extras["git_churn"] = get_file_churn(conn, file_path)
-        extras["affected_tests"] = get_affected_tests_bfs(conn, sym_id)
-        extras["coupling"] = get_coupling(conn, file_path, limit=10)
-        extras["blast_radius"] = get_blast_radius(conn, sym_id)
-        extras["graph_centrality"] = get_graph_metrics(conn, sym_id)
-
-    elif task == "understand":
-        # sqlite3.Row lacks .get() — use try/except for optional fields
-        try:
-            extras["docstring"] = sym["docstring"] or None
-        except (KeyError, IndexError):
-            extras["docstring"] = None
-        extras["cluster"] = get_cluster_info(conn, sym_id)
-        extras["graph_centrality"] = get_graph_metrics(conn, sym_id)
-        try:
-            fid = sym["file_id"]
-        except (KeyError, IndexError):
-            fid = conn.execute("SELECT file_id FROM symbols WHERE id = ?", (sym_id,)).fetchone()[0]
-        extras["file_context"] = get_file_context(conn, fid, sym_id)
-        extras["_limit_callers"] = 5
-        extras["_limit_callees"] = 5
-
-    return extras
 
 
 # ---------------------------------------------------------------------------
@@ -1049,6 +1113,48 @@ def gather_symbol_context(conn, sym, task=None, session_hint="", recent_symbols=
 # ---------------------------------------------------------------------------
 
 
+def _collect_file_signals_for_batch_relevance(contexts):
+    """Collect file reasons and edge hits used to compute batch relevance."""
+    file_reasons = {}
+    file_edges_to_query: defaultdict[str, int] = defaultdict(int)
+    for ctx_data in contexts:
+        for f in ctx_data["files_to_read"]:
+            path = f["path"]
+            file_reasons.setdefault(path, set()).add(f["reason"])
+            if f["reason"] in ("caller", "callee"):
+                file_edges_to_query[path] += 1
+    return file_reasons, file_edges_to_query
+
+
+def _load_edge_totals_for_batch_relevance(conn, paths):
+    """Load per-file edge denominators needed by batch relevance scoring."""
+    path_list = sorted({p for p in paths if p})
+    if not path_list:
+        return {}
+
+    rows = batched_in(
+        conn,
+        "SELECT f.path AS path, COUNT(e.id) AS total_edges "
+        "FROM files f "
+        "LEFT JOIN symbols s ON s.file_id = f.id "
+        "LEFT JOIN edges e ON e.source_id = s.id "
+        "WHERE f.path IN ({ph}) "
+        "GROUP BY f.id, f.path",
+        path_list,
+    )
+
+    totals = {}
+    for row in rows:
+        try:
+            path = row["path"]
+            total_edges = row["total_edges"]
+        except (KeyError, TypeError):
+            path = row[0]
+            total_edges = row[1]
+        totals[path] = max(int(total_edges or 0), 1)
+    return totals
+
+
 def batch_context(conn, contexts, task=None, session_hint="", recent_symbols=(), use_propagation=True):
     """Compute batch-mode context for multiple symbols.
 
@@ -1080,25 +1186,9 @@ def batch_context(conn, contexts, task=None, session_hint="", recent_symbols=(),
     shared_callers = _resolve_ids(shared_caller_ids)
     shared_callees = _resolve_ids(shared_callee_ids)
 
-    file_reasons = {}
-    file_edges_to_query = {}
-    for ctx_data in contexts:
-        for f in ctx_data["files_to_read"]:
-            path = f["path"]
-            file_reasons.setdefault(path, set()).add(f["reason"])
-            if f["reason"] in ("caller", "callee"):
-                file_edges_to_query[path] = file_edges_to_query.get(path, 0) + 1
-
-    file_total_edges = {}
+    file_reasons, file_edges_to_query = _collect_file_signals_for_batch_relevance(contexts)
     all_paths = list(file_reasons.keys())
-    for path in all_paths:
-        frow = conn.execute("SELECT id FROM files WHERE path = ?", (path,)).fetchone()
-        if frow:
-            total = conn.execute(
-                "SELECT COUNT(*) FROM edges e JOIN symbols s ON e.source_id = s.id WHERE s.file_id = ?",
-                (frow["id"],),
-            ).fetchone()[0]
-            file_total_edges[path] = max(total, 1)
+    file_total_edges = _load_edge_totals_for_batch_relevance(conn, all_paths)
 
     scored_files = []
     for path in all_paths:
@@ -1135,3 +1225,316 @@ def batch_context(conn, contexts, task=None, session_hint="", recent_symbols=(),
         propagation_scores=batch_prop_scores,
     )
     return shared_callers, shared_callees, scored_files
+
+
+def summarize_tests(test_hits: list[dict], cap: int) -> tuple[list[dict], int, int]:
+    """Collapse per-symbol test hits to file-level coverage hints.
+
+    Each ``test_hits`` entry is a dict with ``file``, ``kind``
+    (``"DIRECT"`` or otherwise), ``hops``, and optional ``via``. Returns
+    ``(rows[:cap], direct_files, total_files)`` where ``rows`` is sorted
+    by (direct-first, hops asc, file asc) and each row drops the
+    internal ``_priority`` sort key.
+
+    Hoisted from ``cmd_guard`` + ``cmd_plan_refactor`` (W856 detector
+    flagged sim=0.947 between the two copies).
+    """
+    by_file: dict[str, dict] = {}
+
+    for hit in test_hits:
+        path = hit["file"]
+        kind = hit["kind"]
+        hops = int(hit["hops"])
+        priority = (0 if kind == "DIRECT" else 1, hops)
+
+        existing = by_file.get(path)
+        if existing is None or priority < existing["_priority"]:
+            by_file[path] = {
+                "file": path,
+                "kind": kind,
+                "hops": hops,
+                "via": hit.get("via"),
+                "_priority": priority,
+            }
+
+    rows = sorted(
+        by_file.values(),
+        key=lambda r: (0 if r["kind"] == "DIRECT" else 1, r["hops"], r["file"]),
+    )
+    for r in rows:
+        r.pop("_priority", None)
+
+    direct_files = sum(1 for r in rows if r["kind"] == "DIRECT")
+    return rows[:cap], direct_files, len(rows)
+
+
+# ---------------------------------------------------------------------------
+# Pre-edit uncertainty bundle (single-symbol composer)
+# ---------------------------------------------------------------------------
+
+
+def _count_distinct_paths(rows, key):
+    paths = set()
+    for row in rows:
+        try:
+            path = row[key]
+        except (KeyError, IndexError, TypeError):
+            continue
+        if path:
+            paths.add(str(path).replace("\\", "/"))
+    return len(paths)
+
+
+def gather_task_bundle(
+    conn,
+    sym,
+    task=None,
+    session_hint="",
+    recent_symbols=(),
+    use_propagation=True,
+    *,
+    test_cap=10,
+    coupling_limit=8,
+):
+    """Compose a single-symbol pre-edit uncertainty bundle into one JSON-first dict.
+
+    Reduces recurrent pre-edit navigation into a single read-only envelope by
+    composing the per-symbol helpers already defined in this module:
+
+    * ``gather_symbol_context`` -> ranked ``files_to_read`` plus caller/callee
+      file counts (the existing context helpers).
+    * ``get_affected_tests_bfs`` + ``summarize_tests`` -> file-level test
+      coverage (direct vs transitive) for the symbols an edit would break.
+    * ``get_file_churn`` + ``get_coupling`` -> recent churn on the owning file
+      and its temporal co-change partners.
+    * ``get_blast_radius`` -> downstream dependent symbols/files.
+    * ``gather_annotations`` -> human ``policy_hints`` (caveats attached to the
+      symbol, e.g. deprecated / owns-transaction).
+
+    Read-only: issues no writes and adds no DB queries beyond what those
+    helpers already run (no index-schema change). Each section is best-effort
+    and degrades to a neutral default with an explicit ``degraded_sections``
+    marker so the bundle always emits a non-empty envelope even when an
+    optional table is absent or a helper fails. Returns a plain dict of
+    JSON-serializable scalars/lists/dicts (no ``sqlite3.Row`` leakage) ready to
+    hand to ``json_envelope(...)``.
+    """
+    sym_id = sym["id"]
+    file_path = sym["file_path"]
+    degraded_sections = []
+
+    try:
+        qualified_name = sym["qualified_name"] or sym["name"]
+    except (KeyError, IndexError):
+        qualified_name = sym["name"]
+
+    # --- context (existing context helpers) ---
+    try:
+        ctx = gather_symbol_context(
+            conn,
+            sym,
+            task=task,
+            session_hint=session_hint,
+            recent_symbols=recent_symbols,
+            use_propagation=use_propagation,
+        )
+        context = {
+            "files_to_read": ctx["files_to_read"],
+            "caller_symbols": len(ctx["non_test_callers"]),
+            "caller_files": _count_distinct_paths(ctx["non_test_callers"], "file_path"),
+            "callee_symbols": len(ctx["callees"]),
+            "callee_files": _count_distinct_paths(ctx["callees"], "file_path"),
+            "sibling_symbols": len(ctx["siblings"]),
+            "skipped_callers": ctx["skipped_callers"],
+            "skipped_callees": ctx["skipped_callees"],
+        }
+    except Exception as _exc:  # noqa: BLE001 -- best-effort; degrade to empty
+        from roam.observability import log_swallowed
+
+        log_swallowed("context_helpers:gather_task_bundle:context", _exc)
+        degraded_sections.append("context")
+        context = {
+            "files_to_read": [],
+            "caller_symbols": 0,
+            "caller_files": 0,
+            "callee_symbols": 0,
+            "callee_files": 0,
+            "sibling_symbols": 0,
+            "skipped_callers": 0,
+            "skipped_callees": 0,
+        }
+
+    # --- affected tests (file-level collapse) ---
+    try:
+        raw_tests = get_affected_tests_bfs(conn, sym_id)
+        test_rows, direct_files, total_files = summarize_tests(raw_tests, cap=test_cap)
+        affected_tests = {
+            "rows": test_rows,
+            "direct_files": direct_files,
+            "total_files": total_files,
+        }
+    except Exception as _exc:  # noqa: BLE001 -- best-effort; degrade to empty
+        from roam.observability import log_swallowed
+
+        log_swallowed("context_helpers:gather_task_bundle:affected_tests", _exc)
+        degraded_sections.append("affected_tests")
+        affected_tests = {"rows": [], "direct_files": 0, "total_files": 0}
+
+    # --- recent churn ---
+    try:
+        git_churn = get_file_churn(conn, file_path)
+    except Exception as _exc:  # noqa: BLE001 -- best-effort; degrade to None
+        from roam.observability import log_swallowed
+
+        log_swallowed("context_helpers:gather_task_bundle:git_churn", _exc)
+        degraded_sections.append("git_churn")
+        git_churn = None
+
+    try:
+        coupling = get_coupling(conn, file_path, limit=coupling_limit)
+    except Exception as _exc:  # noqa: BLE001 -- best-effort; degrade to empty
+        from roam.observability import log_swallowed
+
+        log_swallowed("context_helpers:gather_task_bundle:coupling", _exc)
+        degraded_sections.append("coupling")
+        coupling = []
+
+    # --- blast radius (downstream dependents) ---
+    try:
+        blast_radius = get_blast_radius(conn, sym_id)
+    except Exception as _exc:  # noqa: BLE001 -- best-effort; degrade to None
+        from roam.observability import log_swallowed
+
+        log_swallowed("context_helpers:gather_task_bundle:blast_radius", _exc)
+        degraded_sections.append("blast_radius")
+        blast_radius = None
+
+    # --- policy hints (human annotations on the symbol) ---
+    try:
+        policy_hints = gather_annotations(conn, sym=sym)
+    except Exception as _exc:  # noqa: BLE001 -- best-effort; degrade to empty
+        from roam.observability import log_swallowed
+
+        log_swallowed("context_helpers:gather_task_bundle:policy_hints", _exc)
+        degraded_sections.append("policy_hints")
+        policy_hints = []
+
+    return {
+        "task": _normalize_task(task) or None,
+        "symbol": {
+            "id": sym_id,
+            "name": sym["name"],
+            "kind": sym["kind"],
+            "qualified_name": qualified_name,
+            "file_path": file_path,
+            "line_start": sym["line_start"],
+            "line_end": sym["line_end"] or sym["line_start"],
+        },
+        "context": context,
+        "affected_tests": affected_tests,
+        "git_churn": git_churn,
+        "coupling": coupling,
+        "blast_radius": blast_radius,
+        "policy_hints": policy_hints,
+        "degraded_sections": degraded_sections,
+    }
+
+
+def _task_bundle_summary(bundle):
+    symbol = bundle["symbol"]
+    context = bundle["context"]
+    affected_tests = bundle["affected_tests"]
+    blast_radius = bundle.get("blast_radius") or {}
+    git_churn = bundle.get("git_churn") or {}
+    policy_hints = bundle.get("policy_hints") or []
+    degraded_sections = bundle.get("degraded_sections") or []
+
+    symbol_name = symbol["qualified_name"] or symbol["name"]
+    files_to_read = len(context.get("files_to_read") or [])
+    affected_test_files = affected_tests.get("total_files", 0)
+    dependent_symbols = blast_radius.get("dependent_symbols", 0)
+    verdict = (
+        f"{symbol_name}: {files_to_read} files, {affected_test_files} test files, {dependent_symbols} dependent symbols"
+    )
+
+    summary = {
+        "verdict": verdict,
+        "partial_success": bool(degraded_sections),
+        "task": bundle.get("task"),
+        "symbol": symbol_name,
+        "files_to_read": files_to_read,
+        "caller_files": context.get("caller_files", 0),
+        "caller_symbols": context.get("caller_symbols", 0),
+        "caller_metric_definition": CALLER_METRIC_RAW,
+        "caller_file_metric_definition": "distinct file_path values among non-test caller edge rows.",
+        "callee_files": context.get("callee_files", 0),
+        "callee_symbols": context.get("callee_symbols", 0),
+        "affected_test_files": affected_test_files,
+        "direct_test_files": affected_tests.get("direct_files", 0),
+        "dependent_symbols": dependent_symbols,
+        "dependent_files": blast_radius.get("dependent_files", 0),
+        "coupling_partners": len(bundle.get("coupling") or []),
+        "policy_hints": len(policy_hints),
+    }
+    if git_churn:
+        summary["churn_commits"] = git_churn.get("commit_count", 0)
+        summary["churn_total"] = git_churn.get("total_churn", 0)
+    if degraded_sections:
+        summary["degraded_sections"] = degraded_sections
+    return summary
+
+
+def _task_bundle_agent_contract(summary):
+    symbol_name = summary["symbol"]
+    facts = [
+        f"{symbol_name} task bundle ranks {summary['files_to_read']} files",
+        f"{summary['affected_test_files']} affected test files",
+        f"{summary['dependent_symbols']} dependent symbols",
+    ]
+    if summary.get("churn_commits") is not None:
+        facts.append(f"{summary['churn_commits']} churn commits")
+    if summary.get("policy_hints"):
+        facts.append(f"{summary['policy_hints']} policy annotations")
+    if summary.get("degraded_sections"):
+        facts.append(f"{len(summary['degraded_sections'])} degraded warnings")
+
+    return {
+        "facts": facts,
+        "next_commands": [
+            f"roam context {symbol_name}",
+            f"roam preflight {symbol_name}",
+        ],
+    }
+
+
+def build_task_bundle_envelope(
+    conn,
+    sym,
+    task=None,
+    session_hint="",
+    recent_symbols=(),
+    use_propagation=True,
+    *,
+    test_cap=10,
+    coupling_limit=8,
+    budget=0,
+):
+    """Return a JSON-first task-bundle envelope for future CLI/MCP wiring."""
+    bundle = gather_task_bundle(
+        conn,
+        sym,
+        task=task,
+        session_hint=session_hint,
+        recent_symbols=recent_symbols,
+        use_propagation=use_propagation,
+        test_cap=test_cap,
+        coupling_limit=coupling_limit,
+    )
+    summary = _task_bundle_summary(bundle)
+    return json_envelope(
+        "task-bundle",
+        summary=summary,
+        budget=budget,
+        agent_contract=_task_bundle_agent_contract(summary),
+        **bundle,
+    )

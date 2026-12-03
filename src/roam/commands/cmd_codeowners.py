@@ -1,192 +1,29 @@
-"""Analyze CODEOWNERS coverage, ownership distribution, and unowned files."""
+"""Analyze CODEOWNERS coverage, ownership distribution, and unowned files.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because codeowners outputs are per-file owner attribution
+metadata (advisory, not violations) — not per-code-location
+violations. See action.yml _SUPPORTED_SARIF allowlist +
+W1175-RESEARCH propagation plan + W1197-audit memo.
+"""
 
 from __future__ import annotations
 
-import fnmatch
-import re
 from collections import defaultdict
-from pathlib import Path, PurePosixPath
 
 import click
 
+from roam.capability import roam_capability
+from roam.commands.codeowners_helpers import (  # noqa: F401 — re-exported for backward compat
+    _CODEOWNERS_LOCATIONS,
+    _codeowners_match,
+    find_codeowners,
+    parse_codeowners,
+    resolve_owners,
+)
 from roam.commands.resolve import ensure_index
 from roam.db.connection import find_project_root, open_db
 from roam.output.formatter import format_table, json_envelope, to_json
-
-# ---------------------------------------------------------------------------
-# CODEOWNERS locations (checked in order)
-# ---------------------------------------------------------------------------
-
-_CODEOWNERS_LOCATIONS = [
-    "CODEOWNERS",
-    ".github/CODEOWNERS",
-    "docs/CODEOWNERS",
-    ".gitlab/CODEOWNERS",
-]
-
-
-# ---------------------------------------------------------------------------
-# Parser
-# ---------------------------------------------------------------------------
-
-
-def find_codeowners(project_root: Path) -> Path | None:
-    """Find the CODEOWNERS file in standard locations.
-
-    Returns the first matching path, or None if no file exists.
-    """
-    for loc in _CODEOWNERS_LOCATIONS:
-        candidate = project_root / loc
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def parse_codeowners(codeowners_path: str | Path) -> list[tuple[str, list[str]]]:
-    """Parse a CODEOWNERS file into (pattern, owners) tuples.
-
-    Format:
-    - Lines starting with # are comments
-    - Empty lines are ignored
-    - Pattern followed by one or more owners: ``*.py @backend-team @alice``
-    - Later rules override earlier ones (last match wins)
-    """
-    path = Path(codeowners_path)
-    if not path.is_file():
-        return []
-
-    rules: list[tuple[str, list[str]]] = []
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-
-    for line in text.splitlines():
-        line = line.strip()
-        # Skip comments and empty lines
-        if not line or line.startswith("#"):
-            continue
-        # Inline comments (# after whitespace)
-        if " #" in line:
-            line = line[: line.index(" #")].strip()
-        parts = line.split()
-        if len(parts) < 2:
-            # Pattern with no owner = explicitly unowned (clears ownership)
-            rules.append((parts[0], []))
-            continue
-        pattern = parts[0]
-        owners = parts[1:]
-        rules.append((pattern, owners))
-
-    return rules
-
-
-# ---------------------------------------------------------------------------
-# Pattern matching (gitignore-style)
-# ---------------------------------------------------------------------------
-
-
-def _codeowners_match(pattern: str, filepath: str) -> bool:
-    """Match a CODEOWNERS pattern against a file path.
-
-    CODEOWNERS uses gitignore-style patterns:
-    - ``*`` matches anything except ``/``
-    - ``**`` matches anything including ``/``
-    - Leading ``/`` means anchored to repo root
-    - Trailing ``/`` means directory match (any file under that dir)
-    - No leading ``/`` means match the basename or partial path
-    """
-    # Normalize path separators
-    filepath = filepath.replace("\\", "/")
-
-    # Directory pattern: trailing / matches everything under that dir
-    if pattern.endswith("/"):
-        dir_pattern = pattern.rstrip("/")
-        # Anchored directory
-        if dir_pattern.startswith("/"):
-            dir_pattern = dir_pattern[1:]
-            return filepath.startswith(dir_pattern + "/") or filepath == dir_pattern
-        # Unanchored directory
-        return filepath.startswith(dir_pattern + "/") or ("/" + dir_pattern + "/") in ("/" + filepath)
-
-    # Anchored pattern (starts with /)
-    anchored = pattern.startswith("/")
-    if anchored:
-        pattern = pattern[1:]
-
-    # Handle ** patterns
-    if "**" in pattern:
-        return _match_doublestar(pattern, filepath, anchored)
-
-    if anchored:
-        # Match from root
-        return fnmatch.fnmatch(filepath, pattern)
-
-    # Unanchored: if pattern contains /, match against full path
-    if "/" in pattern:
-        return fnmatch.fnmatch(filepath, pattern)
-
-    # No slash in pattern: match against the basename
-    basename = PurePosixPath(filepath).name
-    return fnmatch.fnmatch(basename, pattern)
-
-
-def _match_doublestar(pattern: str, filepath: str, anchored: bool) -> bool:
-    """Handle ** glob patterns.
-
-    ``**`` matches zero or more path segments (directories).
-    When ``**`` is surrounded by ``/`` (e.g. ``src/**/foo``), it can
-    match zero segments (``src/foo``) or many (``src/a/b/foo``).
-    """
-    # Strategy: convert the CODEOWNERS pattern to a regex.
-    # ** means "zero or more path segments" — we must absorb adjacent
-    # slashes so that a/**/b matches both a/b and a/x/y/b.
-    regex = ""
-    i = 0
-    plen = len(pattern)
-    while i < plen:
-        if pattern[i : i + 2] == "**":
-            # Absorb trailing slash after **: a/**/ -> a/ or a/x/y/
-            end = i + 2
-            if end < plen and pattern[end] == "/":
-                end += 1
-            # ** with absorbed trailing / becomes (.*/)? — zero or more
-            # path segments ending with /
-            regex += "(.*/)?"
-            i = end
-        elif pattern[i] == "*":
-            regex += "[^/]*"
-            i += 1
-        elif pattern[i] == "?":
-            regex += "[^/]"
-            i += 1
-        elif pattern[i] == ".":
-            regex += r"\."
-            i += 1
-        else:
-            regex += re.escape(pattern[i])
-            i += 1
-
-    if anchored:
-        regex = "^" + regex + "$"
-    else:
-        regex = "(^|.*/)" + regex + "$"
-
-    return bool(re.match(regex, filepath))
-
-
-def resolve_owners(rules: list[tuple[str, list[str]]], filepath: str) -> list[str]:
-    """Determine the owner(s) of a file by applying CODEOWNERS rules.
-
-    Last matching rule wins (standard CODEOWNERS semantics).
-    Returns an empty list if no rule matches.
-    """
-    owners: list[str] = []
-    for pattern, rule_owners in rules:
-        if _codeowners_match(pattern, filepath):
-            owners = rule_owners
-    return owners
-
 
 # ---------------------------------------------------------------------------
 # Analysis helpers
@@ -238,13 +75,33 @@ def _get_blame_top_contributor(conn, file_id: int) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="codeowners",
+    category="reports",
+    summary="Analyze CODEOWNERS coverage and ownership distribution",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("codeowners")
 @click.option("--unowned", is_flag=True, help="Show only unowned files")
 @click.option("--owner", default="", help="Filter by specific owner")
 @click.option("--limit", default=30, help="Max items to display")
 @click.pass_context
 def codeowners(ctx, unowned, owner, limit):
-    """Analyze CODEOWNERS coverage and ownership distribution."""
+    """Analyze CODEOWNERS coverage and ownership distribution.
+
+    Unlike ``drift`` (which measures time-decayed ownership divergence) and
+    ``suggest-reviewers`` (which recommends PR reviewers from commit history),
+    this command analyzes static CODEOWNERS coverage, ownership distribution,
+    and unowned files.
+    """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     budget = ctx.obj.get("budget", 0) if ctx.obj else 0
     ensure_index()
@@ -433,7 +290,13 @@ def codeowners(ctx, unowned, owner, limit):
                             (frow["id"],),
                         ).fetchone()
                         deps = dep_row["cnt"] if dep_row else 0
-                    owner_file_details.append({"path": fp, "pagerank": round(pr, 4), "dependents": deps})
+                    # W-dogfood (W336 sibling): 6-decimal rounding.
+                    # `pr` is MAX symbol-level PR for the file (see
+                    # line ~278). On 5K+ symbol graphs the symbol-PR
+                    # floor is ~1.4e-05, so 4-decimal rounding collapses
+                    # ~72% of nonzero values to 0.0. Matches cmd_search
+                    # / cmd_intent / cmd_hover precedent.
+                    owner_file_details.append({"path": fp, "pagerank": round(pr, 6), "dependents": deps})
 
                 click.echo(
                     to_json(
@@ -470,7 +333,10 @@ def codeowners(ctx, unowned, owner, limit):
                 items = [
                     {
                         "path": fo["path"],
-                        "pagerank": round(pagerank_map.get(fo["file_id"], 0), 4),
+                        # W-dogfood (W336 sibling): 6-decimal precision —
+                        # 4-decimal collapsed ~72% of nonzero PR values to
+                        # 0.0 on 5K+ symbol graphs.
+                        "pagerank": round(pagerank_map.get(fo["file_id"], 0), 6),
                         "dependents": dependents_map.get(fo["file_id"], 0),
                     }
                     for fo in unowned_ranked[:limit]
@@ -512,7 +378,10 @@ def codeowners(ctx, unowned, owner, limit):
             unowned_items = [
                 {
                     "path": fo["path"],
-                    "pagerank": round(pagerank_map.get(fo["file_id"], 0), 4),
+                    # W-dogfood (W336 sibling): 6-decimal precision —
+                    # 4-decimal collapsed ~72% of nonzero PR values to
+                    # 0.0 on 5K+ symbol graphs.
+                    "pagerank": round(pagerank_map.get(fo["file_id"], 0), 6),
                     "dependents": dependents_map.get(fo["file_id"], 0),
                 }
                 for fo in unowned_ranked[:limit]

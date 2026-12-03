@@ -1,20 +1,104 @@
-"""Link documentation to code -- find what docs describe what code."""
+"""Link documentation to code -- find what docs describe what code.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because intent outputs are invocation-scoped doc-to-code
+linkage rankings — not per-location violations. See action.yml
+_SUPPORTED_SARIF allowlist + W1175-RESEARCH Bucket B propagation plan
++ W1148 audit memo.
+"""
 
 from __future__ import annotations
 
 import os
 import re
+import sqlite3
 import subprocess
+import time
 
 import click
 
-from roam.commands.resolve import ensure_index
-from roam.db.connection import find_project_root, open_db
+from roam.capability import roam_capability
+from roam.index.file_roles import DOC_EXTENSIONS as _DOC_EXTENSIONS
+from roam.observability import log_swallowed
 from roam.output.formatter import abbrev_kind, json_envelope, to_json
 
-_DOC_EXTENSIONS = {".md", ".txt", ".rst", ".adoc"}
+# _DOC_EXTENSIONS re-exported from roam.index.file_roles (W37.5 consolidation —
+# was 1 of 3 divergent local copies before consolidation).
 _SKIP_DIRS = {"node_modules", ".roam", ".git", "__pycache__", "vendor", "dist", "build"}
 _MIN_NAME_LEN = 3  # skip very short names to avoid false positives
+# Performance guard: above this many DB symbols the scan universe is
+# sampled down to the top N by PageRank. Module-level so tests can pin
+# the bound and so the sampling disclosure cites one authoritative value.
+_MAX_SYMBOLS = 3000
+_NONTECHNICAL_DOC_NAMES = frozenset(
+    {"code_of_conduct", "license", "licence", "copying", "notice", "authors", "contributors"}
+)
+_COMMON_ENGLISH_SYMBOLS = frozenset(
+    {
+        "about",
+        "above",
+        "after",
+        "again",
+        "also",
+        "another",
+        "before",
+        "below",
+        "body",
+        "both",
+        "change",
+        "code",
+        "common",
+        "community",
+        "each",
+        "every",
+        "first",
+        "from",
+        "good",
+        "help",
+        "into",
+        "level",
+        "member",
+        "members",
+        "more",
+        "must",
+        "other",
+        "people",
+        "project",
+        "same",
+        "should",
+        "such",
+        "their",
+        "there",
+        "these",
+        "this",
+        "those",
+        "under",
+        "value",
+        "values",
+        "when",
+        "where",
+        "which",
+        "while",
+        "with",
+        "without",
+        "work",
+        "would",
+    }
+)
+
+
+def _is_nontechnical_doc(path: str) -> bool:
+    stem = os.path.basename(path).split(".", 1)[0].lower()
+    return stem in _NONTECHNICAL_DOC_NAMES
+
+
+def _load_runtime_dependencies():
+    """Load DB-backed helpers only when the command executes."""
+    from roam.commands.resolve import ensure_index as _ensure_index
+    from roam.db.connection import find_project_root as _find_project_root
+    from roam.db.connection import open_db as _open_db
+
+    return _ensure_index, _find_project_root, _open_db
 
 
 def _find_doc_files(root):
@@ -35,6 +119,8 @@ def _find_doc_files(root):
                 path = line.strip().replace("\\", "/")
                 if not path:
                     continue
+                if _is_nontechnical_doc(path):
+                    continue
                 if any(skip in path.split("/") for skip in _SKIP_DIRS):
                     continue
                 ext = os.path.splitext(path)[1].lower()
@@ -50,7 +136,8 @@ def _find_doc_files(root):
                 ext = os.path.splitext(f)[1].lower()
                 if ext in _DOC_EXTENSIONS:
                     rel = os.path.relpath(os.path.join(dirpath, f), str(root)).replace("\\", "/")
-                    doc_files.append(rel)
+                    if not _is_nontechnical_doc(rel):
+                        doc_files.append(rel)
     return sorted(doc_files)
 
 
@@ -58,8 +145,22 @@ def _scan_doc_for_symbols(root, doc_path, symbol_names):
     """Scan a doc file for references to known symbol names.
 
     Returns list of {symbol, line, snippet}.
+
+    Matching is done with ONE combined ``\\bNAME\\b`` alternation per line
+    (``set(pattern.findall(line))``) instead of one ``re.search`` per symbol
+    name per line. ``symbol_names`` is a set, so the per-line ``for name in
+    symbol_names: if name in hits`` loop yields the exact same refs in the
+    exact same (set-iteration) order as the old per-name search — it just
+    replaces the O(lines x symbols) regex hot loop (~66s on roam-code, ~225M
+    re.search calls) with one findall + cheap set lookups.
     """
     refs = []
+    if _is_nontechnical_doc(doc_path):
+        return refs
+    eligible = [n for n in symbol_names if len(n) >= _MIN_NAME_LEN and n.lower() not in _COMMON_ENGLISH_SYMBOLS]
+    if not eligible:
+        return refs
+    pattern = re.compile("|".join(r"\b" + re.escape(n) + r"\b" for n in eligible))
     full_path = os.path.join(str(root), doc_path)
     try:
         with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -68,11 +169,14 @@ def _scan_doc_for_symbols(root, doc_path, symbol_names):
         return refs
 
     for line_num, line_text in enumerate(lines, 1):
+        hits = set(pattern.findall(line_text))
+        if not hits:
+            continue
+        snippet = line_text.strip()[:100]
+        # ``hits`` only contains eligible (>= _MIN_NAME_LEN) names, so iterating
+        # symbol_names and testing membership reproduces the old loop exactly.
         for name in symbol_names:
-            if len(name) < _MIN_NAME_LEN:
-                continue
-            if re.search(r"\b" + re.escape(name) + r"\b", line_text):
-                snippet = line_text.strip()[:100]
+            if name in hits and name.lower() not in _COMMON_ENGLISH_SYMBOLS:
                 refs.append(
                     {
                         "symbol": name,
@@ -89,6 +193,8 @@ def _scan_doc_for_potential_symbols(root, doc_path):
     Returns set of potential names (for drift detection).
     """
     potential = set()
+    if _is_nontechnical_doc(doc_path):
+        return potential
     full_path = os.path.join(str(root), doc_path)
     try:
         with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -99,12 +205,26 @@ def _scan_doc_for_potential_symbols(root, doc_path):
     # Find identifiers in code blocks/backticks
     for match in re.finditer(r"`([a-zA-Z_]\w+)`", content):
         name = match.group(1)
-        if len(name) >= _MIN_NAME_LEN:
+        if len(name) >= _MIN_NAME_LEN and name.lower() not in _COMMON_ENGLISH_SYMBOLS:
             potential.add(name)
 
     return potential
 
 
+@roam_capability(
+    name="intent",
+    category="refactoring",
+    summary="Link documentation to code -- find what docs describe what code",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("intent")
 @click.option("--symbol", "symbol_name", default=None, help="Find docs mentioning this symbol")
 @click.option("--doc", "doc_path", default=None, help="Find code referenced by this doc")
@@ -115,20 +235,63 @@ def _scan_doc_for_potential_symbols(root, doc_path):
 def intent(ctx, symbol_name, doc_path, drift, undocumented, top_n):
     """Link documentation to code -- find what docs describe what code.
 
+    Unlike ``docs-coverage`` (which ranks symbols missing docstrings),
+    this command links documentation files to referenced symbols and
+    detects doc-code drift.
+
     Scans markdown/text documentation for references to known symbols
     and reports doc-to-code links, drift (dead references), and
     undocumented high-importance symbols.
+
+    \b
+    Examples:
+      roam intent
+      roam intent --symbol build_query
+      roam intent --doc docs/architecture.md
+      roam intent --drift --top 50
+      roam intent --undocumented
+
+    See also ``docs-coverage`` (PageRank-ranked missing-docstring
+    hotlist), ``doc-staleness`` (stale docstring content), and
+    ``stale-refs`` (dangling file references in markdown).
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
-    ensure_index()
-    root = find_project_root()
+    ensure_index_fn, find_project_root_fn, open_db_fn = _load_runtime_dependencies()
+    ensure_index_fn()
+    root = find_project_root_fn()
 
-    with open_db(readonly=True) as conn:
+    with open_db_fn(readonly=True) as conn:
         # Get all symbol names from DB (length >= _MIN_NAME_LEN)
         all_syms = conn.execute(
             "SELECT DISTINCT name FROM symbols WHERE length(name) >= ?", (_MIN_NAME_LEN,)
         ).fetchall()
         symbol_names = set(s["name"] for s in all_syms)
+
+        # Performance guard: if too many symbols, sample top N by PageRank.
+        # Cap-as-census (finding #37): the sample silently narrows the
+        # universe that decides "symbol does not exist in codebase", so the
+        # bound is recorded here and disclosed wherever that existence
+        # verdict is published (drift mode).
+        symbol_universe_full = len(symbol_names)
+        symbol_universe_sampled = False
+        if len(symbol_names) > _MAX_SYMBOLS:
+            try:
+                top_syms = conn.execute(
+                    "SELECT DISTINCT s.name FROM symbols s "
+                    "LEFT JOIN graph_metrics gm ON s.id = gm.symbol_id "
+                    "WHERE length(s.name) >= ? "
+                    "ORDER BY COALESCE(gm.pagerank, 0) DESC "
+                    "LIMIT ?",
+                    (_MIN_NAME_LEN, _MAX_SYMBOLS),
+                ).fetchall()
+                symbol_names = set(s["name"] for s in top_syms)
+                symbol_universe_sampled = True
+            except Exception as _exc:  # noqa: BLE001 — defensive
+                # fall through with full set if query fails
+                log_swallowed("cmd_intent:pagerank_sample", _exc)
+
+        _TIMEOUT_SECONDS = 30
+        _start_time = time.monotonic()
 
         # Find doc files
         doc_files = _find_doc_files(root)
@@ -264,22 +427,49 @@ def intent(ctx, symbol_name, doc_path, drift, undocumented, top_n):
                     if name not in symbol_names:
                         drift_refs.append({"doc": df, "symbol": name})
 
+            # Cap-as-census (finding #39): capture the pre-cap population
+            # BEFORE the --top display slice — drift_count is a population
+            # claim, not a display count.
+            total_drift_full = len(drift_refs)
             drift_refs = drift_refs[:top_n]
             n = len(drift_refs)
-            verdict = f"{n} drift reference{'s' if n != 1 else ''} found (symbols in docs that don't exist in codebase)"
+            drift_truncated = total_drift_full > n
+            verdict = (
+                f"{total_drift_full} drift reference{'s' if total_drift_full != 1 else ''} found "
+                f"(symbols in docs that don't exist in codebase)"
+            )
+            if symbol_universe_sampled:
+                # Finding #37: the existence verdict was decided against a
+                # PageRank sample, not the full symbol table — a "drift"
+                # row may exist outside the sampled universe.
+                verdict += (
+                    f" — existence checked against top {len(symbol_names)} of "
+                    f"{symbol_universe_full} symbols by PageRank"
+                )
 
             if json_mode:
+                summary = {
+                    "verdict": verdict,
+                    "doc_files": len(doc_files),
+                    "links": 0,
+                    "drift_count": total_drift_full,
+                    "undocumented_count": 0,
+                }
+                # Disclosure fields only when a bound actually binds so
+                # the un-truncated envelope stays byte-identical.
+                if drift_truncated:
+                    summary["drift_shown"] = n
+                    summary["truncated"] = True
+                    summary["limit"] = top_n
+                if symbol_universe_sampled:
+                    summary["symbol_universe"] = len(symbol_names)
+                    summary["symbol_universe_total"] = symbol_universe_full
+                    summary["symbol_universe_sampled"] = True
                 click.echo(
                     to_json(
                         json_envelope(
                             "intent",
-                            summary={
-                                "verdict": verdict,
-                                "doc_files": len(doc_files),
-                                "links": 0,
-                                "drift_count": n,
-                                "undocumented_count": 0,
-                            },
+                            summary=summary,
                             links=[],
                             by_doc={},
                             drift=drift_refs,
@@ -290,7 +480,7 @@ def intent(ctx, symbol_name, doc_path, drift, undocumented, top_n):
                 return
 
             click.echo(f"VERDICT: {verdict}")
-            if not drift_refs:
+            if total_drift_full == 0:
                 click.echo("  No drift detected -- all backtick identifiers in docs exist in codebase.")
                 return
             click.echo()
@@ -301,6 +491,8 @@ def intent(ctx, symbol_name, doc_path, drift, undocumented, top_n):
                 by_doc.setdefault(dr["doc"], []).append(dr["symbol"])
             for doc_f, syms in sorted(by_doc.items()):
                 click.echo(f"  {doc_f} references: {', '.join(syms)}")
+            if drift_truncated:
+                click.echo(f"  (+{total_drift_full - n} more -- pass --top larger to see all)")
             return
 
         # ------------------------------------------------------------------
@@ -310,24 +502,26 @@ def intent(ctx, symbol_name, doc_path, drift, undocumented, top_n):
             # Collect all documented symbol names across all docs
             documented = set()
             for df in doc_files:
+                if time.monotonic() - _start_time > _TIMEOUT_SECONDS:
+                    break
                 refs = _scan_doc_for_symbols(root, df, symbol_names)
                 documented.update(r["symbol"] for r in refs)
 
             # Find high-pagerank symbols NOT documented
-            # symbol_metrics may not always exist; guard with LEFT JOIN
+            # graph_metrics may not always exist; guard with try/except
             try:
                 high_pr = conn.execute(
-                    """SELECT s.name, s.kind, f.path as file_path, sm.pagerank
+                    """SELECT s.name, s.kind, f.path as file_path, gm.pagerank
                        FROM symbols s
                        JOIN files f ON s.file_id = f.id
-                       JOIN symbol_metrics sm ON sm.symbol_id = s.id
+                       JOIN graph_metrics gm ON gm.symbol_id = s.id
                        WHERE s.name NOT LIKE '\\_%' ESCAPE '\\'
                        AND s.kind IN ('function', 'method', 'class')
-                       ORDER BY sm.pagerank DESC
+                       ORDER BY gm.pagerank DESC
                        LIMIT ?""",
                     (top_n * 3,),
                 ).fetchall()
-            except Exception:
+            except sqlite3.OperationalError:
                 high_pr = []
 
             undoc_list = [
@@ -380,7 +574,11 @@ def intent(ctx, symbol_name, doc_path, drift, undocumented, top_n):
         # Default: all doc-to-code links
         # ------------------------------------------------------------------
         all_links = []
+        _timed_out = False
         for df in doc_files:
+            if time.monotonic() - _start_time > _TIMEOUT_SECONDS:
+                _timed_out = True
+                break
             refs = _scan_doc_for_symbols(root, df, symbol_names)
             for ref in refs:
                 ref["doc"] = df
@@ -389,6 +587,9 @@ def intent(ctx, symbol_name, doc_path, drift, undocumented, top_n):
         # Count drift references (backtick identifiers not in symbol set)
         drift_count = 0
         for df in doc_files:
+            if time.monotonic() - _start_time > _TIMEOUT_SECONDS:
+                _timed_out = True
+                break
             potential = _scan_doc_for_potential_symbols(root, df)
             drift_count += sum(1 for name in potential if name not in symbol_names)
 
@@ -408,6 +609,8 @@ def intent(ctx, symbol_name, doc_path, drift, undocumented, top_n):
             f"{total_links} doc-code link{'s' if total_links != 1 else ''} "
             f"across {n_docs} doc{'s' if n_docs != 1 else ''}"
         )
+        if _timed_out:
+            verdict += " (partial -- timed out after 30s)"
         if drift_count:
             verdict += f", {drift_count} drift{'s' if drift_count != 1 else ''}"
 

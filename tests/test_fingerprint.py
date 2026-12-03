@@ -117,6 +117,96 @@ class TestComputeFingerprint:
 
 
 # ---------------------------------------------------------------------------
+# Unit tests: _fast_cluster_quality (perf optimisation, output-identity guard)
+# ---------------------------------------------------------------------------
+
+
+class TestFastClusterQuality:
+    """`_fast_cluster_quality` is the single-pass conductance/modularity
+    helper that replaced the O(clusters * edges) `clusters.cluster_quality`
+    call inside `compute_fingerprint`. It MUST stay byte-identical to the
+    canonical helper — the fingerprint payload (per-cluster conductance +
+    pattern classification + modularity) feeds the topology signature and
+    the cross-repo comparison verdict, so any drift would silently corrupt
+    the fingerprint hash.
+    """
+
+    def test_fast_cluster_quality_matches_canonical(self, fp_project, monkeypatch):
+        """`_fast_cluster_quality` output is identical to `cluster_quality`."""
+        monkeypatch.chdir(fp_project)
+        from roam.db.connection import open_db
+        from roam.graph.builder import build_symbol_graph
+        from roam.graph.clusters import cluster_quality, detect_clusters
+        from roam.graph.fingerprint import _fast_cluster_quality
+
+        with open_db(readonly=True) as conn:
+            G = build_symbol_graph(conn)
+            cluster_map = detect_clusters(G)
+            fast = _fast_cluster_quality(G, cluster_map)
+            canonical = cluster_quality(G, cluster_map)
+
+        # Modularity, mean conductance, and every per-cluster conductance
+        # value must match exactly (same rounding, same formula).
+        assert fast["modularity"] == canonical["modularity"]
+        assert fast["mean_conductance"] == canonical["mean_conductance"]
+        assert set(fast["per_cluster"].keys()) == set(canonical["per_cluster"].keys())
+        for cid, conductance in canonical["per_cluster"].items():
+            assert fast["per_cluster"][cid] == conductance, (
+                f"per-cluster conductance drift for cluster {cid}: "
+                f"fast={fast['per_cluster'][cid]} canonical={conductance}"
+            )
+
+    def test_fast_cluster_quality_empty_graph(self):
+        """Empty graph / empty cluster map returns the zero-floor dict."""
+        import networkx as nx
+
+        from roam.graph.fingerprint import _fast_cluster_quality
+
+        empty = _fast_cluster_quality(nx.DiGraph(), {})
+        assert empty == {"modularity": 0.0, "per_cluster": {}, "mean_conductance": 0.0}
+
+    def test_fast_cluster_quality_handles_unmapped_nodes(self):
+        """A node absent from the cluster map never corrupts conductance.
+
+        The single-pass identity (vol(S_bar) = 2*|E| - vol(S)) must hold
+        even when an edge endpoint maps to no cluster — that endpoint is
+        counted toward vol(S_bar) for every cluster, matching the
+        canonical helper's `u in members` test being False everywhere.
+        """
+        import networkx as nx
+
+        from roam.graph.clusters import cluster_quality
+        from roam.graph.fingerprint import _fast_cluster_quality
+
+        G = nx.DiGraph()
+        G.add_edges_from([(1, 2), (2, 3), (3, 1), (3, 4), (4, 5), (5, 4)])
+        # Node 4, 5 form a cluster; nodes 1-3 a cluster; deliberately leave
+        # one node out of the map to exercise the .get() -> None path.
+        cluster_map = {1: 0, 2: 0, 3: 0, 4: 1}  # node 5 unmapped
+        fast = _fast_cluster_quality(G, cluster_map)
+        canonical = cluster_quality(G, cluster_map)
+        assert fast["modularity"] == canonical["modularity"]
+        assert fast["per_cluster"] == canonical["per_cluster"]
+
+    def test_fast_cluster_quality_surfaces_unexpected_modularity_errors(self, monkeypatch):
+        """Only NetworkX partition errors are converted to the 0.0 Q-score floor."""
+        import networkx as nx
+        import pytest
+
+        from roam.graph.fingerprint import _fast_cluster_quality
+
+        def fail_modularity(*_args, **_kwargs):
+            raise TypeError("unexpected modularity failure")
+
+        monkeypatch.setattr(nx.community, "modularity", fail_modularity)
+        G = nx.DiGraph()
+        G.add_edge(1, 2)
+
+        with pytest.raises(TypeError, match="unexpected modularity failure"):
+            _fast_cluster_quality(G, {1: 0, 2: 0})
+
+
+# ---------------------------------------------------------------------------
 # Unit tests: compare_fingerprints
 # ---------------------------------------------------------------------------
 
@@ -210,7 +300,8 @@ class TestCLIFingerprint:
         result = invoke_cli(runner, ["fingerprint", "--export", export_file], cwd=fp_project)
         assert result.exit_code == 0
         assert os.path.exists(export_file)
-        data = json.loads(open(export_file, encoding="utf-8").read())
+        with open(export_file, encoding="utf-8") as _fh:
+            data = json.loads(_fh.read())
         assert "topology" in data
 
     def test_cli_fingerprint_compare(self, fp_project, monkeypatch, tmp_path):
@@ -240,3 +331,37 @@ class TestCLIFingerprint:
         result = runner.invoke(cli, ["fingerprint", "--help"])
         assert result.exit_code == 0
         assert "fingerprint" in result.output.lower() or "topology" in result.output.lower()
+
+
+# ---------------------------------------------------------------------------
+# DOG.3 — large-graph thresholds
+# ---------------------------------------------------------------------------
+
+
+class TestFingerprintScale:
+    """The pre-v12 5,000-symbol cap rejected every realistic codebase.
+
+    The new behaviour:
+    * Up to ``_WARN_THRESHOLD_SYMBOLS`` — runs silently.
+    * Between WARN and HARD — emits a stderr note, still runs.
+    * Above ``_HARD_CAP_SYMBOLS`` — refuses with an actionable message.
+    """
+
+    def test_thresholds_are_sane(self):
+        from roam.commands.cmd_fingerprint import (
+            _HARD_CAP_SYMBOLS,
+            _WARN_THRESHOLD_SYMBOLS,
+        )
+
+        assert _WARN_THRESHOLD_SYMBOLS < _HARD_CAP_SYMBOLS
+        # The pre-v12 cap was 5,000 — these floors keep us from regressing.
+        assert _WARN_THRESHOLD_SYMBOLS >= 10_000
+        assert _HARD_CAP_SYMBOLS >= 50_000
+
+    def test_legacy_constant_removed(self):
+        """`_MAX_GRAPH_SYMBOLS` was the v11 constant — must not return."""
+        from roam.commands import cmd_fingerprint
+
+        assert not hasattr(cmd_fingerprint, "_MAX_GRAPH_SYMBOLS"), (
+            "Old _MAX_GRAPH_SYMBOLS constant should not exist; use _WARN_THRESHOLD_SYMBOLS / _HARD_CAP_SYMBOLS instead."
+        )

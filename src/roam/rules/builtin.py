@@ -19,6 +19,9 @@ from typing import Callable
 
 import networkx as nx
 
+from roam.db.connection import batched_in
+from roam.db.edge_kinds import inheritance_in_clause
+
 
 def make_violation(symbol="", file="", line=None, reason=""):
     """Return a standard violation dict."""
@@ -38,12 +41,20 @@ class BuiltinRule:
     _fn: Callable | None = field(default=None, repr=False)
 
     def evaluate(self, conn: sqlite3.Connection, G: nx.DiGraph | None) -> list[dict]:
-        """Run the check and return violations."""
+        """Run the check-rules dispatch adapter and return violations.
+
+        Public on purpose: ``roam check-rules`` resolves configured
+        ``BuiltinRule`` objects, then calls this method so missing callbacks
+        and check exceptions stay normalized by the rule pack. Referenced by
+        ``check_rules_command`` (src/roam/commands/cmd_check_rules.py) and by
+        tests/test_check_rules.py; not dead despite dynamic-dispatch callsites
+        that static unreferenced-export checks cannot resolve.
+        """
         if self._fn is None:
             return []
         try:
             return self._fn(conn, G, self.threshold)
-        except Exception as exc:  # pragma: no cover
+        except Exception as exc:
             return [make_violation(reason="check error: {}".format(exc))]
 
 
@@ -51,22 +62,9 @@ def _check_no_circular_imports(conn, G, threshold):
     """Find cycles (SCCs with >= 2 members)."""
     if G is None or len(G) == 0:
         return []
-    from roam.graph.cycles import find_cycles, format_cycles
+    from roam.graph.cycles import find_cycle_violations
 
-    cycles = find_cycles(G, min_size=2)
-    if not cycles:
-        return []
-    formatted = format_cycles(cycles, conn)
-    violations = []
-    for cyc in formatted:
-        files = cyc.get("files", [])
-        names = [s["name"] for s in cyc.get("symbols", [])]
-        reason = "cycle of {} symbols: {}".format(cyc["size"], ", ".join(names[:5]))
-        if len(names) > 5:
-            reason += " (+{} more)".format(len(names) - 5)
-        fpath = files[0] if files else ""
-        violations.append(make_violation(symbol=names[0] if names else "", file=fpath, reason=reason))
-    return violations
+    return find_cycle_violations(G, conn)
 
 
 def _check_max_fan_out(conn, G, threshold):
@@ -127,7 +125,7 @@ def _check_max_file_complexity(conn, G, threshold):
             """,
             (limit,),
         ).fetchall()
-    except Exception:
+    except sqlite3.Error:
         return []
     return [
         make_violation(
@@ -146,25 +144,24 @@ def _check_max_file_length(conn, G, threshold):
             "SELECT path, loc FROM files WHERE loc IS NOT NULL AND loc > ? ORDER BY loc DESC",
             (limit,),
         ).fetchall()
-    except Exception:
+    except sqlite3.Error:
         return []
     return [make_violation(file=row[0], reason="{} lines exceeds limit {}".format(row[1], limit)) for row in rows]
 
 
-def _is_test_path(path: str) -> bool:
-    """Return True if path looks like a test file."""
-    p = path.replace("\\", "/").lower()
-    base = os.path.basename(p)
-    if base.startswith("test_") or base.endswith("_test.py"):
-        return True
-    return "tests/" in p or "test/" in p or "__tests__/" in p or "spec/" in p
+# W886: delegate to the canonical commands-layer helper (W873 audit).
+# The local variant duplicated the pre-hoist ``detectors._is_test_path``
+# (one of the three identical copies W873 flagged). Canonical helper
+# widens coverage to Go ``*_test.go``, Java/PHP ``*Test.<ext>``, JS
+# ``*.spec.ts``, ``testing/`` directories, and ``conftest.py``.
+from roam.commands.changed_files import is_test_file as _is_test_path
 
 
 def _check_test_file_exists(conn, G, threshold):
     """Find source files that have no corresponding test file."""
     try:
         file_rows = conn.execute("SELECT id, path FROM files ORDER BY path").fetchall()
-    except Exception:
+    except sqlite3.Error:
         return []
 
     all_paths = [(r[0], r[1]) for r in file_rows]
@@ -241,7 +238,7 @@ def _check_no_god_classes(conn, G, threshold):
             "GROUP BY s.id HAVING method_count > ? ORDER BY method_count DESC".format(_m, _c),
             (limit,),
         ).fetchall()
-    except Exception:
+    except sqlite3.Error:
         return []
     violations = []
     for row in rows:
@@ -259,20 +256,27 @@ def _check_no_god_classes(conn, G, threshold):
 def _check_no_deep_inheritance(conn, G, threshold):
     """Find classes with inheritance depth > threshold."""
     limit = int(threshold) if threshold is not None else 4
-    _kinds = ("extends", "inherits", "implements")
-    _ks = ", ".join(chr(39) + k + chr(39) for k in _kinds)
+    # W538 sealed: edge writers only ever emit ``inherits`` / ``implements``
+    # (every language extractor in ``roam.languages``) and ``uses_trait`` for
+    # PHP/Rust trait composition (PHP ``use``, generic_lang ``uses_trait``).
+    # ``extends`` was a phantom kind that never matched a row — kept the
+    # query NULL-safe but produced silent zero-violation runs even on deep
+    # hierarchies. W543 promoted the canonical set to
+    # :data:`roam.db.edge_kinds.INHERITANCE_EDGE_KINDS` so future readers
+    # don't re-introduce the phantom ``'extends'``.
     try:
         edge_rows = conn.execute(
-            "SELECT e.source_id, e.target_id FROM edges e WHERE e.kind IN ({})".format(_ks)
+            f"SELECT e.source_id, e.target_id FROM edges e WHERE {inheritance_in_clause('e.kind')}"
         ).fetchall()
-    except Exception:
+    except sqlite3.Error:
         return []
     if not edge_rows:
         return []
 
     inherit_graph = __import__("networkx").DiGraph()
     for row in edge_rows:
-        inherit_graph.add_edge(row[0], row[1])
+        # Stored edges point child -> parent; depth propagation needs parent -> child.
+        inherit_graph.add_edge(row[1], row[0])
 
     import networkx as nx
 
@@ -290,26 +294,33 @@ def _check_no_deep_inheritance(conn, G, threshold):
             preds = list(inherit_graph.predecessors(node))
             node_depth[node] = (max(node_depth[p] for p in preds) + 1) if preds else 0
 
+    deep_nodes = [(node, depth) for node, depth in node_depth.items() if depth > limit]
+    if not deep_nodes:
+        return []
+
+    lookup = {}
+    try:
+        for row in batched_in(
+            conn,
+            "SELECT s.id, s.name, f.path, s.line_start "
+            "FROM symbols s JOIN files f ON s.file_id = f.id WHERE s.id IN ({ph})",
+            [node for node, _ in deep_nodes],
+        ):
+            lookup[row[0]] = (row[1], row[2], row[3])
+    except sqlite3.Error:
+        lookup = {}
+
     violations = []
-    for node, depth in node_depth.items():
-        if depth > limit:
-            try:
-                row = conn.execute(
-                    "SELECT s.name, f.path, s.line_start "
-                    "FROM symbols s JOIN files f ON s.file_id = f.id WHERE s.id = ?",
-                    (node,),
-                ).fetchone()
-                sym_name, fpath, line = (row[0], row[1], row[2]) if row else (str(node), "", None)
-            except Exception:
-                sym_name, fpath, line = str(node), "", None
-            violations.append(
-                make_violation(
-                    symbol=sym_name,
-                    file=fpath,
-                    line=line,
-                    reason="inheritance depth {} exceeds limit {}".format(depth, limit),
-                )
+    for node, depth in deep_nodes:
+        sym_name, fpath, line = lookup.get(node, (str(node), "", None))
+        violations.append(
+            make_violation(
+                symbol=sym_name,
+                file=fpath,
+                line=line,
+                reason="inheritance depth {} exceeds limit {}".format(depth, limit),
             )
+        )
     violations.sort(key=lambda v: v["file"])
     return violations
 
@@ -536,6 +547,35 @@ BUILTIN_PROFILES: dict[str, dict] = {
 }
 
 
+def _load_parent_rules(parent_name: str | None) -> dict[str, dict]:
+    """Recursively resolve a parent profile into a dict keyed by rule ID."""
+    merged_rules: dict[str, dict] = {}
+    if not parent_name:
+        return merged_rules
+    for ov in resolve_profile(parent_name):
+        rid = ov.get("id", "")
+        if rid:
+            merged_rules[rid] = dict(ov)
+    return merged_rules
+
+
+def _disable_all_rules(merged_rules: dict[str, dict]) -> None:
+    """Mark every built-in rule as disabled in the merged rule dict."""
+    for rule in BUILTIN_RULES:
+        if rule.id not in merged_rules:
+            merged_rules[rule.id] = {"id": rule.id, "enabled": False}
+        else:
+            merged_rules[rule.id]["enabled"] = False
+
+
+def _apply_rule_overrides(merged_rules: dict[str, dict], profile_rules: dict) -> None:
+    """Layer a profile's own rule overrides on top of inherited rules."""
+    for rule_id, overrides in profile_rules.items():
+        if rule_id not in merged_rules:
+            merged_rules[rule_id] = {"id": rule_id}
+        merged_rules[rule_id].update(overrides)
+
+
 def resolve_profile(profile_name: str) -> list[dict]:
     """Resolve a named profile into a list of rule override dicts.
 
@@ -563,44 +603,18 @@ def resolve_profile(profile_name: str) -> list[dict]:
         )
 
     profile = BUILTIN_PROFILES[profile_name]
-
-    # Resolve parent first (inheritance chain)
-    merged_rules: dict[str, dict] = {}
-    parent_name = profile.get("extends")
-    if parent_name:
-        parent_overrides = resolve_profile(parent_name)
-        for ov in parent_overrides:
-            rid = ov.get("id", "")
-            if rid:
-                merged_rules[rid] = dict(ov)
-
-    # Apply this profile's rules on top
-    profile_rules = profile.get("rules", {})
+    merged_rules = _load_parent_rules(profile.get("extends"))
 
     if profile_name == "minimal":
-        # Minimal profile: only enable listed rules, disable everything else
-        # Start by disabling all rules
-        for rule in BUILTIN_RULES:
-            if rule.id not in merged_rules:
-                merged_rules[rule.id] = {"id": rule.id, "enabled": False}
-            else:
-                merged_rules[rule.id]["enabled"] = False
-        # Then enable the ones listed
-        for rule_id, overrides in profile_rules.items():
-            if rule_id not in merged_rules:
-                merged_rules[rule_id] = {"id": rule_id}
-            merged_rules[rule_id].update(overrides)
-    else:
-        for rule_id, overrides in profile_rules.items():
-            if rule_id not in merged_rules:
-                merged_rules[rule_id] = {"id": rule_id}
-            merged_rules[rule_id].update(overrides)
+        # Minimal profile: only enable listed rules, disable everything else.
+        _disable_all_rules(merged_rules)
 
+    _apply_rule_overrides(merged_rules, profile.get("rules", {}))
     return list(merged_rules.values())
 
 
-def list_profiles() -> list[dict]:
-    """Return a list of available profile summaries.
+def rule_profile_summaries() -> list[dict]:
+    """Return a list of available rule-profile summaries.
 
     Each dict has keys: name, description, extends, rule_count.
     """
@@ -615,3 +629,7 @@ def list_profiles() -> list[dict]:
             }
         )
     return result
+
+
+# Backward-compatible export for callers that imported the older generic name.
+list_profiles = rule_profile_summaries

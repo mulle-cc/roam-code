@@ -12,16 +12,24 @@ effectiveness:
 7. Architecture clarity (10%) -- clear layers = agents understand boundaries
 
 Produces a composite 0-100 AI Readiness Score and per-dimension breakdown.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because ai-readiness outputs are invocation-scoped
+agent-effectiveness dimension scores — not per-location violations.
+See action.yml _SUPPORTED_SARIF allowlist + W1175-RESEARCH Bucket B
+propagation plan + W1148 audit memo.
 """
 
 from __future__ import annotations
 
 import os
 import re
+from collections import defaultdict
 from pathlib import Path
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index
 from roam.db.connection import find_project_root, open_db
 from roam.output.formatter import format_table, json_envelope, to_json
@@ -239,7 +247,10 @@ def _score_coupling(conn) -> tuple[int, dict]:
             "total_symbols": total_symbols,
             "cycle_count": len(cycles),
         }
-    except Exception:
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_ai_readiness:tangle_score", _exc)
         return 50, {"tangle_ratio": 0.0, "error": "graph build failed"}
 
 
@@ -280,6 +291,10 @@ def _score_dead_code(conn) -> tuple[int, dict]:
         "AND s.id NOT IN (SELECT target_id FROM edges) " + _EXCLUDE_SQL
     ).fetchone()[0]
 
+    # W1084: ``total`` is clamped to >= 1 for division safety only. Do
+    # NOT use ``total`` as an empty-corpus probe downstream — the outer
+    # ``ai_readiness`` command queries ``COUNT(*) FROM symbols`` directly
+    # to detect the zero-input case.
     total = max(total, 1)
     dead_rate = dead / total
 
@@ -303,6 +318,7 @@ def _score_test_signal(conn) -> tuple[int, dict]:
 
     Measures % of source files that have a matching test file.
     """
+    from roam.commands.changed_files import is_test_file
     from roam.index.test_conventions import get_conventions
 
     # Get all source files
@@ -319,6 +335,17 @@ def _score_test_signal(conn) -> tuple[int, dict]:
         all_paths.add(r["path"].replace("\\", "/"))
 
     conventions = get_conventions()
+    # Test-map also uses indexed file dependencies. A naming-only score
+    # misses differently named suites and workspace test directories.
+    mapped_paths = {
+        row["target_path"].replace("\\", "/")
+        for row in conn.execute(
+            "SELECT source.path AS test_path, target.path AS target_path "
+            "FROM file_edges fe JOIN files source ON source.id = fe.source_file_id "
+            "JOIN files target ON target.id = fe.target_file_id"
+        )
+        if is_test_file(row["test_path"])
+    }
     source_count = 0
     with_test = 0
 
@@ -336,8 +363,10 @@ def _score_test_signal(conn) -> tuple[int, dict]:
         source_count += 1
 
         # Check each convention for a matching test file
-        found_test = False
+        found_test = path in mapped_paths
         for conv in conventions:
+            if found_test:
+                break
             if lang and lang not in conv.languages:
                 continue
             candidates = conv.source_to_test_paths(path)
@@ -351,6 +380,10 @@ def _score_test_signal(conn) -> tuple[int, dict]:
         if found_test:
             with_test += 1
 
+    # W1084: ``source_count`` is clamped to >= 1 for division safety only.
+    # Do NOT use it as an empty-corpus probe downstream — see outer
+    # ``ai_readiness`` command for the canonical ``COUNT(*) FROM symbols``
+    # probe.
     source_count = max(source_count, 1)
     coverage_rate = with_test / source_count
     score = max(0, min(100, int(round(coverage_rate * 100))))
@@ -359,6 +392,7 @@ def _score_test_signal(conn) -> tuple[int, dict]:
         "source_files": source_count,
         "with_tests": with_test,
         "coverage_rate": round(coverage_rate * 100, 1),
+        "coverage_definition": "source files matched by test naming conventions or indexed test-file dependencies; not runtime coverage",
     }
 
 
@@ -457,7 +491,7 @@ def _score_navigability(conn) -> tuple[int, dict]:
 
     # Max directory depth score (30 points)
     max_depth = 0
-    dir_counts: dict[str, int] = {}
+    dir_counts: dict[str, int] = defaultdict(int)
     for f in files:
         path = f["path"].replace("\\", "/")
         parts = path.split("/")
@@ -467,7 +501,7 @@ def _score_navigability(conn) -> tuple[int, dict]:
 
         # Count files per directory
         dir_path = "/".join(parts[:-1]) if len(parts) > 1 else "."
-        dir_counts[dir_path] = dir_counts.get(dir_path, 0) + 1
+        dir_counts[dir_path] += 1
 
     # depth <= 5 -> 30 pts, >= 10 -> 0 pts
     if max_depth <= 5:
@@ -536,7 +570,10 @@ def _score_architecture(conn) -> tuple[int, dict]:
             "cycles": len(cycles),
             "layers_detected": len(set(layer_map.values())) if layer_map else 0,
         }
-    except Exception:
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_ai_readiness:layer_score", _exc)
         return 50, {"violations": 0, "cycles": 0, "error": "graph build failed"}
 
 
@@ -645,6 +682,20 @@ def _generate_recommendations(dimensions: dict[str, int], details: dict[str, dic
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="ai-readiness",
+    category="health",
+    summary="Estimate how effectively AI agents can work on this codebase (0-100)",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("ai-readiness")
 @click.option(
     "--threshold",
@@ -654,7 +705,14 @@ def _generate_recommendations(dimensions: dict[str, int], details: dict[str, dic
 )
 @click.pass_context
 def ai_readiness(ctx, threshold):
-    """Estimate how effectively AI agents can work on this codebase (0-100)."""
+    """Estimate how effectively AI agents can work on this codebase (0-100).
+
+    Unlike ``health`` (which scores structural quality) and ``vibe-check``
+    (which detects AI-generated anti-patterns), this command scores how well
+    AI coding agents can navigate and modify the codebase, covering naming
+    consistency, module coupling, dead code noise, test signal, documentation,
+    navigability, and architecture clarity.
+    """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     budget = ctx.obj.get("budget", 0) if ctx.obj else 0
     ensure_index()
@@ -695,9 +753,21 @@ def ai_readiness(ctx, threshold):
         label = _readiness_label(composite)
         recommendations = _generate_recommendations(dimensions, all_details)
 
-        verdict = f"AI Readiness {composite}/100 -- {label}"
-
         files_scanned = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        # W1084: Empty-corpus probe must NOT come from any per-dimension
+        # ``total`` field — those are clamped to ``max(_, 1)`` for
+        # division safety (see ``_score_dead_code`` line 290 and
+        # ``_score_test_signal`` line 361). Use a direct ``symbols``
+        # count against zero instead; that is the canonical probe used
+        # by ``cmd_vibe_check`` W805-followup-A. Without this guard the
+        # composite collapses to ~70-100 ("GOOD"/"OPTIMIZED") on a
+        # corpus with zero symbols — the W834-class silent-Healthy bug.
+        symbols_count = conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
+        empty_corpus = files_scanned == 0 or symbols_count == 0
+        if empty_corpus:
+            verdict = "no files scanned (corpus empty — run `roam index --force` to populate)"
+        else:
+            verdict = f"AI Readiness {composite}/100 -- {label}"
 
         # --- JSON output ---
         if json_mode:
@@ -714,15 +784,35 @@ def ai_readiness(ctx, threshold):
                     }
                 )
 
+            _summary = {
+                "verdict": verdict,
+                "score": composite,
+                "label": label,
+                "files_scanned": files_scanned,
+                "symbols_count": symbols_count,
+            }
+            # W1084: Pattern 2 silent-fallback fix. ``empty_corpus`` is
+            # derived from a direct ``COUNT(*) FROM symbols`` query —
+            # NOT from per-dimension ``total`` fields, which are
+            # clamped to ``max(_, 1)`` and so cannot probe the empty
+            # case (see comment above). Mirrors W805-followup-A /
+            # W834 / W836.
+            if empty_corpus:
+                _summary["partial_success"] = True
+                _summary["state"] = "no_symbols_indexed"
+                # W805-TTT: vacuous-max suppression. Individual dimensions return
+                # 100 as an "empty input" sentinel (no symbols to penalise), so
+                # the composite is ~83 (OPTIMIZED) on a zero-symbol corpus.
+                # Remove the misleading numeric readout; the text verdict already
+                # carries the correct empty-corpus disclosure. Pop (not None) so
+                # that `summary.get("score", 0)` returns the 0 default, not None.
+                _summary.pop("score", None)
+                _summary["label"] = "UNKNOWN"
+
             envelope = json_envelope(
                 "ai-readiness",
                 budget=budget,
-                summary={
-                    "verdict": verdict,
-                    "score": composite,
-                    "label": label,
-                    "files_scanned": files_scanned,
-                },
+                summary=_summary,
                 dimensions=dim_list,
                 recommendations=recommendations,
             )

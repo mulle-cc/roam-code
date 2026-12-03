@@ -114,6 +114,7 @@ class TestComputeGraphMetrics:
         G.add_node(1, name="a", kind="function", file_path="a.py")
         G.add_node(2, name="b", kind="function", file_path="b.py")
         G.add_node(3, name="c", kind="function", file_path="c.py")
+        # W501: networkx link-type attribute, unrelated to edges.kind / W512 CALL_OR_REF_KINDS.
         G.add_edge(1, 2, kind="calls")
         G.add_edge(2, 3, kind="calls")
 
@@ -144,6 +145,15 @@ class TestComputeGraphMetrics:
         assert metrics["nodes"] == 0
         assert metrics["edges"] == 0
         assert metrics["health_score"] == 100
+
+    def test_modularity_no_edge_partition_returns_zero(self):
+        """No-edge partitions keep the modularity sentinel."""
+        from roam.graph.simulate import _modularity_only
+
+        G = nx.DiGraph()
+        G.add_nodes_from([1, 2])
+
+        assert _modularity_only(G, {1: 1, 2: 2}) == 0.0
 
 
 class TestMetricDelta:

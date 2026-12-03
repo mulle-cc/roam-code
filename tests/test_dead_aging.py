@@ -12,10 +12,143 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+from click.testing import CliRunner
+
 sys.path.insert(0, str(Path(__file__).parent))
 from conftest import invoke_cli, parse_json_output
 
 from roam.commands.cmd_dead import _decay_score, _decay_tier, _estimate_removal_minutes
+
+# All tests share a module-scoped indexed_project fixture. xdist_group ensures
+# they run on the same worker so the fixture is built once, not once per worker.
+pytestmark = pytest.mark.xdist_group("dead_aging")
+
+
+# W414: All CLI integration tests below are read-only against the indexed
+# project (they invoke `roam dead` variants and validate output). Re-
+# indexing on every test costs ~2s x 15. Override at module scope so the
+# project is built and indexed once per worker. Mirrors W346's pattern in
+# test_json_contracts.
+@pytest.fixture(scope="module")
+def indexed_project(tmp_path_factory):
+    """Module-scoped indexed Python project for read-only dead-aging tests."""
+    import textwrap
+
+    proj = tmp_path_factory.mktemp("dead_aging_proj")
+    (proj / ".gitignore").write_text(".roam/\n", encoding="utf-8")
+    src = proj / "src"
+    src.mkdir()
+
+    (src / "models.py").write_text(
+        textwrap.dedent(
+            '''\
+            class User:
+                """A user model."""
+                def __init__(self, name, email):
+                    self.name = name
+                    self.email = email
+
+                def display_name(self):
+                    return self.name.title()
+
+                def validate_email(self):
+                    return "@" in self.email
+
+
+            class Admin(User):
+                """An admin user."""
+                def __init__(self, name, email, role="admin"):
+                    super().__init__(name, email)
+                    self.role = role
+
+                def promote(self, user):
+                    pass
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (src / "service.py").write_text(
+        textwrap.dedent(
+            '''\
+            from models import User, Admin
+
+
+            def create_user(name, email):
+                """Create a new user."""
+                user = User(name, email)
+                if not user.validate_email():
+                    raise ValueError("Invalid email")
+                return user
+
+
+            def get_display(user):
+                """Get display name."""
+                return user.display_name()
+
+
+            def unused_helper():
+                """This function is never called (dead code)."""
+                return 42
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (src / "utils.py").write_text(
+        textwrap.dedent(
+            '''\
+            def format_name(first, last):
+                """Format a full name."""
+                return f"{first} {last}"
+
+
+            def parse_email(raw):
+                """Parse an email address."""
+                if "@" not in raw:
+                    return None
+                parts = raw.split("@")
+                return {"user": parts[0], "domain": parts[1]}
+
+
+            UNUSED_CONSTANT = "never_referenced"
+            '''
+        ),
+        encoding="utf-8",
+    )
+
+    import os
+    import subprocess
+
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "t@t.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "t@t.com",
+    }
+    subprocess.run(["git", "init"], cwd=str(proj), capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=str(proj), capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(proj), capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=str(proj), capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"],
+        cwd=str(proj),
+        capture_output=True,
+        env=env,
+    )
+
+    from roam.cli import cli
+
+    runner = CliRunner()
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(str(proj))
+        result = runner.invoke(cli, ["index"], catch_exceptions=False)
+    finally:
+        os.chdir(old_cwd)
+    assert result.exit_code == 0, f"roam index failed:\n{result.output}"
+    return proj
+
 
 # ============================================================================
 # Unit tests for internal functions
@@ -291,6 +424,18 @@ class TestDeadAgingCLI:
         result = invoke_cli(cli_runner, ["dead", "--decay"], cwd=indexed_project)
         assert result.exit_code == 0
 
+    def test_dead_no_decay_keeps_list_drops_decay(self, cli_runner, indexed_project, monkeypatch):
+        """`--no-decay` returns the SAME dead-export list (skips only the
+        git-blame age/decay pass — the compile structural_dead probe's fast
+        path). Pins: list_counts match the default run; no decay_distribution."""
+        monkeypatch.chdir(indexed_project)
+        default = parse_json_output(invoke_cli(cli_runner, ["--json", "dead"], cwd=indexed_project))
+        fast = parse_json_output(invoke_cli(cli_runner, ["--json", "dead", "--no-decay"], cwd=indexed_project))
+        # Same core dead set (the list is what the probe prefetches).
+        assert fast["list_counts"]["high_confidence"] == default["list_counts"]["high_confidence"]
+        # Decay distribution is computed by the default run but NOT under --no-decay.
+        assert "decay_distribution" not in (fast.get("summary") or {})
+
     def test_dead_sort_by_age_runs(self, cli_runner, indexed_project, monkeypatch):
         """roam dead --sort-by-age exits 0."""
         monkeypatch.chdir(indexed_project)
@@ -363,12 +508,14 @@ class TestDeadAgingJSON:
         data = parse_json_output(result, "dead --aging")
         # Check the envelope
         assert "summary" in data
-        # If there are dead symbols, they should have aging fields
+        # R22 confidence triple shape — aging is nested under value
         all_syms = data.get("high_confidence", []) + data.get("low_confidence", [])
         if all_syms:
             sym = all_syms[0]
-            assert "aging" in sym, f"Symbol missing 'aging' key: {list(sym.keys())}"
-            aging = sym["aging"]
+            assert set(sym.keys()) >= {"value", "confidence", "reason"}
+            value = sym["value"]
+            assert "aging" in value, f"Symbol value missing 'aging' key: {list(value.keys())}"
+            aging = value["aging"]
             assert "age_days" in aging
             assert "dead_loc" in aging
             assert "author_active" in aging
@@ -413,11 +560,13 @@ class TestDeadAgingJSON:
             json_mode=True,
         )
         data = parse_json_output(result, "dead --effort")
+        # R22 confidence triple shape — effort is nested under value
         all_syms = data.get("high_confidence", []) + data.get("low_confidence", [])
         if all_syms:
             sym = all_syms[0]
-            assert "effort" in sym, f"Symbol missing 'effort' key: {list(sym.keys())}"
-            effort = sym["effort"]
+            value = sym["value"]
+            assert "effort" in value, f"Symbol value missing 'effort' key: {list(value.keys())}"
+            effort = value["effort"]
             assert "removal_minutes" in effort
             assert effort["removal_minutes"] >= 0
 
@@ -431,11 +580,13 @@ class TestDeadAgingJSON:
             json_mode=True,
         )
         data = parse_json_output(result, "dead --decay")
+        # R22 confidence triple shape — decay_score is nested under value
         all_syms = data.get("high_confidence", []) + data.get("low_confidence", [])
         if all_syms:
             sym = all_syms[0]
-            assert "decay_score" in sym, f"Symbol missing 'decay_score': {list(sym.keys())}"
-            assert 0 <= sym["decay_score"] <= 100
+            value = sym["value"]
+            assert "decay_score" in value, f"Symbol value missing 'decay_score': {list(value.keys())}"
+            assert 0 <= value["decay_score"] <= 100
 
     def test_json_dead_summary_has_median_age(self, cli_runner, indexed_project, monkeypatch):
         """roam --json dead --aging summary includes median_age_days."""

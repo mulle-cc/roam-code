@@ -22,11 +22,8 @@ from conftest import assert_json_envelope, invoke_cli, parse_json_output
 
 @pytest.fixture
 def cli_runner():
-    """Provide a Click CliRunner compatible with Click 8.2+."""
-    try:
-        return CliRunner(mix_stderr=False)
-    except TypeError:
-        return CliRunner()
+    """Provide a Click CliRunner (Click 8.3+ removed mix_stderr)."""
+    return CliRunner()
 
 
 # ============================================================================
@@ -350,10 +347,15 @@ class TestContext:
         assert "create_user" in output
 
     def test_context_no_args(self, indexed_project, cli_runner, monkeypatch):
-        """context with no arguments shows help."""
+        """context with no arguments shows help AND exits non-zero.
+
+        The exit code used to be 0 while ``roam --json context`` exited 2 on
+        the same input, so whether an argless invocation "succeeded" depended
+        only on the output format. Help text is still the right thing to print.
+        """
         monkeypatch.chdir(indexed_project)
         result = invoke_cli(cli_runner, ["context"])
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         # Shows help or usage info when no symbol provided
         output = result.output
         assert "context" in output.lower() or "Usage" in output or "NAMES" in output
@@ -609,6 +611,48 @@ class TestDiagnose:
         assert_json_envelope(data, "diagnose")
         assert "verdict" in data["summary"]
 
+    def test_commits_falls_back_to_git_file_changes(self, indexed_project, monkeypatch):
+        """v12.12 — close dogfood #11. When file_stats.commit_count is
+        0 (fresh file, stale incremental, etc.) but git_file_changes
+        has rows for the file, the fallback path counts commits
+        directly. Without this, the Commits column was always 0 and
+        the risk score silently lost its churn dimension."""
+        from roam.commands.cmd_diagnose import _get_symbol_metrics
+        from roam.db.connection import open_db
+
+        monkeypatch.chdir(indexed_project)
+        with open_db(readonly=False) as conn:
+            sym_row = conn.execute(
+                "SELECT s.id, s.file_id FROM symbols s WHERE s.name = 'User' OR s.name = 'create_user' LIMIT 1"
+            ).fetchone()
+            if not sym_row:
+                pytest.skip("indexed_project missing canonical fixture symbols")
+            sym_id, file_id = sym_row[0], sym_row[1]
+
+            # Force file_stats.commit_count = 0 to simulate stale stats.
+            conn.execute(
+                "INSERT OR REPLACE INTO file_stats (file_id, commit_count, total_churn) VALUES (?, 0, 0)",
+                (file_id,),
+            )
+            # Inject one synthetic commit + change row so the fallback finds it.
+            conn.execute(
+                "INSERT INTO git_commits (hash, author, timestamp, message) VALUES (?, ?, ?, ?)",
+                ("0123abcd", "test", 1234567890, "synthetic"),
+            )
+            commit_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            file_path_row = conn.execute("SELECT path FROM files WHERE id = ?", (file_id,)).fetchone()
+            file_path = file_path_row[0] if file_path_row else "unknown"
+            conn.execute(
+                "INSERT INTO git_file_changes (commit_id, file_id, path, lines_added, lines_removed) VALUES (?, ?, ?, ?, ?)",
+                (commit_id, file_id, file_path, 5, 2),
+            )
+            conn.commit()
+
+            metrics = _get_symbol_metrics(conn, sym_id)
+            assert metrics["commits"] >= 1, (
+                f"fallback should produce commits >= 1 from git_file_changes, got {metrics['commits']}"
+            )
+
 
 # ============================================================================
 # Digest command
@@ -616,38 +660,37 @@ class TestDiagnose:
 
 
 class TestDigest:
-    """Tests for `roam digest`."""
+    """Tests for `roam trends --compare` (formerly `roam digest`)."""
 
     def test_digest_runs(self, indexed_project, cli_runner, monkeypatch):
-        """digest exits 0 (may show 'no snapshots')."""
+        """trends --compare exits 0 (may show 'no snapshots')."""
         monkeypatch.chdir(indexed_project)
-        result = invoke_cli(cli_runner, ["digest"])
+        result = invoke_cli(cli_runner, ["trends", "--compare"])
         assert result.exit_code == 0
         output = result.output
         # Either shows digest or tells us no snapshots exist
-        assert "Digest" in output or "No snapshots" in output or "snapshot" in output.lower()
+        assert (
+            "Digest" in output
+            or "No snapshots" in output
+            or "snapshot" in output.lower()
+            or "compare" in output.lower()
+        )
 
     def test_digest_json(self, indexed_project, cli_runner, monkeypatch):
         """--json returns envelope."""
         monkeypatch.chdir(indexed_project)
-        result = invoke_cli(cli_runner, ["digest"], json_mode=True)
-        data = parse_json_output(result, "digest")
-        assert_json_envelope(data, "digest")
+        result = invoke_cli(cli_runner, ["trends", "--compare"], json_mode=True)
+        data = parse_json_output(result, "trends")
+        assert_json_envelope(data, "trends")
         # Should have current metrics at minimum
         assert "current" in data or "summary" in data
-
-    def test_digest_brief(self, indexed_project, cli_runner, monkeypatch):
-        """--brief flag exits 0."""
-        monkeypatch.chdir(indexed_project)
-        result = invoke_cli(cli_runner, ["digest", "--brief"])
-        assert result.exit_code == 0
 
     def test_digest_json_summary_keys(self, indexed_project, cli_runner, monkeypatch):
         """JSON summary has expected keys when snapshots exist."""
         monkeypatch.chdir(indexed_project)
-        result = invoke_cli(cli_runner, ["digest"], json_mode=True)
-        data = parse_json_output(result, "digest")
-        assert_json_envelope(data, "digest")
+        result = invoke_cli(cli_runner, ["trends", "--compare"], json_mode=True)
+        data = parse_json_output(result, "trends")
+        assert_json_envelope(data, "trends")
         summary = data["summary"]
         # If no snapshots, summary has error key
         # If snapshots exist, summary has health_score

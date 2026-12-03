@@ -1,16 +1,45 @@
-"""Remove stale/orphaned data from the index without a full rebuild."""
+"""Remove stale/orphaned data from the index without a full rebuild.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because ``roam clean`` is a setup/bootstrap command — its
+output is human-facing setup status (orphaned rows pruned from the
+index DB), not analysis findings with file:line coordinates.
+SARIF is reserved for scanning results. See action.yml
+_SUPPORTED_SARIF allowlist + W1175-RESEARCH propagation plan +
+W1148 audit memo.
+"""
 
 from __future__ import annotations
 
 import os
+import sqlite3
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index
 from roam.db.connection import batched_in, find_project_root, open_db
 from roam.output.formatter import json_envelope, to_json
 
 
+@roam_capability(
+    name="clean",
+    category="getting-started",
+    summary="Remove orphaned entries from the index (files no longer on disk)",
+    maturity="stable",
+    mcp_expose=False,
+    mcp_preset=("core",),
+    # W365-followup: removing orphaned file/symbol/edge rows from the index DB
+    # is a side effect (writes to disk / mutates state). destructive=True and
+    # side_effect=False were self-contradictory under capability.py:64's
+    # canonical semantic.
+    side_effect=True,
+    task_required=False,
+    destructive=True,
+    stale_sensitive=False,
+    ai_safe=False,
+    requires_index=False,
+)
 @click.command("clean")
 @click.pass_context
 def clean(ctx):
@@ -18,9 +47,10 @@ def clean(ctx):
 
     Deletes file records whose paths no longer exist on disk, along with
     their associated symbols, edges, and metrics — without a full rebuild.
-
-    Faster than `roam reset --force` for incremental cleanup after
-    files are deleted or moved outside of git tracking.
+    Unlike ``reset --force`` (which deletes the entire index and rebuilds from
+    scratch), this command surgically removes orphaned file records and dangling
+    edges while preserving all valid indexed data. Use ``doctor`` to verify
+    index integrity afterward.
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     ensure_index()
@@ -102,7 +132,10 @@ def clean(ctx):
             try:
                 conn.execute("VACUUM")
                 vacuumed = True
-            except Exception:
+            except sqlite3.OperationalError:
+                # VACUUM can fail on an active transaction or locked DB
+                # — that's the only legitimate failure mode here.
+                # Programmer errors (NameError, etc.) propagate per W531.
                 pass
 
         verdict = (

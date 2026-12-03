@@ -12,12 +12,28 @@ Tests cover:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 from click.testing import CliRunner
+
+_MCP_WRAPPER_TRUTH_RULES = {
+    "roam_api_drift": {
+        "required_terms": ("laravel", "php", "typescript"),
+        "forbidden_terms": (
+            "django",
+            "serializer",
+            "type mismatch",
+            "type mismatches",
+            "backend/frontend types",
+        ),
+        "default_params": {"confidence": "all"},
+    }
+}
 
 # ---------------------------------------------------------------------------
 # _classify_error tests
@@ -142,6 +158,19 @@ class TestEnsureFreshIndex:
 class TestRunRoam:
     """Test the roam CLI runner wrapper."""
 
+    @pytest.fixture(autouse=True)
+    def _clear_result_cache(self):
+        """Pass 21 introduced a process-wide MCP result cache; Pass 87
+        added a process-wide storm-rate-limit counter. Reset both so
+        tests don't poison each other."""
+        from roam.mcp_server import _ROAM_RESULT_CACHE, _reset_error_storm
+
+        _ROAM_RESULT_CACHE.clear()
+        _reset_error_storm()
+        yield
+        _ROAM_RESULT_CACHE.clear()
+        _reset_error_storm()
+
     def test_inprocess_success(self):
         """In-process path (root='.') parses CliRunner JSON output."""
         from roam.mcp_server import _run_roam
@@ -239,45 +268,65 @@ class TestToolDecorator:
         assert callable(mod.visualize)
 
     def test_core_tools_set_has_expected_members(self):
-        """Core tools set should contain the documented tools."""
+        """Core tools set should contain the documented 15 dogfood-firing tools.
+
+        Shrunk from 57 to 15 in the dogfood wave per
+        the dogfood-next-interventions design Intervention A. The 42
+        tools that left core remain accessible via ``_WORKFLOW_TOOLS``
+        (covered by the specialised presets and via
+        ``roam_expand_toolset``).
+        """
         from roam.mcp_server import _CORE_TOOLS
 
         expected = {
-            # compound operations (4)
-            "roam_explore",
-            "roam_prepare_change",
-            "roam_review_change",
-            "roam_diagnose_issue",
-            # batch operations (2)
-            "roam_batch_search",
-            "roam_batch_get",
-            # comprehension (5)
+            # Flagship offensive tools (7) — targeted for selection lift
+            "roam_ask",
             "roam_understand",
             "roam_search_symbol",
-            "roam_context",
-            "roam_file_info",
-            "roam_deps",
-            # daily workflow (7)
-            "roam_preflight",
-            "roam_diff",
-            "roam_pr_risk",
-            "roam_affected_tests",
-            "roam_impact",
             "roam_uses",
-            "roam_syntax_check",
-            # code quality (5)
-            "roam_health",
+            "roam_prepare_change",
+            "roam_diagnose_issue",
+            "roam_batch_search",
+            "roam_coupling",
+            "roam_deps",
+            "roam_grep",
+            "roam_fetch_handle",
+            "roam_alerts",
             "roam_dead_code",
-            "roam_complexity_report",
-            "roam_diagnose",
-            "roam_trace",
+            "roam_taint",
+            "roam_file_info",
+            "roam_metrics",
         }
         assert _CORE_TOOLS == expected
 
     def test_core_tools_count(self):
         from roam.mcp_server import _CORE_TOOLS
 
-        assert len(_CORE_TOOLS) == 23
+        # dogfood wave: 57 -> 16. The empirical-winners 7 +
+        # verified-firing tools = 16 (the dogfood-firing surface).
+        # Dropped roam_critique + roam_complexity_report after 3/3
+        # variance losses; added roam_batch_search, roam_coupling,
+        # roam_deps (biggest token wins). The specialised presets
+        # (review/refactor/debug/architecture) keep their full surface
+        # via the _WORKFLOW_TOOLS union.
+        assert len(_CORE_TOOLS) == 16
+
+    def test_understand_tool_uses_boundary_specific_binding(self):
+        """The MCP wrapper keeps the public tool name without a generic binding."""
+        import roam.mcp_server as mod
+
+        assert callable(mod.roam_understand)
+        assert "roam_understand" in mod._TOOL_METADATA
+        assert not hasattr(mod, "understand")
+
+    def test_workflow_tools_disjoint_from_core(self):
+        """_WORKFLOW_TOOLS holds the tools that left core in the 2026-05-24
+        shrink. Must be set-disjoint from _CORE_TOOLS so the union
+        semantics in _PRESETS don't double-count."""
+        from roam.mcp_server import _CORE_TOOLS, _WORKFLOW_TOOLS
+
+        assert len(_WORKFLOW_TOOLS) == 43
+        assert _CORE_TOOLS & _WORKFLOW_TOOLS == set()
 
     def test_required_task_tools_declared(self):
         from roam.mcp_server import _TASK_REQUIRED_TOOLS
@@ -291,7 +340,8 @@ class TestToolDecorator:
         assert "roam_reindex" in _NON_READ_ONLY_TOOLS
 
     def test_presets_all_defined(self):
-        """All 6 presets should be defined."""
+        """All 8 presets should be defined (v12.2 added 'compliance';
+        the wiring pass added 'compile-curated')."""
         from roam.mcp_server import _PRESETS
 
         assert set(_PRESETS.keys()) == {
@@ -300,16 +350,33 @@ class TestToolDecorator:
             "refactor",
             "debug",
             "architecture",
+            "compliance",  # v12.2 — EU AI Act / NIS2 audit subset
+            "compile-curated",  # compile-code wire --mcp pre-approved surface
             "full",
         }
 
     def test_presets_are_supersets_of_core(self):
-        """Named presets (except full) should include all core tools."""
+        """Named presets should include all core tools.
+
+        Exception 1: ``full`` is the empty set sentinel (no filtering).
+        Exception 2 (v12.2): ``compliance`` is a focused, narrow subset
+        for regulated buyers — not a core++ shape — by design.
+        """
         from roam.mcp_server import _CORE_TOOLS, _PRESETS
 
         for name, tools in _PRESETS.items():
             if name == "full":
                 assert tools == set(), "full preset should be empty set (no filtering)"
+            elif name == "compliance":
+                # Must be NON-empty and stay tight (≤ 20 tools) to match the
+                # narrow "audit-only" framing.
+                assert len(tools) > 0
+                assert len(tools) <= 20, f"compliance preset too wide: {len(tools)} tools"
+            elif name == "compile-curated":
+                # compile-code's pre-approved graph surface — a focused
+                # subset (like compliance), not a core++ superset. Stays tight.
+                assert len(tools) > 0
+                assert len(tools) <= 12, f"compile-curated preset too wide: {len(tools)} tools"
             else:
                 assert _CORE_TOOLS.issubset(tools), f"{name} preset missing core tools"
 
@@ -373,6 +440,8 @@ class TestExpandToolset:
             "refactor",
             "debug",
             "architecture",
+            "compliance",  # v12.2 — EU AI Act / NIS2 audit subset
+            "compile-curated",  # compile-code wire --mcp pre-approved surface
             "full",
         }
 
@@ -390,7 +459,30 @@ class TestExpandToolset:
         from roam.mcp_server import expand_toolset
 
         result = expand_toolset(preset="core")
-        assert result["tool_count"] == 23
+        # v12.0=27, v12.1=33 (+5 oracles +taint_classify), v12.6=35
+        # (+py-pivot 2), v12.16=36 (+roam_catalog), v12.19=41
+        # (+5 agent wrappers), v12.28=49 (+8 Agent Review v2 tools),
+        # v12.51=51 (+roam_ask, +roam_session_metrics),
+        # R8=57 (+roam_validate_plan, +4 roam_for_*, +roam_fetch_handle).
+        # dogfood wave: 57 -> 16 (Intervention A of the
+        # dogfood-next-interventions design memo; empirical-winners
+        # 7 flagships + 9 verified-firing tools, after adding
+        # roam_batch_search, roam_coupling, roam_deps in 2026-05-26).
+        assert result["tool_count"] == 17
+        assert "roam_expand_toolset" in result["tools"]
+
+    def test_every_reported_preset_matches_authoritative_surface_counts(self):
+        from roam.mcp_server import expand_toolset
+        from roam.surface_counts import mcp_preset_counts
+
+        expected = mcp_preset_counts()
+        listed = expand_toolset()["presets"]
+        assert {name: row["tool_count"] for name, row in listed.items()} == expected
+        for name, count in expected.items():
+            detail = expand_toolset(preset=name)
+            assert detail["tool_count"] == count
+            assert len(detail["tools"]) == count
+            assert "roam_expand_toolset" in detail["tools"]
 
     def test_invalid_preset(self):
         from roam.mcp_server import expand_toolset
@@ -478,6 +570,24 @@ class TestMcpCmd:
             assert result.exit_code == 1
             assert "roam-code[mcp]" in result.output
 
+    def test_broken_fastmcp_reports_import_error(self):
+        """Installed-but-broken FastMCP should surface the import failure."""
+        from roam.mcp_server import mcp_cmd
+
+        runner = CliRunner()
+        with (
+            patch("roam.mcp_server.mcp", None),
+            patch(
+                "roam.mcp_server._FASTMCP_IMPORT_ERROR",
+                "ImportError: cannot import name '_coerce_tool_transform_configs' from 'fastmcp.mcp_config'",
+            ),
+        ):
+            result = runner.invoke(mcp_cmd, ["--no-auto-index"])
+            assert result.exit_code == 1
+            assert "fastmcp transport unavailable" in result.output.lower()
+            assert "_coerce_tool_transform_configs" in result.output
+            assert "roam-code[mcp]" in result.output
+
     def test_list_tools_flag(self):
         """--list-tools should print registered tools without starting server."""
         from roam.mcp_server import mcp_cmd
@@ -551,6 +661,44 @@ class TestMcpCmd:
             assert data["tools"][0]["name"] == "roam_demo"
             assert data["tools"][0]["task_support"] == "optional"
 
+    def test_mcp_card_flag_emits_canonical_json(self):
+        """``roam mcp --card`` should emit parseable JSON with the canonical schema URL.
+
+        W695 drive-by: W642 dropped the triple-parent fallback from the
+        ``--card`` handler, leaving the CLI path itself uncovered. Only
+        ``test_mcp_server_card_hash.py`` pins the bundled file's bytes;
+        this test pins the CLI surface that ships the file to agents.
+        """
+        from roam.mcp_server import mcp_cmd
+
+        runner = CliRunner()
+        result = runner.invoke(mcp_cmd, ["--card"])
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.output)
+        assert data["$schema"] == "https://schemas.modelcontextprotocol.io/server-card/v1"
+        assert data["name"] == "roam-code"
+
+    def test_mcp_card_flag_matches_bundled_file(self):
+        """``roam mcp --card`` output must equal the bundled file byte-for-byte.
+
+        W695 drive-by: guards against the handler accidentally re-encoding
+        or pretty-printing the JSON. The handler ``rstrip()``s before
+        ``click.echo`` (which re-adds a trailing newline), so we compare
+        against the bundled file's content with the same rstrip.
+        """
+        from roam.mcp_server import mcp_cmd
+        from tests._helpers.repo_root import repo_root
+
+        bundled = (repo_root() / "src" / "roam" / "mcp-server-card.json").read_text(encoding="utf-8")
+
+        runner = CliRunner()
+        result = runner.invoke(mcp_cmd, ["--card"])
+        assert result.exit_code == 0, result.output
+        # click.echo appends a trailing newline to whatever it prints;
+        # the handler echoed ``rstrip()``ed bytes, so output without the
+        # trailing newline equals the bundled file's rstrip()ed content.
+        assert result.output.rstrip("\n") == bundled.rstrip()
+
 
 # ---------------------------------------------------------------------------
 # Tool wrapper argument construction tests
@@ -559,6 +707,19 @@ class TestMcpCmd:
 
 class TestToolWrappers:
     """Test that tool wrappers construct correct CLI arguments."""
+
+    @pytest.fixture(autouse=True)
+    def _bypass_cold_start_guard(self, monkeypatch):
+        """Bypass runtime policy layers so this class tests argv only.
+
+        Without this, an index guard or the checkout's real constitution can
+        short-circuit before the mocked ``_run_roam`` call, producing the
+        ``Expected '_run_roam' to have been called once. Called 0 times``
+        failure shape. Dedicated mode-enforcement suites exercise the default-on
+        policy path; these tests isolate literal argument construction.
+        """
+        monkeypatch.setenv("ROAM_MCP_DISABLE_COLD_START_GUARD", "1")
+        monkeypatch.setenv("ROAM_MODE_ENFORCEMENT", "0")
 
     def _check_args(self, fn, kwargs, expected_args):
         """Call a tool function with mocked _run_roam and verify args."""
@@ -591,14 +752,16 @@ class TestToolWrappers:
     def test_roam_symbol(self):
         from roam.mcp_server import roam_symbol
 
-        self._check_args(roam_symbol, {"name": "foo"}, ["symbol", "foo"])
+        # Fix D: canonical kwarg is ``symbol`` (legacy ``name`` still
+        # accepted via the alias wrapper when registered through @_tool).
+        self._check_args(roam_symbol, {"symbol": "foo"}, ["symbol", "foo"])
 
     def test_roam_symbol_full(self):
         from roam.mcp_server import roam_symbol
 
         self._check_args(
             roam_symbol,
-            {"name": "foo", "full": True},
+            {"symbol": "foo", "full": True},
             ["symbol", "foo", "--full"],
         )
 
@@ -610,7 +773,7 @@ class TestToolWrappers:
     def test_roam_uses(self):
         from roam.mcp_server import roam_uses
 
-        self._check_args(roam_uses, {"name": "open_db"}, ["uses", "open_db"])
+        self._check_args(roam_uses, {"symbol": "open_db"}, ["uses", "open_db"])
 
     def test_context_with_personalization(self):
         from roam.mcp_server import context
@@ -786,6 +949,15 @@ class TestToolWrappers:
 
         self._check_args(roam_api_drift, {}, ["api-drift"])
 
+    def test_roam_api_drift_explicit_medium_confidence(self):
+        from roam.mcp_server import roam_api_drift
+
+        self._check_args(
+            roam_api_drift,
+            {"confidence": "medium"},
+            ["api-drift", "--confidence", "medium"],
+        )
+
     def test_roam_api_drift_with_model(self):
         from roam.mcp_server import roam_api_drift
 
@@ -794,6 +966,43 @@ class TestToolWrappers:
             {"model": "User", "confidence": "high"},
             ["api-drift", "--model", "User", "--confidence", "high"],
         )
+
+    def test_roam_api_drift_default_confidence_matches_cli_all(self):
+        from roam.mcp_server import roam_api_drift
+
+        sig = inspect.signature(roam_api_drift)
+        assert sig.parameters["confidence"].default == "all"
+
+    def test_roam_api_drift_description_matches_php_ts_scope(self):
+        from roam.mcp_server import _TOOL_METADATA, roam_api_drift
+
+        desc = _TOOL_METADATA["roam_api_drift"]["description"].lower()
+        doc = (roam_api_drift.__doc__ or "").lower()
+
+        assert "php" in desc or "laravel" in desc
+        assert "typescript" in desc
+        assert "django" not in desc
+        assert "serializer" not in desc
+        assert "type mismatch" not in doc
+        assert "backend/frontend types" not in doc
+
+    @pytest.mark.parametrize("tool_name,rule", _MCP_WRAPPER_TRUTH_RULES.items())
+    def test_mcp_wrapper_truth_rules(self, tool_name, rule):
+        import roam.mcp_server as mcp_server
+
+        fn = getattr(mcp_server, tool_name)
+        desc = mcp_server._TOOL_METADATA[tool_name].get("description", "").lower()
+        doc = (fn.__doc__ or "").lower()
+        combined = f"{desc}\n{doc}"
+
+        for term in rule["required_terms"]:
+            assert term in combined, f"{tool_name} missing truthful scope term {term!r}"
+        for term in rule["forbidden_terms"]:
+            assert term not in combined, f"{tool_name} still advertises stale term {term!r}"
+
+        sig = inspect.signature(fn)
+        for param_name, expected in rule["default_params"].items():
+            assert sig.parameters[param_name].default == expected
 
     def test_roam_init_default_args(self):
         from roam.mcp_server import roam_init
@@ -858,10 +1067,20 @@ class TestToolWrappers:
             async def info(self, _message):
                 return None
 
-        with patch("roam.mcp_server._run_roam") as mock:
-            mock.return_value = {"summary": {"verdict": "ok"}}
+        # When a Context with progress hooks is supplied, reindex now
+        # uses the phase-progress subprocess path. Patch that so we can
+        # assert on the reindex args without spawning a real subprocess.
+        async def fake_phase_progress(args, ctx=None, cwd=None, initial_message=""):
+            return 0, json.dumps({"summary": {"verdict": "ok"}}), ""
+
+        with patch(
+            "roam.mcp_extras.progress.run_with_phase_progress",
+            side_effect=fake_phase_progress,
+        ) as mock:
             result = asyncio.run(roam_reindex(force=True, ctx=_Ctx()))
-            mock.assert_called_once_with(["index", "--force"], ".")
+            mock.assert_called_once()
+            args = mock.call_args[0][0]
+            assert args == ["index", "--force"]
             assert result.get("force") is True
 
 
@@ -978,6 +1197,19 @@ class TestCompoundEnvelope:
         )
         assert result["summary"]["target"] == "my_func"
 
+    def test_compound_workflow_metadata(self):
+        from roam.mcp_server import _compound_envelope
+
+        result = _compound_envelope(
+            "explore",
+            [
+                ("understand", {"summary": {"verdict": "ok"}}),
+            ],
+        )
+        assert result["workflow"]["recipe"] == "onboard"
+        assert result["summary"]["workflow_phase"] == "discover"
+        assert result["summary"]["workflow_recipe"] == "onboard"
+
     def test_verdict_without_sub_verdicts(self):
         from roam.mcp_server import _compound_envelope
 
@@ -998,13 +1230,21 @@ class TestCompoundEnvelope:
 class TestCompoundOperations:
     """Test compound MCP operations."""
 
+    @pytest.fixture(autouse=True)
+    def _bypass_cold_start_guard(self, monkeypatch):
+        """W843: bypass the W296 cold-start guard so each sub-command in
+        a compound recipe reaches ``_run_roam``. See the matching fixture
+        on ``TestToolWrappers`` for the full rationale.
+        """
+        monkeypatch.setenv("ROAM_MCP_DISABLE_COLD_START_GUARD", "1")
+
     def test_explore_without_symbol(self):
         from roam.mcp_server import explore
 
         overview = {"summary": {"verdict": "Python codebase, 85/100"}, "stack": ["python"]}
         with patch("roam.mcp_server._run_roam") as mock:
             mock.return_value = overview
-            result = explore()
+            result = asyncio.run(explore())
             mock.assert_called_once_with(["understand"], ".")
         assert result["command"] == "explore"
         assert "understand" in result
@@ -1017,7 +1257,7 @@ class TestCompoundOperations:
         ctx = {"summary": {"verdict": "open_db context"}, "callers": []}
         with patch("roam.mcp_server._run_roam") as mock:
             mock.side_effect = [overview, ctx]
-            result = explore(symbol="open_db")
+            result = asyncio.run(explore(symbol="open_db"))
             assert mock.call_count == 2
             assert mock.call_args_list[0][0][0] == ["understand"]
             assert mock.call_args_list[1][0][0] == ["context", "open_db", "--task", "understand"]
@@ -1032,10 +1272,12 @@ class TestCompoundOperations:
         ctx = {"summary": {"verdict": "open_db context"}, "callers": []}
         with patch("roam.mcp_server._run_roam") as mock:
             mock.side_effect = [overview, ctx]
-            explore(
-                symbol="open_db",
-                session_hint="auth token refresh flow",
-                recent_symbols="AuthService,User",
+            asyncio.run(
+                explore(
+                    symbol="open_db",
+                    session_hint="auth token refresh flow",
+                    recent_symbols="AuthService,User",
+                )
             )
             assert mock.call_count == 2
             assert mock.call_args_list[1][0][0] == [
@@ -1059,7 +1301,7 @@ class TestCompoundOperations:
         eff = {"summary": {"verdict": "2 effects"}, "effects": []}
         with patch("roam.mcp_server._run_roam") as mock:
             mock.side_effect = [pf, ctx, eff]
-            result = prepare_change(target="my_func")
+            result = prepare_change(symbol="my_func")
             assert mock.call_count == 3
             assert mock.call_args_list[0][0][0] == ["preflight", "my_func"]
             assert mock.call_args_list[1][0][0] == ["context", "my_func", "--task", "refactor"]
@@ -1067,7 +1309,10 @@ class TestCompoundOperations:
         assert "preflight" in result
         assert "context" in result
         assert "effects" in result
-        assert result["summary"]["target"] == "my_func"
+        # W430: ``prepare_change`` now forwards ``symbol=symbol`` to
+        # ``_compound_envelope``, so the meta-kwarg surfaces under the
+        # canonical name in summary.
+        assert result["summary"]["symbol"] == "my_func"
 
     def test_prepare_change_with_personalization(self):
         from roam.mcp_server import prepare_change
@@ -1078,7 +1323,7 @@ class TestCompoundOperations:
         with patch("roam.mcp_server._run_roam") as mock:
             mock.side_effect = [pf, ctx, eff]
             prepare_change(
-                target="my_func",
+                symbol="my_func",
                 session_hint="refactor billing domain",
                 recent_symbols="Invoice,Payment",
             )
@@ -1103,7 +1348,7 @@ class TestCompoundOperations:
         eff = {"summary": {"verdict": "ok"}}
         with patch("roam.mcp_server._run_roam") as mock:
             mock.side_effect = [pf, ctx, eff]
-            prepare_change(target="func", staged=True)
+            prepare_change(symbol="func", staged=True)
             # First call should include --staged
             assert "--staged" in mock.call_args_list[0][0][0]
 
@@ -1176,7 +1421,7 @@ class TestCompoundOperations:
         overview = {"error": "No .roam directory found"}
         with patch("roam.mcp_server._run_roam") as mock:
             mock.return_value = overview
-            result = explore()
+            result = asyncio.run(explore())
         assert result["summary"]["errors"] == 1
         assert "_errors" in result
 
@@ -1246,6 +1491,7 @@ class TestSchemas:
         ]:
             assert schema["type"] == "object"
             assert "summary" in schema["properties"]
+            assert "workflow" in schema["properties"]
 
     def test_explore_schema_has_sections(self):
         from roam.mcp_server import _SCHEMA_EXPLORE

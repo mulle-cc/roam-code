@@ -1,13 +1,36 @@
-"""Detect potential breaking changes between git refs."""
+"""Detect potential breaking changes between git refs.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because breaking outputs are invocation-scoped breaking-change
+verdicts — not per-location violations. See action.yml
+_SUPPORTED_SARIF allowlist + W1175-RESEARCH Bucket B propagation plan
++ W1148 audit memo.
+"""
 
 from __future__ import annotations
 
-import subprocess
 from difflib import SequenceMatcher
-from pathlib import Path
 
 import click
+from click.core import ParameterSource
 
+from roam.capability import roam_capability
+from roam.commands.changed_files import (
+    GitComparisonError,
+    GitlinkPath,
+    get_changed_files_status,
+    git_comparison_base,
+    run_git_comparison,
+)
+from roam.commands.changed_files import (
+    git_changed_files_against_ref as _git_changed_files,  # noqa: F401 -- legacy export
+)
+from roam.commands.changed_files import (
+    git_show_at_ref as _git_show,
+)
+from roam.commands.changed_files import (
+    parse_source_with_grammar as _parse_source_bytes,
+)
 from roam.commands.resolve import ensure_index
 from roam.db.connection import find_project_root, open_db
 from roam.output.formatter import (
@@ -18,75 +41,14 @@ from roam.output.formatter import (
 )
 
 # ---------------------------------------------------------------------------
-# Git helpers
+# Git + parsing helpers
+#
+# ``_git_changed_files`` / ``_git_show`` / ``_parse_source_bytes`` are hoisted
+# to ``roam.commands.changed_files`` so api-changes, breaking, and
+# semantic-diff share one implementation (W-vibe-check DRY). Imported above;
+# aliased to keep the original private names for back-compat with downstream
+# importers (notably ``cmd_attest`` which imports ``_git_*`` from this module).
 # ---------------------------------------------------------------------------
-
-
-def _git_changed_files(root: Path, ref: str) -> list[str]:
-    """Return files changed between *ref* and the working tree (indexed state)."""
-    cmd = ["git", "diff", "--name-only", ref]
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if result.returncode != 0:
-            return []
-        return [p.replace("\\", "/") for p in result.stdout.strip().splitlines() if p.strip()]
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return []
-
-
-def _git_show(root: Path, ref: str, filepath: str) -> bytes | None:
-    """Return the content of *filepath* at *ref*, or None if it didn't exist."""
-    cmd = ["git", "show", f"{ref}:{filepath}"]
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(root),
-            capture_output=True,
-            timeout=10,
-        )
-        if result.returncode != 0:
-            return None
-        return result.stdout
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return None
-
-
-# ---------------------------------------------------------------------------
-# Parsing helpers — parse raw bytes with tree-sitter
-# ---------------------------------------------------------------------------
-
-
-def _parse_source_bytes(source: bytes, language: str):
-    """Parse *source* bytes with tree-sitter for the given language.
-
-    Returns (tree, source_bytes, effective_language) or (None, None, None).
-    """
-    from roam.index.parser import GRAMMAR_ALIASES
-
-    # Resolve grammar alias (e.g. apex -> java)
-    grammar = GRAMMAR_ALIASES.get(language, language)
-
-    try:
-        from tree_sitter_language_pack import get_parser
-
-        parser = get_parser(grammar)
-    except Exception:
-        return None, None, None
-
-    try:
-        tree = parser.parse(source)
-    except Exception:
-        return None, None, None
-
-    return tree, source, language
 
 
 def _extract_old_symbols(source: bytes, file_path: str) -> list[dict]:
@@ -323,9 +285,64 @@ def _get_current_symbols(conn, file_path: str) -> list[dict]:
     ]
 
 
+def collect_breaking_changes(conn, root, changed, base_ref, head_ref=None):
+    """Compare the base against a committed endpoint or the current index."""
+    evidence = {"removed": [], "signature_changed": [], "renamed": []}
+    skipped = []
+    for fpath in changed:
+        try:
+            old_source = _git_show(root, base_ref, fpath, strict=True)
+            if old_source is None:
+                # New files cannot break an existing API.
+                continue
+            old_symbols = _extract_old_symbols(old_source, fpath)
+            if not old_symbols:
+                continue
+            if head_ref is None:
+                new_symbols = _get_current_symbols(conn, fpath)
+            else:
+                new_source = _git_show(root, head_ref, fpath, strict=True)
+                new_symbols = _extract_old_symbols(new_source, fpath) if new_source is not None else []
+        except GitlinkPath:
+            skipped.append({"file": fpath, "reason": "gitlink"})
+            continue
+
+        removed, sig_changed, renamed = _compare_file(fpath, old_symbols, new_symbols)
+        evidence["removed"].extend(removed)
+        evidence["signature_changed"].extend(sig_changed)
+        evidence["renamed"].extend(renamed)
+    if skipped:
+        evidence["files_not_analyzed"] = skipped
+    return evidence
+
+
 # ---------------------------------------------------------------------------
 # CLI command
 # ---------------------------------------------------------------------------
+
+
+@roam_capability(
+    name="breaking",
+    category="reports",
+    summary="Detect potential breaking changes vs a git ref",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core", "review"),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
+def _head_is_root_commit(root) -> bool:
+    """True only when HEAD exists and has no parent; any Git failure answers False."""
+    result, kind = run_git_comparison(
+        root, ["git", "rev-list", "--max-count=2", "HEAD", "--"], None, text=True, defer_nonzero=True
+    )
+    if kind or result is None or result.returncode != 0:
+        return False
+    return len(result.stdout.split()) == 1
 
 
 @click.command("breaking")
@@ -336,20 +353,48 @@ def breaking(ctx, target):
 
     Compares the current exported API surface against TARGET (default: HEAD~1)
     and reports removed exports, signature changes, and renames.
+
+    For severity-classified output including additions and visibility changes,
+    use ``api-changes``. This command provides a simpler binary signal:
+    removed, signature-changed, or renamed exports.
     """
+    if target == "":
+        raise click.BadParameter("Git ref or range cannot be empty", param_hint="TARGET")
     json_mode = ctx.obj.get("json") if ctx.obj else False
     ensure_index()
     root = find_project_root()
 
+    # The default target HEAD~1 does not exist when HEAD is the first commit. The
+    # last commit is then the only earlier API, so compare against it and say so;
+    # a target the caller named is never replaced.
+    baseline_extra: dict = {}
+    if ctx.get_parameter_source("target") == ParameterSource.DEFAULT and _head_is_root_commit(root):
+        target = "HEAD"
+        baseline_extra = {"baseline_state": "root_commit"}
+    first_commit_note = " (HEAD is the first commit)" if baseline_extra else ""
+
     # 1. Find changed files
-    changed = _git_changed_files(root, target)
-    if not changed:
+    git_details: list[str] = []
+    changed, git_error = get_changed_files_status(root, commit_range=target, error_details=git_details)
+
+    def emit_git_failure(git_error, detail):
+        verdict = f"breaking comparison could not run vs {target}: {git_error}"
         if json_mode:
             click.echo(
                 to_json(
                     json_envelope(
                         "breaking",
-                        summary={"removed": 0, "signature_changed": 0, "renamed": 0},
+                        summary={
+                            "verdict": verdict,
+                            "state": git_error,
+                            "partial_success": True,
+                            "git_error": git_error,
+                            "git_error_detail": detail,
+                            "removed": None,
+                            "signature_changed": None,
+                            "renamed": None,
+                            "total": None,
+                        },
                         target=target,
                         removed=[],
                         signature_changed=[],
@@ -358,36 +403,58 @@ def breaking(ctx, target):
                 )
             )
         else:
+            click.echo(f"VERDICT: {verdict}")
+            click.echo(detail)
+        return
+
+    if git_error:
+        emit_git_failure(git_error, "\n".join(git_details) or git_error)
+        return
+    if not changed:
+        if json_mode:
+            click.echo(
+                to_json(
+                    json_envelope(
+                        "breaking",
+                        summary={
+                            "verdict": f"no breaking changes vs {target}{first_commit_note}",
+                            "removed": 0,
+                            "signature_changed": 0,
+                            "renamed": 0,
+                            # W805-QQQ: disclose empty-diff state so compound
+                            # aggregators can detect no-diff degradation.
+                            "state": "no_changes",
+                            "partial_success": False,
+                            **baseline_extra,
+                        },
+                        target=target,
+                        removed=[],
+                        signature_changed=[],
+                        renamed=[],
+                    )
+                )
+            )
+        else:
+            click.echo(f"VERDICT: no breaking changes vs {target}{first_commit_note}")
+            click.echo()
             click.echo(f"No changed files vs {target}.")
         return
 
-    all_removed: list[dict] = []
-    all_sig_changed: list[dict] = []
-    all_renamed: list[dict] = []
+    try:
+        base_ref = git_comparison_base(root, target)
+        head_ref = None
+        if ".." in target:
+            head_ref = target.split("..." if "..." in target else "..", 1)[1] or "HEAD"
+        with open_db(readonly=True) as conn:
+            evidence = collect_breaking_changes(conn, root, changed, base_ref, head_ref)
+    except GitComparisonError as exc:
+        emit_git_failure(exc.kind, exc.detail)
+        return
 
-    with open_db(readonly=True) as conn:
-        for fpath in changed:
-            # Get old file content from the ref
-            old_source = _git_show(root, target, fpath)
-            if old_source is None:
-                # File didn't exist at ref — it's new, no breaking changes
-                continue
-
-            old_symbols = _extract_old_symbols(old_source, fpath)
-            if not old_symbols:
-                continue
-
-            # Get current symbols from the indexed DB
-            new_symbols = _get_current_symbols(conn, fpath)
-
-            removed, sig_changed, renamed = _compare_file(
-                fpath,
-                old_symbols,
-                new_symbols,
-            )
-            all_removed.extend(removed)
-            all_sig_changed.extend(sig_changed)
-            all_renamed.extend(renamed)
+    all_removed = evidence["removed"]
+    all_sig_changed = evidence["signature_changed"]
+    all_renamed = evidence["renamed"]
+    skipped = evidence.get("files_not_analyzed", [])
 
     # Sort for stable output
     all_removed.sort(key=lambda r: (r["file"], r.get("line") or 0))
@@ -396,27 +463,50 @@ def breaking(ctx, target):
 
     total = len(all_removed) + len(all_sig_changed) + len(all_renamed)
 
+    if total == 0:
+        _breaking_verdict = f"no breaking changes vs {target}{first_commit_note}"
+    else:
+        _parts = []
+        if all_removed:
+            _parts.append(f"{len(all_removed)} removed")
+        if all_sig_changed:
+            _parts.append(f"{len(all_sig_changed)} sig changes")
+        if all_renamed:
+            _parts.append(f"{len(all_renamed)} renames")
+        _breaking_verdict = f"{total} breaking changes vs {target}{first_commit_note}: {', '.join(_parts)}"
+
+    if skipped:
+        _breaking_verdict += f" ({len(skipped)} submodule path(s) skipped)"
+
     if json_mode:
         click.echo(
             to_json(
                 json_envelope(
                     "breaking",
                     summary={
+                        "verdict": _breaking_verdict,
+                        **({"partial_success": True} if skipped else {}),
                         "removed": len(all_removed),
                         "signature_changed": len(all_sig_changed),
                         "renamed": len(all_renamed),
                         "total": total,
+                        **baseline_extra,
                     },
                     target=target,
                     removed=all_removed,
                     signature_changed=all_sig_changed,
                     renamed=all_renamed,
+                    **({"files_not_analyzed": skipped} if skipped else {}),
                 )
             )
         )
         return
 
     # --- Text output ---
+    click.echo(f"VERDICT: {_breaking_verdict}")
+    click.echo()
+    for entry in skipped:
+        click.echo(f"Skipped {entry['file']} (submodule pointer).")
     if total == 0:
         click.echo(f"No breaking changes vs {target}.")
         return

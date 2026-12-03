@@ -8,6 +8,7 @@ import os
 import pytest
 
 from roam.search.index_embeddings import (
+    SearchOptions,
     build_and_store_onnx_embeddings,
     build_and_store_tfidf,
     search_stored,
@@ -103,10 +104,12 @@ def test_search_stored_with_onnx_backend(monkeypatch, onnx_project):
         results = search_stored(
             conn,
             "database connection",
-            top_k=5,
-            include_packs=False,
-            semantic_backend="onnx",
-            project_root=onnx_project,
+            SearchOptions(
+                top_k=5,
+                include_packs=False,
+                semantic_backend="onnx",
+                project_root=onnx_project,
+            ),
         )
 
     assert results
@@ -133,14 +136,32 @@ def test_search_stored_auto_falls_back_to_tfidf(monkeypatch, onnx_project):
         results = search_stored(
             conn,
             "database connection",
-            top_k=5,
-            include_packs=False,
-            semantic_backend="auto",
-            project_root=onnx_project,
+            SearchOptions(
+                top_k=5,
+                include_packs=False,
+                semantic_backend="auto",
+                project_root=onnx_project,
+            ),
         )
 
     assert results
     assert any(r["name"] in {"open_database", "close_database"} for r in results[:3])
+
+
+def test_onnx_ready_treats_empty_paths_as_missing():
+    from roam.search.onnx_embeddings import onnx_ready
+
+    ready, reason, _settings = onnx_ready(
+        settings={
+            "semantic_backend": "auto",
+            "onnx_model_path": "",
+            "onnx_tokenizer_path": "",
+            "onnx_max_length": 256,
+        }
+    )
+
+    assert ready is False
+    assert reason == "missing-model-or-tokenizer"
 
 
 def test_config_semantic_options(cli_runner, tmp_path):

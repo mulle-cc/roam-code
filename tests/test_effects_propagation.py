@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -202,6 +203,43 @@ class TestPropagation:
         assert WRITES_DB in result.get(1, set())
         assert NETWORK in result.get(1, set())
 
+    def test_propagate_falls_back_on_networkx_error(self, monkeypatch):
+        """Expected NetworkX failures still use iterative propagation."""
+        import networkx as nx
+
+        from roam.analysis.effects import WRITES_DB, propagate_effects
+
+        G = nx.DiGraph()
+        G.add_edges_from([(1, 2), (2, 3)])
+
+        def raise_networkx_error(_graph):
+            raise nx.NetworkXException("condensation failed")
+
+        monkeypatch.setattr(nx, "condensation", raise_networkx_error)
+
+        result = propagate_effects(G, {3: {WRITES_DB}})
+
+        assert WRITES_DB in result.get(3, set())
+        assert WRITES_DB in result.get(2, set())
+        assert WRITES_DB in result.get(1, set())
+
+    def test_propagate_reraises_unexpected_errors(self, monkeypatch):
+        """Unexpected programming errors should not be hidden by fallback."""
+        import networkx as nx
+
+        from roam.analysis.effects import WRITES_DB, propagate_effects
+
+        G = nx.DiGraph()
+        G.add_edges_from([(1, 2)])
+
+        def raise_unexpected_error(_graph):
+            raise TypeError("bad condensation state")
+
+        monkeypatch.setattr(nx, "condensation", raise_unexpected_error)
+
+        with pytest.raises(TypeError, match="bad condensation state"):
+            propagate_effects(G, {2: {WRITES_DB}})
+
 
 # ---------------------------------------------------------------------------
 # Schema tests
@@ -228,6 +266,29 @@ class TestSchema:
         with open_db(readonly=True) as conn:
             count = conn.execute("SELECT COUNT(*) FROM symbol_effects").fetchone()[0]
             assert count > 0, "Expected effects to be populated"
+
+
+class TestEffectsCountGuard:
+    """Test the compatibility guard around the symbol_effects count probe."""
+
+    def test_missing_symbol_effects_table_counts_as_empty(self):
+        from roam.commands.cmd_effects import _count_symbol_effects
+
+        class MissingTableConn:
+            def execute(self, _sql):
+                raise sqlite3.OperationalError("no such table: symbol_effects")
+
+        assert _count_symbol_effects(MissingTableConn()) == 0
+
+    def test_other_operational_errors_propagate(self):
+        from roam.commands.cmd_effects import _count_symbol_effects
+
+        class LockedConn:
+            def execute(self, _sql):
+                raise sqlite3.OperationalError("database is locked")
+
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            _count_symbol_effects(LockedConn())
 
 
 # ---------------------------------------------------------------------------

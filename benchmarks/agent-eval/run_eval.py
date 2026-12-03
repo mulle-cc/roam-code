@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: T201 -- CLI orchestration output is intentional.
 """
 Run evaluation for all completed workspaces and generate comparison report.
 
@@ -7,17 +8,15 @@ Usage:
     python run_eval.py --list             # list all expected workspaces and their status
     python run_eval.py --export-prompts   # export all prompts to prompts/ directory
 """
+
 from __future__ import annotations
 
 import argparse
-import json
 import subprocess
 import sys
-import time
 from pathlib import Path
 
-from prompts import TASKS, get_prompt, get_all_combinations
-
+from prompts import TASKS, get_prompt
 
 AGENTS = ["claude-code", "claude-code-sonnet", "codex", "gemini-cli"]
 MODES = ["vanilla", "roam-cli", "roam-mcp"]
@@ -121,12 +120,17 @@ def evaluate_all(force: bool = False):
                 try:
                     result = subprocess.run(
                         [
-                            sys.executable, str(BASE_DIR / "evaluate.py"),
+                            sys.executable,
+                            str(BASE_DIR / "evaluate.py"),
                             str(ws),
-                            "--agent", agent,
-                            "--mode", mode,
-                            "--task", task_id,
-                            "--output", str(rs),
+                            "--agent",
+                            agent,
+                            "--mode",
+                            mode,
+                            "--task",
+                            task_id,
+                            "--output",
+                            str(rs),
                         ],
                         timeout=600,
                     )
@@ -135,18 +139,22 @@ def evaluate_all(force: bool = False):
                     else:
                         print(f"  FAILED (exit code {result.returncode})")
                 except subprocess.TimeoutExpired:
-                    print(f"  TIMEOUT")
+                    print("  TIMEOUT")
 
     print(f"\nDone. Evaluated: {evaluated}, Skipped (already done): {skipped}")
 
     # Generate report
     if any(RESULTS_DIR.glob("*.json")):
         print("\nGenerating comparison report...")
-        subprocess.run([
-            sys.executable, str(BASE_DIR / "compare.py"),
-            str(RESULTS_DIR),
-            "--html", str(RESULTS_DIR / "report.html"),
-        ])
+        subprocess.run(
+            [
+                sys.executable,
+                str(BASE_DIR / "compare.py"),
+                str(RESULTS_DIR),
+                "--html",
+                str(RESULTS_DIR / "report.html"),
+            ]
+        )
 
 
 def main():

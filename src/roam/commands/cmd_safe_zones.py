@@ -1,30 +1,63 @@
-"""Identify safe refactoring boundaries for a symbol or file."""
+"""Identify safe refactoring boundaries for a symbol or file.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because safe-zones is a validator-not-detector: its output is
+a single-input boundary verdict (which symbols / regions are safe to
+refactor without breaking callers) for one target per invocation, not
+a codebase-wide scan. SARIF consumers expect a corpus of per-finding
+results at file:line coordinates; safe-zones returns one boundary
+decision per invocation. See ``cmd_safe_delete`` / ``cmd_syntax_check``
+for the parallel validator-not-detector disclosure pattern (W1192) +
+action.yml _SUPPORTED_SARIF allowlist + W1224-audit memo.
+"""
 
 from __future__ import annotations
 
+from collections import defaultdict
+
 import click
 
+from roam.capability import roam_capability
 from roam.commands.graph_helpers import bfs_nx
-from roam.commands.resolve import ensure_index, find_symbol
+from roam.commands.resolve import ensure_index, find_symbol, resolve_file_symbols
 from roam.db.connection import batched_in, open_db
-from roam.output.formatter import abbrev_kind, format_table, json_envelope, loc, to_json
+from roam.output.formatter import (
+    abbrev_kind,
+    format_table,
+    json_envelope,
+    loc,
+    resolution_disclosure,
+    to_json,
+)
 
 
 def _resolve_file_symbols(conn, target):
-    """If *target* looks like a file path, return all symbol IDs in that file."""
-    # Normalize separators for matching
-    normalized = target.replace("\\", "/")
+    """Return ``(file_id, sym_ids, tier)`` for a file-path-like target.
 
-    row = conn.execute(
-        "SELECT id FROM files WHERE path = ? OR path LIKE ?",
-        (normalized, f"%{normalized}"),
-    ).fetchone()
-    if row is None:
-        return None, None
+    Pattern-1 Variant D Wave C shim (audit reference:
+    ``(internal memo)``). Delegates to
+    :func:`roam.commands.resolve.resolve_file_symbols` so the silent
+    LIKE %name substring fallback is surfaced via a tier discriminator
+    rather than collapsed into the same shape as an exact-path match.
 
-    file_id = row["id"]
-    syms = conn.execute("SELECT id FROM symbols WHERE file_id = ?", (file_id,)).fetchall()
-    return file_id, {s["id"] for s in syms}
+    Returns a 3-tuple ``(file_id, sym_ids, tier)``:
+
+    - ``file_id``: resolved ``files.id`` (or ``None`` on miss).
+    - ``sym_ids``: ``set[int]`` of symbol ids owned by ``file_id``
+      (empty on miss OR on a file indexed with zero symbols).
+    - ``tier``: ``"file"`` (exact match), ``"file_substring"`` (LIKE
+      fallback), or ``None`` (no match). Pass directly to
+      :func:`roam.output.formatter.resolution_disclosure` so callers
+      flip ``partial_success: true`` on the substring path.
+
+    Pre-Wave-C this helper returned a 2-tuple ``(file_id, sym_ids)``
+    and silently collapsed both tiers — the canonical Variant D failure
+    shape.
+    """
+    file_id, sym_ids, _fpath, tier = resolve_file_symbols(conn, target)
+    if file_id is None:
+        return None, None, None
+    return file_id, sym_ids, tier
 
 
 def _classify_zone(boundary_count):
@@ -39,6 +72,20 @@ def _classify_zone(boundary_count):
     return "EXPOSED", f"{boundary_count} boundary symbols -- refactor carefully, many consumers"
 
 
+@roam_capability(
+    name="safe-zones",
+    category="architecture",
+    summary="Identify safe refactoring boundaries for a symbol or file",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core", "architecture"),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("safe-zones")
 @click.argument("target")
 @click.option(
@@ -56,6 +103,11 @@ def safe_zones(ctx, target, depth):
     How far can changes propagate?
 
     TARGET is a symbol name (or file:symbol) or a file path.
+
+    Unlike ``impact`` (which traces unlimited reverse dependents for blast radius) and
+    ``closure`` (which identifies exact locations needing modification), this command maps
+    a bounded containment zone around a symbol, classifying nodes as strictly internal or
+    boundary.
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     ensure_index()
@@ -64,11 +116,24 @@ def safe_zones(ctx, target, depth):
         # --- Resolve target to seed symbol IDs ---
         seed_ids: set[int] = set()
         target_label = target
+        # W1245 Pattern-2 variant-D resolution-state tracking. File-target
+        # branch stays implicit ``symbol`` (file-path is the user's
+        # intended primary type, not a fallback); symbol branch reads
+        # the ``_resolution_tier`` stamp post-W1249.
+        resolution_tier: str = "symbol"
 
         # Try as file first
-        file_id, file_syms = _resolve_file_symbols(conn, target)
-        if file_syms:
-            seed_ids = file_syms
+        file_id, file_syms, file_tier = _resolve_file_symbols(conn, target)
+        if file_tier is not None:
+            # Pattern-1 Variant D Wave C: ``file_tier`` distinguishes
+            # an exact-path resolution (``"file"``) from a degraded
+            # LIKE %name substring fallback (``"file_substring"``).
+            # An empty ``file_syms`` set on a successful ``file`` tier
+            # is a valid resolved-but-empty shape (file indexed with
+            # zero symbols); gate this branch on tier rather than
+            # truthy-syms so the resolution stays tier-disclosable.
+            resolution_tier = file_tier
+            seed_ids = file_syms or set()
             # Fetch the canonical path for display
             frow = conn.execute("SELECT path FROM files WHERE id = ?", (file_id,)).fetchone()
             if frow:
@@ -77,8 +142,35 @@ def safe_zones(ctx, target, depth):
             # Try as symbol
             sym = find_symbol(conn, target)
             if sym is None:
+                if json_mode:
+                    # W1245 Pattern-2 variant-D: structured unresolved
+                    # envelope so MCP consumers see the same shape as
+                    # the resolved branches.
+                    unresolved_disclosure = resolution_disclosure("unresolved", target=target)
+                    click.echo(
+                        to_json(
+                            json_envelope(
+                                "safe-zones",
+                                summary={
+                                    "verdict": f"Symbol or file not found: {target}",
+                                    "partial_success": True,
+                                    "state": "not_found",
+                                    "internal_size": 0,
+                                    "boundary_size": 0,
+                                    **unresolved_disclosure,
+                                },
+                                internal_zone=[],
+                                boundary=[],
+                                **unresolved_disclosure,
+                            )
+                        )
+                    )
+                    raise SystemExit(1)
                 click.echo(f"Symbol or file not found: {target}")
                 raise SystemExit(1)
+            # W1245 \ W1249 Pattern-2 variant-D: ``find_symbol`` stamps
+            # ``_resolution_tier`` on the returned row.
+            resolution_tier = sym.get("_resolution_tier", "symbol")
             seed_ids = {sym["id"]}
             target_label = sym["qualified_name"] or sym["name"]
 
@@ -94,7 +186,20 @@ def safe_zones(ctx, target, depth):
         # Filter seed_ids to nodes present in the graph
         seed_ids = {s for s in seed_ids if s in G}
         if not seed_ids:
-            click.echo("Target symbol(s) not found in the dependency graph.")
+            verdict = "Target symbol(s) not found in the dependency graph."
+            if json_mode:
+                click.echo(
+                    to_json(
+                        json_envelope(
+                            "safe-zones",
+                            summary={"verdict": verdict, "internal_size": 0, "boundary_size": 0},
+                            internal_zone=[],
+                            boundary=[],
+                        )
+                    )
+                )
+            else:
+                click.echo(verdict)
             return
 
         # --- BFS forward (callees / downstream) and backward (callers / upstream) ---
@@ -108,8 +213,8 @@ def safe_zones(ctx, target, depth):
         # A boundary symbol is an internal node that has at least one
         # neighbor outside the internal zone.
         boundary_ids: set[int] = set()
-        external_caller_count: dict[int, int] = {}  # boundary_id -> count of external callers
-        external_callee_count: dict[int, int] = {}  # boundary_id -> count of external callees
+        external_caller_count: defaultdict[int, int] = defaultdict(int)  # boundary_id -> count of external callers
+        external_callee_count: defaultdict[int, int] = defaultdict(int)  # boundary_id -> count of external callees
 
         for nid in internal_ids:
             if nid not in G:
@@ -118,12 +223,12 @@ def safe_zones(ctx, target, depth):
             for succ in G.successors(nid):
                 if succ not in internal_ids:
                     boundary_ids.add(nid)
-                    external_callee_count[nid] = external_callee_count.get(nid, 0) + 1
+                    external_callee_count[nid] += 1
             # Check incoming edges from external nodes
             for pred in G.predecessors(nid):
                 if pred not in internal_ids:
                     boundary_ids.add(nid)
-                    external_caller_count[nid] = external_caller_count.get(nid, 0) + 1
+                    external_caller_count[nid] += 1
 
         # Strictly internal = internal minus boundary
         strictly_internal_ids = internal_ids - boundary_ids
@@ -172,6 +277,23 @@ def safe_zones(ctx, target, depth):
             ext_callees = external_callee_count.get(bid, 0)
             boundary_external_refs[bid] = ext_callers + ext_callees
 
+        # --- Build verdict ---
+        verdict = (
+            f"{zone_label}: {len(strictly_internal_ids)} internal, {len(boundary_ids)} boundary symbols "
+            f"in {len(affected_files)} file{'s' if len(affected_files) != 1 else ''}"
+        )
+        # W1245 Pattern-2 variant-D: suffix the verdict when the symbol-
+        # target resolver succeeded through a degraded tier so LAW-6
+        # single-line consumers still see the disclosure. Pattern-1
+        # Variant D Wave C adds the ``file_substring`` case: distinct
+        # from the exact-``file`` tier so agents can tell a substring
+        # LIKE-fallback match from a fully-resolved exact-path success.
+        if resolution_tier == "fuzzy":
+            verdict = f"{verdict} [fuzzy resolution]"
+        elif resolution_tier == "file_substring":
+            verdict = f"{verdict} [file substring match]"
+        disclosure = resolution_disclosure(resolution_tier, target=target_label)
+
         # --- JSON output ---
         if json_mode:
             internal_list = []
@@ -210,11 +332,16 @@ def safe_zones(ctx, target, depth):
                     json_envelope(
                         "safe-zones",
                         summary={
+                            "verdict": verdict,
                             "zone": zone_label,
                             "internal_symbols": len(strictly_internal_ids),
                             "boundary_symbols": len(boundary_ids),
                             "total_symbols": len(internal_ids),
                             "affected_files": len(affected_files),
+                            # W1245 Pattern-2 variant-D resolution disclosure.
+                            # Filters helper ``target`` to avoid clobbering the
+                            # explicit ``target=target_label`` kwarg below.
+                            **{k: v for k, v in disclosure.items() if k != "target"},
                         },
                         target=target_label,
                         depth=depth,
@@ -226,12 +353,17 @@ def safe_zones(ctx, target, depth):
                         affected_files=sorted(affected_files),
                         internal=internal_list,
                         boundary=boundary_list,
+                        # W1245 Pattern-2 variant-D resolution disclosure at
+                        # top level. ``target`` filtered to avoid collision
+                        # with the explicit ``target=target_label`` kwarg.
+                        **{k: v for k, v in disclosure.items() if k != "target"},
                     )
                 )
             )
             return
 
         # --- Text output ---
+        click.echo(f"VERDICT: {verdict}\n")
         click.echo(f"Safe zone analysis for `{target_label}`:\n")
         click.echo(f"Zone: {zone_label} ({zone_desc})\n")
 

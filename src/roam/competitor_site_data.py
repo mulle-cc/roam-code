@@ -1,7 +1,6 @@
 """Generate site data for the competitive landscape page.
 
 Source of truth:
-- reports/competitor_tracker.md (matrix + decision tables)
 - SCORING_RUBRIC (7 categories, 45 binary/tiered criteria, 100 pts total)
 - CRITERIA_DATA (per-competitor criterion values)
 """
@@ -11,8 +10,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
-from typing import Iterable
 
 # Tools included in the landscape page (code intelligence tools only).
 # Agents, IDEs, context packagers, and structural-grep utilities are excluded.
@@ -235,11 +234,11 @@ SCORING_RUBRIC = [
             },
             {"id": "free_tier", "label": "Free tier", "type": "binary", "max": 2},
             {
-                "id": "github_stars",
-                "label": "GitHub stars",
+                "id": "zero_config_setup",
+                "label": "Zero-config setup (install → insights)",
                 "type": "tiered",
                 "max": 3,
-                "tiers": [[0, 999, 0], [1000, 9999, 1], [10000, 49999, 2], [50000, None, 3]],
+                "tiers": {"one_command": 3, "light_config": 2, "heavy_config": 1, "hosted_only": 0},
             },
             {"id": "ci_cd_integration", "label": "CI/CD integration", "type": "binary", "max": 2},
             {"id": "ide_integration", "label": "IDE integration", "type": "binary", "max": 2},
@@ -259,7 +258,7 @@ SCORING_RUBRIC = [
             {"id": "sarif_output", "label": "SARIF output", "type": "binary", "max": 2},
             {
                 "id": "local_zero_api",
-                "label": "100% local / zero API keys",
+                "label": "Local source analysis / zero API keys",
                 "type": "binary",
                 "max": 2,
             },
@@ -320,7 +319,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "vuln_reachability": "graph",
         "dead_code": "dataflow",
         "dataflow_taint": "inter",
-        "languages_supported": 26,
+        "languages_supported": 27,
         "pagerank_centrality": True,
         "cycle_detection_scc": True,
         "community_detection": True,
@@ -332,22 +331,22 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "blame_ownership": True,
         "entropy_analysis": True,
         "pr_diff_risk": True,
-        "mcp_tools_count": 101,
+        "mcp_tools_count": 102,
         "json_structured_output": True,
         "token_budget": True,
         "tool_presets": True,
         "sarif_output": True,
-        "cli_commands_count": 136,
+        "cli_commands_count": 140,
         "compound_batch": True,
         "local_zero_api": True,
         "vuln_scanning": True,
         "reachability_from_vulns": True,
         "secret_detection": "remediation",
         "quality_gates": True,
-        "rule_count": 1049,
+        "rule_count": 2480,
         "open_source": "full",
         "free_tier": True,
-        "github_stars": 200,
+        "zero_config_setup": "one_command",
         "ci_cd_integration": True,
         "ide_integration": False,
         "multi_platform": True,
@@ -356,30 +355,33 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "multi_agent_partitioning": True,
         "structural_pattern_matching": True,
         "semantic_search": True,
-        "multi_repo_federation": False,
+        # roam ws: init / status / understand / context / resolve / trace
+        # / health subcommands provide cross-repo workspaces with API
+        # connection detection and cross-repo symbol paths.
+        "multi_repo_federation": True,
         "daemon_live_watch": True,
     },
     "CKB/CodeMCP": {
         "ast_parsing": True,
         "persistent_index": True,
         "call_graph": "cross_file",
-        "cognitive_complexity": False,
+        "cognitive_complexity": True,
         "vuln_reachability": "none",
         "dead_code": "reference",
         "dataflow_taint": "none",
         "languages_supported": 12,
         "pagerank_centrality": False,
-        "cycle_detection_scc": False,
+        "cycle_detection_scc": True,
         "community_detection": False,
         "topological_layers": False,
         "architecture_simulation": False,
         "topology_fingerprint": False,
-        "git_churn_hotspots": False,
+        "git_churn_hotspots": True,
         "co_change_coupling": False,
-        "blame_ownership": False,
+        "blame_ownership": True,
         "entropy_analysis": False,
         "pr_diff_risk": False,
-        "mcp_tools_count": 76,
+        "mcp_tools_count": 92,
         "json_structured_output": True,
         "token_budget": True,
         "tool_presets": True,
@@ -394,7 +396,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "full",
         "free_tier": True,
-        "github_stars": 400,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": False,
         "ide_integration": False,
         "multi_platform": True,
@@ -403,7 +405,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "multi_agent_partitioning": False,
         "structural_pattern_matching": False,
         "semantic_search": True,
-        "multi_repo_federation": False,
+        "multi_repo_federation": True,
         "daemon_live_watch": True,
     },
     "Serena MCP": {
@@ -441,7 +443,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "full",
         "free_tier": True,
-        "github_stars": 20500,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": False,
         "ide_integration": True,
         "multi_platform": True,
@@ -473,7 +475,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "blame_ownership": False,
         "entropy_analysis": False,
         "pr_diff_risk": False,
-        "mcp_tools_count": 34,
+        "mcp_tools_count": 15,
         "json_structured_output": True,
         "token_budget": False,
         "tool_presets": False,
@@ -488,7 +490,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 6500,
         "open_source": "partial",
         "free_tier": True,
-        "github_stars": 10200,
+        "zero_config_setup": "heavy_config",
         "ci_cd_integration": True,
         "ide_integration": True,
         "multi_platform": True,
@@ -530,12 +532,12 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "local_zero_api": True,
         "vuln_scanning": True,
         "reachability_from_vulns": True,
-        "secret_detection": "semantic",
+        "secret_detection": "none",
         "quality_gates": True,
         "rule_count": 3000,
         "open_source": "partial",
         "free_tier": True,
-        "github_stars": 8000,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": True,
         "ide_integration": True,
         "multi_platform": True,
@@ -552,7 +554,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "persistent_index": False,
         "call_graph": "none",
         "cognitive_complexity": False,
-        "vuln_reachability": "none",
+        "vuln_reachability": "graph",
         "dead_code": "none",
         "dataflow_taint": "inter",
         "languages_supported": 30,
@@ -567,7 +569,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "blame_ownership": False,
         "entropy_analysis": False,
         "pr_diff_risk": False,
-        "mcp_tools_count": 3,
+        "mcp_tools_count": 9,
         "json_structured_output": True,
         "token_budget": False,
         "tool_presets": False,
@@ -582,7 +584,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 3500,
         "open_source": "partial",
         "free_tier": True,
-        "github_stars": 11000,
+        "zero_config_setup": "one_command",
         "ci_cd_integration": True,
         "ide_integration": True,
         "multi_platform": True,
@@ -629,7 +631,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "full",
         "free_tier": True,
-        "github_stars": 5000,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": True,
         "ide_integration": True,
         "multi_platform": True,
@@ -676,7 +678,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "none",
         "free_tier": False,
-        "github_stars": 0,
+        "zero_config_setup": "hosted_only",
         "ci_cd_integration": False,
         "ide_integration": True,
         "multi_platform": False,
@@ -723,7 +725,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "none",
         "free_tier": False,
-        "github_stars": 0,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": False,
         "ide_integration": True,
         "multi_platform": False,
@@ -770,7 +772,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "none",
         "free_tier": False,
-        "github_stars": 0,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": False,
         "ide_integration": True,
         "multi_platform": False,
@@ -817,7 +819,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "full",
         "free_tier": True,
-        "github_stars": 25000,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": False,
         "ide_integration": True,
         "multi_platform": True,
@@ -864,7 +866,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "full",
         "free_tier": False,
-        "github_stars": 15000,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": False,
         "ide_integration": False,
         "multi_platform": True,
@@ -911,7 +913,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "full",
         "free_tier": True,
-        "github_stars": 50000,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": False,
         "ide_integration": False,
         "multi_platform": True,
@@ -958,7 +960,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "full",
         "free_tier": True,
-        "github_stars": 25000,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": False,
         "ide_integration": False,
         "multi_platform": True,
@@ -1005,7 +1007,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "full",
         "free_tier": True,
-        "github_stars": 20000,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": False,
         "ide_integration": True,
         "multi_platform": False,
@@ -1052,7 +1054,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "partial",
         "free_tier": False,
-        "github_stars": 10000,
+        "zero_config_setup": "heavy_config",
         "ci_cd_integration": True,
         "ide_integration": True,
         "multi_platform": True,
@@ -1099,7 +1101,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "full",
         "free_tier": True,
-        "github_stars": 200,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": False,
         "ide_integration": False,
         "multi_platform": True,
@@ -1146,7 +1148,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "none",
         "free_tier": False,
-        "github_stars": 3000,
+        "zero_config_setup": "hosted_only",
         "ci_cd_integration": True,
         "ide_integration": True,
         "multi_platform": False,
@@ -1193,7 +1195,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 50,
         "open_source": "none",
         "free_tier": False,
-        "github_stars": 500,
+        "zero_config_setup": "heavy_config",
         "ci_cd_integration": True,
         "ide_integration": True,
         "multi_platform": True,
@@ -1240,7 +1242,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "full",
         "free_tier": True,
-        "github_stars": 20000,
+        "zero_config_setup": "one_command",
         "ci_cd_integration": False,
         "ide_integration": False,
         "multi_platform": True,
@@ -1287,7 +1289,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "full",
         "free_tier": True,
-        "github_stars": 200,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": False,
         "ide_integration": False,
         "multi_platform": True,
@@ -1334,7 +1336,7 @@ CRITERIA_DATA: dict[str, dict[str, object]] = {
         "rule_count": 0,
         "open_source": "full",
         "free_tier": True,
-        "github_stars": 44000,
+        "zero_config_setup": "light_config",
         "ci_cd_integration": False,
         "ide_integration": False,
         "multi_platform": True,
@@ -1359,8 +1361,8 @@ MAP_METADATA: dict[str, dict[str, object]] = {
         "relationship": "self",
         "peer": True,
         "graph": "PageRank + Tarjan + Louvain + layers",
-        "note": "Graph algorithms (PageRank, SCC, Louvain, Fiedler) on tree-sitter ASTs fused with git history in SQLite. 99 MCP tools, 134 CLI commands.",
-        "version_evaluated": "11.0.0",
+        "note": "Graph algorithms (PageRank, SCC, Louvain, Fiedler) on tree-sitter ASTs fused with git history in SQLite. 259 MCP tools, 288 CLI commands. 19 Python idiom detectors (v12.7+). 54 algo detectors (12.40). Audit-trail commands: permit / postmortem / article-12-check.",
+        "version_evaluated": "12.48",
         "repo_url": "https://github.com/Cranot/roam-code",
     },
     "CKB/CodeMCP": {
@@ -1582,7 +1584,7 @@ def _repo_root() -> Path:
     start = Path(__file__).resolve()
     for parent in [start, *start.parents]:
         # Primary check: both reports dir and docs site exist
-        tracker = parent / "reports" / "competitor_tracker.md"
+        tracker = parent / "internal" / "competitor_tracker.md"
         site_dir = parent / "docs" / "site"
         if tracker.exists() and site_dir.exists():
             return parent
@@ -1594,7 +1596,7 @@ def _repo_root() -> Path:
 
 
 def default_tracker_path() -> Path:
-    return _repo_root() / "reports" / "competitor_tracker.md"
+    return _repo_root() / "internal" / "competitor_tracker.md"
 
 
 def default_output_path() -> Path:
@@ -1661,21 +1663,6 @@ def _parse_table_after_heading(lines: list[str], heading: str) -> tuple[list[str
     return headers, rows
 
 
-def _parse_table_after_any_heading(
-    lines: list[str],
-    headings: list[str],
-) -> tuple[str, list[str], list[dict[str, str]]]:
-    last_error: Exception | None = None
-    for heading in headings:
-        try:
-            headers, rows = _parse_table_after_heading(lines, heading)
-            return heading, headers, rows
-        except Exception as exc:  # pragma: no cover - defensive; exercised by fallback behavior
-            last_error = exc
-            continue
-    raise ValueError(f"None of the expected headings were found: {headings}") from last_error
-
-
 def _parse_yes(value: str) -> bool:
     cleaned = _strip_md(value).lower()
     return cleaned.startswith("yes")
@@ -1700,44 +1687,10 @@ def _normalize_category(raw_category: str, name: str) -> str:
     return "code_search"
 
 
-def _decision_entries(
-    rows: Iterable[dict[str, str]],
-    title_key: str,
-    detail_key: str,
-) -> list[dict[str, str]]:
-    entries: list[dict[str, str]] = []
-    for row in rows:
-        title = _strip_md(row.get(title_key, ""))
-        detail = _strip_md(row.get(detail_key, ""))
-        if title:
-            entries.append({"title": title, "detail": detail})
-    return entries
-
-
-def _find_section_line_range(lines: list[str], heading: str) -> tuple[int, int]:
-    start = _find_heading(lines, heading) + 1
-    end = len(lines)
-    for i in range(start, len(lines)):
-        if lines[i].startswith("## "):
-            end = i
-            break
-    return start, end
-
-
-def _parse_roam_trails(lines: list[str]) -> list[str]:
-    start, end = _find_section_line_range(lines, "## Where roam-code Trails")
-    items: list[str] = []
-    for line in lines[start:end]:
-        m = re.match(r"\s*\d+\.\s+(.*)$", line)
-        if m:
-            items.append(_strip_md(m.group(1)))
-    return items
-
-
 def _parse_matrix_confidence(lines: list[str]) -> dict[str, dict[str, object]]:
     heading = next((line for line in lines if line.startswith("## Matrix Recheck Log")), "")
     if not heading:
-        raise ValueError("Heading not found: ## Matrix Recheck Log")
+        return {}
     _, rows = _parse_table_after_heading(lines, heading)
     mapping: dict[str, dict[str, object]] = {}
 
@@ -1914,9 +1867,9 @@ def _matrix_to_competitors(
     confidence_map: dict[str, dict[str, object]],
     tracker_updated_iso: str,
 ) -> list[dict[str, object]]:
-    headers, rows = _parse_table_after_heading(lines, "## Master Comparison Table (18 Competitors)")
+    headers, rows = _parse_table_after_heading(lines, "## Feature Comparison Matrix (18 Tools)")
     if not rows:
-        raise ValueError("Master comparison table is empty")
+        raise ValueError("Feature comparison matrix table is empty")
 
     feature_col = headers[0]
     names = headers[1:]
@@ -1988,14 +1941,14 @@ def _append_ckb_from_leaderboard(
     confidence_map: dict[str, dict[str, object]],
     tracker_updated_iso: str,
 ) -> None:
-    _, rows = _parse_table_after_heading(lines, "## MCP Tool Count Leaderboard")
+    _, rows = _parse_table_after_heading(lines, "## MCP Tool Count Comparison")
     ckb_row = None
     for row in rows:
         if _strip_md(row.get("Tool", "")) == "CKB/CodeMCP":
             ckb_row = row
             break
     if ckb_row is None:
-        raise ValueError("CKB/CodeMCP row not found in MCP Tool Count Leaderboard")
+        raise ValueError("CKB/CodeMCP row not found in MCP Tool Count Comparison")
 
     if any(entry["name"] == "CKB/CodeMCP" for entry in competitors):
         return
@@ -2055,7 +2008,7 @@ def _append_extra_competitors(
             "name": name,
             "category": meta.get("category", "code_search"),
             "category_label": str(meta.get("category", "")),
-            "stars": str(criteria.get("github_stars", "N/A")),
+            "setup": str(criteria.get("zero_config_setup", "light_config")),
             "mcp": str(criteria.get("mcp_tools_count", "N/A")),
             "local": bool(criteria.get("local_zero_api", False)),
             "cli_commands": str(criteria.get("cli_commands_count", "N/A")),
@@ -2110,19 +2063,15 @@ def build_site_payload(tracker_path: Path | None = None) -> dict[str, object]:
         surface = collect_surface_counts()
         cli_counts = surface.get("cli", {})
         mcp_counts = surface.get("mcp", {})
-        canonical = int(cli_counts.get("canonical_commands", 0) or 0)
-        alias_count = int(cli_counts.get("alias_names", 0) or 0)
+        public = int(cli_counts.get("command_names", 0) or 0)
         mcp_tools = int(mcp_counts.get("registered_tools", 0) or 0)
         for entry in competitors:
             if entry.get("name") != "roam-code":
                 continue
             entry["mcp"] = str(mcp_tools)
-            if alias_count > 0:
-                entry["cli_commands"] = f"{canonical} canonical (+{alias_count} alias)"
-            else:
-                entry["cli_commands"] = str(canonical)
+            entry["cli_commands"] = f"{public} commands"
             break
-    except Exception:
+    except (ImportError, OSError, RuntimeError, SyntaxError, KeyError, TypeError, ValueError):
         # Do not fail payload generation if local surface-count parsing fails.
         pass
 
@@ -2172,24 +2121,13 @@ def build_site_payload(tracker_path: Path | None = None) -> dict[str, object]:
     }
 
 
-def write_site_payload(
-    output_path: Path | None = None,
-    tracker_path: Path | None = None,
-) -> dict[str, object]:
-    payload = build_site_payload(tracker_path=tracker_path)
-    target = output_path or default_output_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
-    return payload
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate competitor site data JSON.")
     parser.add_argument(
         "--tracker",
         type=Path,
         default=default_tracker_path(),
-        help="Path to reports/competitor_tracker.md",
+        help="Path to a competitor tracker markdown file (optional)",
     )
     parser.add_argument(
         "--out",
@@ -2209,19 +2147,19 @@ def main() -> int:
 
     if args.check:
         if not args.out.exists():
-            print(f"ERROR: output file does not exist: {args.out}")
+            sys.stderr.write(f"ERROR: output file does not exist: {args.out}\n")
             return 1
         existing = args.out.read_text(encoding="utf-8")
         if existing != rendered:
-            print(f"ERROR: {args.out} is out of date. Regenerate with:")
-            print(f"  python {Path(__file__).as_posix()} --tracker {args.tracker} --out {args.out}")
+            sys.stderr.write(f"ERROR: {args.out} is out of date. Regenerate with:\n")
+            sys.stderr.write(f"  python {Path(__file__).as_posix()} --tracker {args.tracker} --out {args.out}\n")
             return 1
-        print(f"OK: {args.out} is in sync.")
+        sys.stdout.write(f"OK: {args.out} is in sync.\n")
         return 0
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(rendered, encoding="utf-8")
-    print(f"Wrote {args.out}")
+    sys.stdout.write(f"Wrote {args.out}\n")
     return 0
 
 

@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import json
+import warnings
 
 import pytest
 from click.testing import CliRunner
 
 from roam.cli import cli
-from roam.output.formatter import json_envelope, summary_envelope
+from roam.output.formatter import json_envelope, strip_list_payloads
 
 # Import helpers from conftest
 from tests.conftest import invoke_cli
 
+pytestmark = pytest.mark.usefixtures("pinned_index_freshness_budget")
+
+
 # ---------------------------------------------------------------------------
-# Helper: build a minimal JSON envelope for testing summary_envelope
+# Helper: build a minimal JSON envelope for testing strip_list_payloads
 # ---------------------------------------------------------------------------
 
 
@@ -23,14 +27,14 @@ def _make_envelope(command="test", **extra):
 
 
 # ---------------------------------------------------------------------------
-# Unit tests for summary_envelope helper
+# Unit tests for strip_list_payloads helper
 # ---------------------------------------------------------------------------
 
 
-class TestSummaryEnvelope:
+class TestStripListPayloads:
     def test_strips_list_payloads(self):
         data = _make_envelope(items=[{"a": 1}, {"a": 2}], count=5)
-        result = summary_envelope(data)
+        result = strip_list_payloads(data)
         # Lists should be replaced (not present as full lists)
         assert "items" not in result
         # count is a scalar, should remain
@@ -40,7 +44,7 @@ class TestSummaryEnvelope:
 
     def test_adds_detail_available_flag(self):
         data = _make_envelope(items=[{"a": 1}])
-        result = summary_envelope(data)
+        result = strip_list_payloads(data)
         assert result["summary"]["detail_available"] is True
         # truncated is set only when non-empty lists were stripped
         assert result["summary"]["truncated"] is True
@@ -48,33 +52,33 @@ class TestSummaryEnvelope:
     def test_empty_lists_only_adds_detail_available_not_truncated(self):
         """When all lists are empty, only detail_available is added (no truncated)."""
         data = _make_envelope(items=[])
-        result = summary_envelope(data)
+        result = strip_list_payloads(data)
         assert result["summary"]["detail_available"] is True
         # truncated should NOT be set since nothing was actually stripped
         assert result["summary"].get("truncated") is not True
 
     def test_non_empty_lists_cause_truncated_flag(self):
         data = _make_envelope(items=[1, 2, 3], other=[4, 5])
-        result = summary_envelope(data)
+        result = strip_list_payloads(data)
         # Non-empty lists → truncated=True in summary
         assert result["summary"].get("truncated") is True
         assert result["summary"].get("detail_available") is True
 
     def test_preserves_scalar_payloads(self):
         data = _make_envelope(score=42, mode="full")
-        result = summary_envelope(data)
+        result = strip_list_payloads(data)
         assert result.get("score") == 42
         assert result.get("mode") == "full"
 
     def test_preserves_envelope_fields(self):
         data = _make_envelope()
-        result = summary_envelope(data)
+        result = strip_list_payloads(data)
         for field in ("command", "schema", "schema_version", "version", "project", "_meta"):
             assert field in result, f"expected {field} in summary envelope"
 
     def test_empty_lists_handled(self):
         data = _make_envelope(items=[])
-        result = summary_envelope(data)
+        result = strip_list_payloads(data)
         # Empty list → stripped from result, detail_available is set
         assert "items" not in result
         assert result["summary"]["detail_available"] is True
@@ -84,20 +88,102 @@ class TestSummaryEnvelope:
     def test_no_lists_no_truncated_flag(self):
         """When there are no list-valued fields, truncated is not set."""
         data = _make_envelope(scalar=42)
-        result = summary_envelope(data)
+        result = strip_list_payloads(data)
         assert result["summary"].get("truncated") is not True
         assert result["summary"]["detail_available"] is True
 
     def test_summary_dict_preserved_intact(self):
         data = _make_envelope(items=[1, 2])
         data["summary"]["health_score"] = 77
-        result = summary_envelope(data)
+        result = strip_list_payloads(data)
         assert result["summary"]["health_score"] == 77
 
     def test_non_list_nested_payload_preserved(self):
         data = _make_envelope(thresholds={"p70": 10, "p90": 20})
-        result = summary_envelope(data)
+        result = strip_list_payloads(data)
         assert result.get("thresholds") == {"p70": 10, "p90": 20}
+
+
+# ---------------------------------------------------------------------------
+# Task #57: summary.truncation_reason disambiguates the two independent
+# truncation mechanisms. ``truncated: true`` alone used to mean either "the
+# JSON token budget forced a drop" (involuntary, budget_truncate_json) or
+# "this --detail-aware command elided its lists by default" (intentional,
+# strip_list_payloads) with no way to tell which without inference. Both
+# now stamp a distinguishing summary.truncation_reason.
+# ---------------------------------------------------------------------------
+
+
+class TestTruncationReasonDisclosure:
+    def test_budget_path_sets_reason_budget(self):
+        """budget_truncate_json (INVOLUNTARY) stamps truncation_reason='budget'."""
+        from roam.output.formatter import budget_truncate_json
+
+        data = {
+            "command": "cycles",
+            "summary": {"verdict": "ok", "cycle_count": 5},
+            "cycles": [{"id": i, "path": "x" * 100} for i in range(200)],
+        }
+        result = budget_truncate_json(data, 100)
+        assert result["summary"]["truncated"] is True
+        assert result["summary"]["truncation_reason"] == "budget"
+        # W1327 invariant preserved unchanged: budget truncation is
+        # incomplete relative to the request, so partial_success is True.
+        assert result["summary"]["partial_success"] is True
+
+    def test_detail_mode_path_sets_reason_detail_mode(self):
+        """strip_list_payloads (INTENTIONAL) stamps truncation_reason='detail_mode'."""
+        data = _make_envelope(items=[1, 2, 3])
+        result = strip_list_payloads(data)
+        assert result["summary"]["truncated"] is True
+        assert result["summary"]["truncation_reason"] == "detail_mode"
+        # The per-command partial_success discipline (7 commands, their own
+        # tests) is NOT touched by this helper — must stay untouched here.
+        assert result["summary"].get("partial_success") is not True
+
+    def test_no_truncation_sets_no_reason(self):
+        """A clean, untruncated envelope carries no truncation_reason at all."""
+        from roam.output.formatter import budget_truncate_json
+
+        data = _make_envelope(items=[])
+        budget_result = budget_truncate_json(data, 0)
+        assert "truncation_reason" not in budget_result.get("summary", {})
+
+        detail_result = strip_list_payloads(_make_envelope(items=[]))
+        assert "truncation_reason" not in detail_result.get("summary", {})
+
+    def test_both_paths_are_distinguishable_by_reason_alone(self):
+        """The defect under test: two mechanisms both set truncated=True,
+        so a consumer branching only on `truncated` cannot tell them apart.
+        `truncation_reason` must resolve the ambiguity without requiring
+        the consumer to infer meaning from `partial_success` or from which
+        command was called."""
+        from roam.output.formatter import budget_truncate_json
+
+        budget_data = {
+            "command": "cycles",
+            "summary": {"verdict": "ok"},
+            "cycles": [{"id": i, "path": "x" * 100} for i in range(200)],
+        }
+        budget_result = budget_truncate_json(budget_data, 100)
+
+        detail_result = strip_list_payloads(_make_envelope(items=[1, 2, 3]))
+
+        # Both fire the shared `truncated` flag ...
+        assert budget_result["summary"]["truncated"] is True
+        assert detail_result["summary"]["truncated"] is True
+        # ... but the reason is never ambiguous between them.
+        assert budget_result["summary"]["truncation_reason"] == "budget"
+        assert detail_result["summary"]["truncation_reason"] == "detail_mode"
+        assert budget_result["summary"]["truncation_reason"] != detail_result["summary"]["truncation_reason"]
+        # And the reason alone recovers what partial_success cannot: both
+        # commands could plausibly report partial_success=False (a
+        # --detail-elided command always does), yet one lost data it was
+        # asked for and the other did not.
+        assert {budget_result["summary"]["truncation_reason"], detail_result["summary"]["truncation_reason"]} == {
+            "budget",
+            "detail_mode",
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -139,15 +225,15 @@ class TestDetailFlagParsing:
 # ---------------------------------------------------------------------------
 
 
-class TestSummaryEnvelopeOutput:
-    """Test that summary_envelope JSON output is valid and compact."""
+class TestStripListPayloadsOutput:
+    """Test that strip_list_payloads JSON output is valid and compact."""
 
     def test_summary_json_is_valid_with_non_empty_lists(self):
         data = _make_envelope(
             cycles=[{"id": 1}, {"id": 2}],
             god_components=[{"name": "Foo"}],
         )
-        result = summary_envelope(data)
+        result = strip_list_payloads(data)
         # Must be JSON-serializable
         serialized = json.dumps(result)
         parsed = json.loads(serialized)
@@ -161,7 +247,7 @@ class TestSummaryEnvelopeOutput:
     def test_summary_has_no_large_lists(self):
         many_items = [{"n": i} for i in range(100)]
         data = _make_envelope(items=many_items)
-        result = summary_envelope(data)
+        result = strip_list_payloads(data)
         # items list should not be in result (stripped to save tokens)
         assert "items" not in result
         # truncated flag should be set since we stripped a non-empty list
@@ -169,19 +255,27 @@ class TestSummaryEnvelopeOutput:
         assert result["summary"]["detail_available"] is True
 
     def test_detail_mode_keeps_lists_untouched(self):
-        """When summary_envelope is NOT called, full data remains."""
+        """When strip_list_payloads is NOT called, full data remains."""
         data = _make_envelope(items=[1, 2, 3])
-        # Without calling summary_envelope, lists stay
+        # Without calling strip_list_payloads, lists stay
         assert data["items"] == [1, 2, 3]
 
     def test_summary_is_subset_of_detail_keys(self):
-        """Summary envelope should have a subset of detail envelope keys."""
+        """Summary envelope should have a subset of detail envelope keys.
+
+        W1008: ``list_counts`` is a derived top-level key surfaced by
+        ``strip_list_payloads`` to disclose what it stripped. It's not
+        in the original envelope; it's a strip-time annotation (same
+        category as the ``summary.detail_available`` / ``summary.truncated``
+        flags). Treat as part of the strip contract, not a payload field.
+        """
         data = _make_envelope(items=[1, 2, 3], extra=[4, 5])
-        summary = summary_envelope(data)
-        # All keys in summary (except summary dict changes) should exist in original
+        summary = strip_list_payloads(data)
+        # All keys in summary (except summary dict changes + strip-time
+        # disclosure annotations) should exist in original.
         for k in summary:
             if k not in ("items", "extra"):  # these were stripped
-                assert k in data or k == "summary"
+                assert k in data or k in ("summary", "list_counts")
 
 
 # ---------------------------------------------------------------------------
@@ -196,14 +290,36 @@ class TestHealthProgressiveDisclosure:
         result = invoke_cli(runner, ["health"], cwd=indexed_project)
         assert "VERDICT:" in result.output
 
-    def test_health_summary_mode_is_shorter_than_detail(self, indexed_project, monkeypatch):
+    @pytest.mark.parametrize("summary_warning", [False, True])
+    def test_health_summary_mode_is_shorter_than_detail(self, indexed_project, monkeypatch, summary_warning):
         monkeypatch.chdir(indexed_project)
         runner = CliRunner()
+        if summary_warning:
+            from roam.commands import cmd_health
+
+            original = cmd_health.algebraic_connectivity
+            calls = []
+
+            def with_warning(*args, **kwargs):
+                # Model a GC-time resource diagnostic in only the first call;
+                # preserve real analysis without leaking an actual connection.
+                if not calls:
+                    warnings.warn("unclosed sqlite.Connection probe " + "x" * 600, ResourceWarning)
+                calls.append(True)
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(cmd_health, "algebraic_connectivity", with_warning)
         result_summary = invoke_cli(runner, ["health"], cwd=indexed_project)
         result_detail = invoke_cli(runner, ["--detail", "health"], cwd=indexed_project)
-        # Detail output should be >= summary output length
-        assert len(result_detail.output) >= len(result_summary.output), (
-            f"detail ({len(result_detail.output)} chars) should be >= summary ({len(result_summary.output)} chars)"
+        assert result_summary.exit_code == result_detail.exit_code == 0
+        if summary_warning:
+            assert len(calls) == 2
+            assert "unclosed sqlite.Connection probe" in result_summary.stderr
+            assert "unclosed sqlite.Connection probe" not in result_summary.stdout
+            assert "unclosed sqlite.Connection probe" not in result_detail.stderr
+        # Compare the disclosed report, not unrelated diagnostics on stderr.
+        assert len(result_detail.stdout) >= len(result_summary.stdout), (
+            f"detail ({len(result_detail.stdout)} chars) should be >= summary ({len(result_summary.stdout)} chars)"
         )
 
     def test_health_json_summary_has_detail_available(self, indexed_project, monkeypatch):
@@ -346,8 +462,14 @@ class TestLayersProgressiveDisclosure:
         runner = CliRunner()
         result = invoke_cli(runner, ["layers"], cwd=indexed_project)
         assert result.exit_code == 0
-        # Summary mode should not show individual layer symbol breakdown but hint for --detail
-        assert "use --detail" in result.output or "No layers" in result.output
+        # Summary mode should not show individual layer symbol breakdown but hint for --detail.
+        # DOG.1 (2026-04-29) reworded "use --detail" to "run `roam --detail layers`"
+        # because `--detail` is a group-level flag, not a subcommand option.
+        assert (
+            "roam --detail layers" in result.output
+            or "use --detail" in result.output  # belt-and-braces for older builds
+            or "No layers" in result.output
+        )
 
     def test_layers_detail_shows_violations(self, indexed_project, monkeypatch):
         monkeypatch.chdir(indexed_project)
@@ -502,8 +624,8 @@ class TestProgressiveDisclosureConsistency:
         # Summary strips all list fields and detail_available adds ~30 chars to summary.
         # Detail keeps all list fields (even empty ones like "cycles": []).
         # The detail fields stripped in summary should outweigh the metadata added.
-        assert len(result_summary.output) <= len(result_detail.output), (
-            f"{cmd}: summary output ({len(result_summary.output)}) longer than detail ({len(result_detail.output)})"
+        assert len(result_summary.stdout) <= len(result_detail.stdout), (
+            f"{cmd}: summary output ({len(result_summary.stdout)}) longer than detail ({len(result_detail.stdout)})"
         )
 
     @pytest.mark.parametrize("cmd", ["health", "dead", "layers", "clusters"])
@@ -514,8 +636,8 @@ class TestProgressiveDisclosureConsistency:
         result_detail = invoke_cli(runner, ["--detail", cmd], cwd=indexed_project)
         assert result_summary.exit_code == 0, f"{cmd} summary failed: {result_summary.output}"
         assert result_detail.exit_code == 0, f"{cmd} detail failed: {result_detail.output}"
-        assert len(result_summary.output) <= len(result_detail.output), (
-            f"{cmd}: summary text ({len(result_summary.output)}) longer than detail ({len(result_detail.output)})"
+        assert len(result_summary.stdout) <= len(result_detail.stdout), (
+            f"{cmd}: summary text ({len(result_summary.stdout)}) longer than detail ({len(result_detail.stdout)})"
         )
 
     @pytest.mark.parametrize("cmd", ["health", "dead", "layers", "clusters"])

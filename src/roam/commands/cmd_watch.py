@@ -1,18 +1,31 @@
-"""Watch mode: poll for file changes and auto-re-index."""
+"""Watch mode: poll for file changes and auto-re-index.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because ``roam watch`` is a long-running process, not a stateless
+invocation; SARIF emission is incompatible with the stateless one-shot
+schema. The watcher's signals are consumed by other roam commands +
+agent runtimes directly from disk on the next invocation; SARIF would
+be redundant. See action.yml _SUPPORTED_SARIF allowlist + W1181-audit
+memo.
+"""
 
 from __future__ import annotations
 
 import json
 import queue
+import sqlite3
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index
 from roam.db.connection import db_exists, find_project_root, open_db
 
@@ -28,7 +41,7 @@ def load_tracked_files(project_root: Path) -> dict[str, float]:
         with open_db(readonly=True, project_root=project_root) as conn:
             rows = conn.execute("SELECT path, mtime FROM files").fetchall()
         return {row[0]: (row[1] or 0.0) for row in rows}
-    except Exception:
+    except (click.ClickException, sqlite3.Error):
         return {}
 
 
@@ -77,14 +90,14 @@ def detect_changes(
 def discover_current_files(project_root: Path) -> list[str]:
     """Discover source files on disk via the same logic as the indexer.
 
-    Falls back to an empty list on any error so the watcher degrades
+    Falls back to an empty list on filesystem errors so the watcher degrades
     gracefully when called before the project is fully initialised.
     """
     try:
         from roam.index.discovery import discover_files
 
         return discover_files(project_root)
-    except Exception:
+    except OSError:
         return []
 
 
@@ -109,8 +122,8 @@ def _guardian_drift_summary(
     max_files: int = 250,
 ) -> dict:
     """Return compact ownership-drift summary for architecture guardian mode."""
-    from roam.commands.cmd_codeowners import find_codeowners, parse_codeowners, resolve_owners
     from roam.commands.cmd_drift import compute_drift_score, compute_file_ownership
+    from roam.commands.codeowners_helpers import find_codeowners, parse_codeowners, resolve_owners
 
     co_path = find_codeowners(project_root)
     if co_path is None:
@@ -175,7 +188,7 @@ def collect_guardian_snapshot(
     drift_threshold: float = 0.5,
 ) -> dict:
     """Collect a continuous architecture-guardian snapshot."""
-    from roam.commands.cmd_trend import _analyze_trends, _trend_verdict
+    from roam.commands.cmd_trends import _analyze_trends, _trend_verdict
     from roam.commands.metrics_history import append_snapshot, get_snapshots
 
     with open_db(readonly=False, project_root=project_root) as conn:
@@ -305,7 +318,7 @@ class WebhookBridge:
                 break
         return out
 
-    def stats(self) -> dict:
+    def bridge_stats(self) -> dict:
         with self._lock:
             accepted = self._accepted
         return {
@@ -326,6 +339,16 @@ class WebhookBridge:
                 # Keep daemon mode quiet unless the user asked for verbose logs.
                 return
 
+            def send_response(self, status: int) -> None:
+                # Explicit wrappers so these inherited stdlib methods resolve.
+                super().send_response(status)
+
+            def send_header(self, keyword: str, value: str) -> None:
+                super().send_header(keyword, value)
+
+            def end_headers(self) -> None:
+                super().end_headers()
+
             def _json(self, status: int, payload: dict) -> None:
                 body = json.dumps(payload, sort_keys=True).encode("utf-8")
                 self.send_response(status)
@@ -337,7 +360,7 @@ class WebhookBridge:
             def do_GET(self):  # noqa: N802
                 parsed = urllib.parse.urlparse(self.path)
                 if parsed.path == "/health":
-                    payload = {"ok": True, **bridge.stats()}
+                    payload = {"ok": True, **bridge.bridge_stats()}
                     self._json(200, payload)
                     return
                 self._json(404, {"ok": False, "error": "not found"})
@@ -356,7 +379,7 @@ class WebhookBridge:
                 length = 0
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
-                except Exception:
+                except (TypeError, ValueError):
                     length = 0
                 raw = self.rfile.read(max(0, min(length, 1_000_000))) if length > 0 else b""
 
@@ -366,7 +389,7 @@ class WebhookBridge:
                         decoded = json.loads(raw.decode("utf-8"))
                         if isinstance(decoded, dict):
                             payload = decoded
-                    except Exception:
+                    except (UnicodeDecodeError, json.JSONDecodeError):
                         payload = {}
 
                 event = (
@@ -404,7 +427,7 @@ class WebhookBridge:
         )
         self._thread.start()
 
-    def stop(self) -> None:
+    def shutdown(self) -> None:
         """Stop the background webhook server."""
         if self._server is None:
             return
@@ -454,6 +477,138 @@ class DebounceAccumulator:
         return result
 
 
+def _need_force(webhook_events: list, webhook_force: bool) -> bool:
+    """does the current event batch require a forced re-index?"""
+    has_explicit = any(bool(evt.get("force")) for evt in webhook_events if isinstance(evt, dict))
+    return has_explicit or (webhook_force and bool(webhook_events))
+
+
+def _scan_disk_changes(_discover, project_root: Path, tracked: dict, quiet: bool):
+    """discover + diff disk state, optionally print per-file lines."""
+    current_paths = _discover()
+    current_disk = scan_disk_mtimes(current_paths, project_root)
+    added, modified, removed = detect_changes(tracked, current_disk)
+    changed = added + modified + removed
+    if changed and not quiet:
+        for path in added:
+            click.echo(f"  + {path}")
+        for path in modified:
+            click.echo(f"  ~ {path}")
+        for path in removed:
+            click.echo(f"  - {path}")
+    return tracked, changed
+
+
+def _label_webhook_events(webhook_events: list, quiet: bool) -> list[str]:
+    """turn webhook event dicts into ``<webhook:name>`` labels."""
+    if not webhook_events:
+        return []
+    labels = [
+        f"<webhook:{str(evt.get('event', 'webhook')).strip() or 'webhook'}>"
+        for evt in webhook_events
+        if isinstance(evt, dict)
+    ]
+    if labels and not quiet:
+        for label in labels:
+            click.echo(f"  * {label}")
+    return labels
+
+
+def _refresh_tracked_after_reindex(project_root: Path, prev_file_count: int, quiet: bool):
+    """reload tracked-files state and emit a status line."""
+    tracked = load_tracked_files(project_root)
+    new_count = len(tracked)
+    if not quiet:
+        click.echo(f"Re-index complete. Watching {new_count} files.")
+    elif new_count != prev_file_count:
+        click.echo(f"Re-indexed. Watching {new_count} files.")
+    return tracked, new_count
+
+
+def _run_guardian_step(_guardian_collect, _guardian_write, guardian_report: str, quiet: bool) -> None:
+    """collect + write a guardian snapshot, log the verdict."""
+    try:
+        payload = _guardian_collect()
+        if guardian_report:
+            _guardian_write(payload)
+        if quiet:
+            return
+        gate_state = "PASS" if payload.get("gates", {}).get("health_gate_pass") else "FAIL"
+        click.echo(
+            "Guardian: health={} trend={} drift={} ({})".format(
+                payload.get("current", {}).get("health_score", "n/a"),
+                payload.get("trend", {}).get("verdict", "n/a"),
+                payload.get("drift", {}).get("drift_files", "n/a"),
+                gate_state,
+            )
+        )
+    except Exception as exc:
+        if not quiet:
+            click.echo(f"Guardian update failed: {exc}")
+
+
+@dataclass
+class _PollDeps:
+    """Injectable callables for poll_loop.
+
+    Build with for_project() for production; pass stubs directly in tests.
+    """
+
+    sleep: Callable = time.sleep
+    discover: Callable = lambda: []
+    reindex: Callable = lambda force=False: None
+    external_events: Callable = lambda: []
+    guardian_collect: Callable = lambda: {}
+    guardian_write: Callable = lambda payload: None
+
+    @classmethod
+    def for_project(
+        cls,
+        project_root: Path,
+        guardian_health_gate: float,
+        guardian_drift_threshold: float,
+        guardian_report: str,
+        *,
+        external_events: Callable | None = None,
+    ) -> _PollDeps:
+        return cls(
+            sleep=time.sleep,
+            discover=lambda: discover_current_files(project_root),
+            reindex=lambda force=False: run_incremental_index(project_root, quiet=True, force=force),
+            external_events=external_events or (lambda: []),
+            guardian_collect=lambda: collect_guardian_snapshot(
+                project_root=project_root,
+                health_gate=guardian_health_gate,
+                drift_threshold=guardian_drift_threshold,
+            ),
+            guardian_write=lambda payload: (
+                append_guardian_report(Path(guardian_report), payload) if guardian_report else None
+            ),
+        )
+
+
+def _on_debounce_fire(
+    acc: DebounceAccumulator,
+    pending_force: bool,
+    quiet: bool,
+    guardian: bool,
+    guardian_report: str,
+    project_root: Path,
+    file_count: int,
+    deps: _PollDeps,
+) -> tuple[dict[str, float], int, bool]:
+    """Execute a debounced re-index + optional guardian snapshot. Returns (tracked, file_count, pending_force=False)."""
+    batch = acc.flush()
+    if not quiet:
+        mode_label = "force re-indexing" if pending_force else "re-indexing"
+        click.echo(f"Changed: {len(batch)} event(s) -- {mode_label}...")
+    deps.reindex(force=pending_force)
+    tracked, file_count = _refresh_tracked_after_reindex(project_root, file_count, quiet)
+    if guardian or guardian_report:
+        _run_guardian_step(deps.guardian_collect, deps.guardian_write, guardian_report, quiet)
+    return tracked, file_count, False
+
+
 def poll_loop(
     project_root: Path,
     interval: float,
@@ -463,58 +618,26 @@ def poll_loop(
     webhook_force: bool = False,
     guardian: bool = False,
     guardian_report: str = "",
-    guardian_health_gate: float = 70.0,
-    guardian_drift_threshold: float = 0.5,
     *,
-    _sleep=time.sleep,
-    _discover=None,
-    _reindex=None,
-    _external_events=None,
-    _guardian_collect=None,
-    _guardian_write=None,
+    deps: _PollDeps | None = None,
 ) -> None:
     """Run the watch loop until interrupted.
 
     Args:
-        project_root: Root directory to watch.
-        interval:     Poll interval in seconds.
-        debounce:     Quiet-period window in seconds before triggering re-index.
-        quiet:        Suppress per-file change messages when True.
-        webhook_only: When True, skip file polling and only process webhook triggers.
+        project_root:  Root directory to watch.
+        interval:      Poll interval in seconds.
+        debounce:      Quiet-period window in seconds before triggering re-index.
+        quiet:         Suppress per-file change messages when True.
+        webhook_only:  When True, skip file polling and only process webhook triggers.
         webhook_force: Force full rebuild for webhook-triggered refreshes.
-        guardian:     Enable continuous architecture guardian snapshots.
+        guardian:      Enable continuous architecture guardian snapshots.
         guardian_report:
-                      Optional JSONL path for compliance-ready guardian artifacts.
-        guardian_health_gate:
-                      Health-score gate threshold tracked in guardian payload.
-        guardian_drift_threshold:
-                      Drift threshold used in guardian ownership summary.
-        _sleep:       Injectable sleep function (for testing).
-        _discover:    Injectable file-discovery callable (for testing).
-        _reindex:     Injectable re-index callable (for testing).
-        _external_events:
-                      Injectable callable returning queued webhook events.
-        _guardian_collect:
-                      Injectable guardian collector callable (for testing).
-        _guardian_write:
-                      Injectable guardian writer callable (for testing).
+                       Optional JSONL path for compliance-ready guardian artifacts.
+        deps:          Injectable callables; build with _PollDeps.for_project() for
+                       production, or pass _PollDeps with stubs in tests.
     """
-    if _discover is None:
-        _discover = lambda: discover_current_files(project_root)
-    if _reindex is None:
-        _reindex = lambda force=False: run_incremental_index(project_root, quiet=True, force=force)
-    if _external_events is None:
-        _external_events = lambda: []
-    if _guardian_collect is None:
-        _guardian_collect = lambda: collect_guardian_snapshot(
-            project_root=project_root,
-            health_gate=guardian_health_gate,
-            drift_threshold=guardian_drift_threshold,
-        )
-    if _guardian_write is None:
-        _guardian_write = lambda payload: (
-            append_guardian_report(Path(guardian_report), payload) if guardian_report else None
-        )
+    if deps is None:
+        deps = _PollDeps.for_project(project_root, 70.0, 0.5, guardian_report)
 
     acc = DebounceAccumulator(window=debounce)
 
@@ -528,81 +651,47 @@ def poll_loop(
     pending_force = False
 
     while True:
-        _sleep(interval)
+        deps.sleep(interval)
+
+        webhook_events = deps.external_events() or []
+        pending_force = pending_force or _need_force(webhook_events, webhook_force)
 
         changed: list[str] = []
-        webhook_events = _external_events() or []
-        force_needed = any(bool(evt.get("force")) for evt in webhook_events if isinstance(evt, dict))
-        force_needed = force_needed or (webhook_force and bool(webhook_events))
-        pending_force = pending_force or force_needed
-
         if not webhook_only:
-            # Discover current files on disk
-            current_paths = _discover()
-            current_disk = scan_disk_mtimes(current_paths, project_root)
-
-            added, modified, removed = detect_changes(tracked, current_disk)
-            changed.extend(added + modified + removed)
-
-            if changed and not quiet:
-                for path in added:
-                    click.echo(f"  + {path}")
-                for path in modified:
-                    click.echo(f"  ~ {path}")
-                for path in removed:
-                    click.echo(f"  - {path}")
-
-        if webhook_events:
-            webhook_labels = [
-                f"<webhook:{str(evt.get('event', 'webhook')).strip() or 'webhook'}>"
-                for evt in webhook_events
-                if isinstance(evt, dict)
-            ]
-            changed.extend(webhook_labels)
-            if not quiet:
-                for label in webhook_labels:
-                    click.echo(f"  * {label}")
+            tracked, disk_changes = _scan_disk_changes(deps.discover, project_root, tracked, quiet)
+            changed.extend(disk_changes)
+        changed.extend(_label_webhook_events(webhook_events, quiet))
 
         if changed:
             acc.add(changed)
 
-        now = time.monotonic()
-        if acc.should_fire(now):
-            batch = acc.flush()
-            if not quiet:
-                mode_label = "force re-indexing" if pending_force else "re-indexing"
-                click.echo(f"Changed: {len(batch)} event(s) -- {mode_label}...")
-            _reindex(force=pending_force)
-            pending_force = False
-            # Refresh tracked state from DB after re-index
-            tracked = load_tracked_files(project_root)
-            new_count = len(tracked)
-            if not quiet:
-                click.echo(f"Re-index complete. Watching {new_count} files.")
-            elif new_count != file_count:
-                click.echo(f"Re-indexed. Watching {new_count} files.")
-            file_count = new_count
-
-            if guardian or guardian_report:
-                try:
-                    guard_payload = _guardian_collect()
-                    if guardian_report:
-                        _guardian_write(guard_payload)
-                    if not quiet:
-                        gate_state = "PASS" if guard_payload.get("gates", {}).get("health_gate_pass") else "FAIL"
-                        click.echo(
-                            "Guardian: health={} trend={} drift={} ({})".format(
-                                guard_payload.get("current", {}).get("health_score", "n/a"),
-                                guard_payload.get("trend", {}).get("verdict", "n/a"),
-                                guard_payload.get("drift", {}).get("drift_files", "n/a"),
-                                gate_state,
-                            )
-                        )
-                except Exception as exc:
-                    if not quiet:
-                        click.echo(f"Guardian update failed: {exc}")
+        if acc.should_fire(time.monotonic()):
+            tracked, file_count, pending_force = _on_debounce_fire(
+                acc,
+                pending_force,
+                quiet,
+                guardian,
+                guardian_report,
+                project_root,
+                file_count,
+                deps,
+            )
 
 
+@roam_capability(
+    name="watch",
+    category="getting-started",
+    summary="Watch for file changes and auto-re-index incrementally",
+    maturity="stable",
+    mcp_expose=False,
+    mcp_preset=("core",),
+    side_effect=True,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=False,
+    ai_safe=True,
+    requires_index=False,
+)
 @click.command("watch")
 @click.option(
     "--interval",
@@ -703,12 +792,26 @@ def watch(
 ):
     """Watch for file changes and auto-re-index incrementally.
 
-    Uses polling (no external dependencies). Debounces rapid bursts of
+    Uses polling (no external dependencies).  Debounces rapid bursts of
     changes and only re-indexes what actually changed.
     Optional webhook bridge mode allows CI/webhook systems to trigger
     refreshes without shelling into the process.
 
+    Use ``--guardian`` for continuous architecture health snapshots
+    (JSONL audit trail of health score, cycles, drift, and layer
+    violations after each re-index).
+
     Press Ctrl+C to stop.
+
+    \b
+    Examples:
+      roam watch
+      roam watch --interval 5 --debounce 2
+      roam watch --guardian --guardian-health-gate 80
+      roam watch --webhook-port 8765 --webhook-secret mytoken
+
+    See also ``index`` (one-shot reindex), ``hooks`` (git hook setup),
+    and ``health`` (the score the guardian gate enforces).
     """
     project_root = find_project_root()
     bridge: WebhookBridge | None = None
@@ -748,12 +851,16 @@ def watch(
             webhook_force=webhook_force,
             guardian=guardian,
             guardian_report=guardian_report,
-            guardian_health_gate=guardian_health_gate,
-            guardian_drift_threshold=guardian_drift_threshold,
-            _external_events=(bridge.drain_events if bridge else None),
+            deps=_PollDeps.for_project(
+                project_root,
+                guardian_health_gate,
+                guardian_drift_threshold,
+                guardian_report,
+                external_events=(bridge.drain_events if bridge else None),
+            ),
         )
     except KeyboardInterrupt:
         click.echo("\nWatch stopped.")
     finally:
         if bridge is not None:
-            bridge.stop()
+            bridge.shutdown()

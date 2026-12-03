@@ -1,4 +1,14 @@
-"""Analyze a file's internal structure and suggest decomposition."""
+"""Analyze a file's internal structure and suggest decomposition.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because split outputs are invocation-scoped decomposition
+recommendations (candidate split boundaries inside one file ranked by
+cohesion / coupling) — not per-location code violations. The
+recommendation describes a structural reorganization opportunity, not
+a defect at a source coordinate. See ``cmd_cut`` for the parallel
+graph-partition boundary disclosure pattern (W1224) + action.yml
+_SUPPORTED_SARIF allowlist + W1224-audit memo.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +18,7 @@ from collections import Counter
 import click
 import networkx as nx
 
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index, file_not_found_hint
 from roam.db.connection import open_db
 from roam.output.formatter import abbrev_kind, json_envelope, to_json
@@ -34,13 +45,13 @@ def _label_group(symbols):
         "new",
         "run",
     }
-    word_counts: dict[str, int] = {}
+    word_counts: Counter[str] = Counter()
     for s in symbols:
         parts = _split_re.findall(s["name"])
         for p in parts:
             w = p.lower()
             if len(w) >= 3 and w not in _stop:
-                word_counts[w] = word_counts.get(w, 0) + 1
+                word_counts[w] += 1
 
     if not word_counts:
         return "misc"
@@ -70,19 +81,33 @@ def _label_suffix(symbols, exclude_word):
         "new",
         "run",
     }
-    word_counts: dict[str, int] = {}
+    word_counts: Counter[str] = Counter()
     for s in symbols:
         parts = _split_re.findall(s["name"])
         for p in parts:
             w = p.lower()
             if len(w) >= 3 and w not in _stop and w != exclude_word:
-                word_counts[w] = word_counts.get(w, 0) + 1
+                word_counts[w] += 1
     if not word_counts:
         return None
     top = sorted(word_counts.items(), key=lambda x: -x[1])
     return top[0][0]
 
 
+@roam_capability(
+    name="split",
+    category="refactoring",
+    summary="Analyze a file's internal structure and suggest how to split it",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core", "refactor"),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command()
 @click.argument("path")
 @click.option("--min-group", default=2, show_default=True, help="Minimum symbols per group")
@@ -90,10 +115,14 @@ def _label_suffix(symbols, exclude_word):
 def split(ctx, path, min_group):
     """Analyze a file's internal structure and suggest how to split it.
 
+    Unlike ``clusters`` (which partitions the whole codebase into modules),
+    this command analyzes one file's internal structure for decomposition.
+
     Shows natural symbol groups within a file based on call/reference
     patterns, with coupling metrics and extraction suggestions.
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
+    token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
     ensure_index()
 
     path = path.replace("\\", "/")
@@ -106,6 +135,21 @@ def split(ctx, path, min_group):
                 (f"%{path}",),
             ).fetchone()
         if frow is None:
+            if json_mode:
+                click.echo(
+                    to_json(
+                        json_envelope(
+                            "split",
+                            summary={
+                                "verdict": f"file not found: '{path}'",
+                                "error": "file_not_found",
+                            },
+                            file=path,
+                            hint=file_not_found_hint(path),
+                        )
+                    )
+                )
+                raise SystemExit(1)
             click.echo(file_not_found_hint(path))
             raise SystemExit(1)
 
@@ -121,12 +165,18 @@ def split(ctx, path, min_group):
         ).fetchall()
 
         if len(symbols) < 3:
+            _split_path = frow["path"].split("/")[-1] if "/" in frow["path"] else frow["path"]
             if json_mode:
                 click.echo(
                     to_json(
                         json_envelope(
                             "split",
-                            summary={"groups": 0, "total_symbols": len(symbols)},
+                            summary={
+                                "verdict": f"{_split_path}: too few symbols to analyze ({len(symbols)})",
+                                "groups": 0,
+                                "total_symbols": len(symbols),
+                            },
+                            budget=token_budget,
                             path=frow["path"],
                             groups=[],
                             message="Too few symbols to analyze",
@@ -134,6 +184,8 @@ def split(ctx, path, min_group):
                     )
                 )
             else:
+                click.echo(f"VERDICT: {_split_path}: too few symbols to analyze ({len(symbols)})")
+                click.echo()
                 click.echo(f"File has only {len(symbols)} symbols — too few to analyze.")
             return
 
@@ -281,16 +333,27 @@ def split(ctx, path, min_group):
                 tgt_name = sym_by_id[e["target_id"]]["name"]
                 cross_detail.setdefault(pair, []).append({"source": src_name, "target": tgt_name, "kind": e["kind"]})
 
+        _split_fname = frow["path"].split("/")[-1] if "/" in frow["path"] else frow["path"]
+        if len(extractable) > 0:
+            _split_verdict = (
+                f"{_split_fname}: {len(extractable)} split candidates "
+                f"({len(group_data)} groups, {len(symbols)} symbols)"
+            )
+        else:
+            _split_verdict = f"{_split_fname}: no split candidates ({len(group_data)} groups, {len(symbols)} symbols)"
+
         if json_mode:
             click.echo(
                 to_json(
                     json_envelope(
                         "split",
                         summary={
+                            "verdict": _split_verdict,
                             "groups": len(group_data),
                             "total_symbols": len(symbols),
                             "extractable": len(extractable),
                         },
+                        budget=token_budget,
                         path=frow["path"],
                         total_symbols=len(symbols),
                         total_intra_edges=len(intra_edges),
@@ -351,6 +414,8 @@ def split(ctx, path, min_group):
             return
 
         # --- Text output ---
+        click.echo(f"VERDICT: {_split_verdict}")
+        click.echo()
         click.echo(f"=== Split analysis: {frow['path']} ===")
         click.echo(
             f"  {len(symbols)} symbols, {len(intra_edges)} internal edges, "

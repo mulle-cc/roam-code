@@ -47,7 +47,31 @@ class RubyExtractor(LanguageExtractor):
 
     _ATTR_METHODS = frozenset({"attr_reader", "attr_writer", "attr_accessor"})
 
-    def _walk_symbols(self, node, source, symbols, parent_name):
+    def _check_visibility_modifier(self, node, source) -> str | None:
+        """Return "private"|"protected"|"public" if this is a bare visibility call, else None."""
+        method_node = node.child_by_field_name("method")
+        if method_node is None:
+            return None
+        method_name = self.node_text(method_node, source)
+        if method_name not in ("private", "protected", "public"):
+            return None
+        if node.child_by_field_name("receiver") is not None:
+            return None
+        args_node = node.child_by_field_name("arguments")
+        if args_node is not None:
+            # Has args — could be `private :foo` (handled in ref extraction) or
+            # `private def foo; end` (inline visibility).  Walk the arg children
+            # for an inline method definition and extract it with the right visibility.
+            for arg in args_node.children:
+                if arg.type == "method":
+                    return method_name  # signal: inline def follows
+            return None
+        return method_name
+
+    _VISIBILITY_KEYWORDS = frozenset({"private", "protected", "public"})
+
+    def _walk_symbols(self, node, source, symbols, parent_name, _visibility: str = "public"):
+        visibility = _visibility
         for child in node.children:
             ntype = child.type
             if ntype == "module":
@@ -55,15 +79,30 @@ class RubyExtractor(LanguageExtractor):
             elif ntype == "class":
                 self._extract_class(child, source, symbols, parent_name)
             elif ntype == "method":
-                self._extract_method(child, source, symbols, parent_name)
+                self._extract_method(child, source, symbols, parent_name, visibility)
             elif ntype == "singleton_method":
-                self._extract_singleton_method(child, source, symbols, parent_name)
+                self._extract_singleton_method(child, source, symbols, parent_name, visibility)
             elif ntype == "assignment":
                 self._extract_assignment(child, source, symbols, parent_name)
+            elif ntype == "identifier":
+                # Bare `private` / `protected` / `public` statement.
+                kw = self.node_text(child, source)
+                if kw in self._VISIBILITY_KEYWORDS:
+                    visibility = kw
             elif ntype == "call":
-                self._maybe_extract_attr(child, source, symbols, parent_name)
+                new_vis = self._check_visibility_modifier(child, source)
+                if new_vis is not None:
+                    # Inline `private def foo; end` form.
+                    visibility = new_vis
+                    args_node = child.child_by_field_name("arguments")
+                    if args_node is not None:
+                        for arg in args_node.children:
+                            if arg.type == "method":
+                                self._extract_method(arg, source, symbols, parent_name, visibility)
+                else:
+                    self._maybe_extract_attr(child, source, symbols, parent_name)
             elif ntype in ("body_statement", "program", "then", "else", "begin"):
-                self._walk_symbols(child, source, symbols, parent_name)
+                self._walk_symbols(child, source, symbols, parent_name, visibility)
 
     def _extract_module(self, node, source, symbols, parent_name):
         name_node = node.child_by_field_name("name")
@@ -139,7 +178,7 @@ class RubyExtractor(LanguageExtractor):
         if body:
             self._walk_symbols(body, source, symbols, qualified)
 
-    def _extract_method(self, node, source, symbols, parent_name):
+    def _extract_method(self, node, source, symbols, parent_name, visibility: str = "public"):
         name_node = node.child_by_field_name("name")
         if name_node is None:
             return
@@ -159,13 +198,13 @@ class RubyExtractor(LanguageExtractor):
                 qualified_name=qualified,
                 signature=sig,
                 docstring=self.get_docstring(node, source),
-                visibility="public",
-                is_exported=True,
+                visibility=visibility,
+                is_exported=visibility == "public",
                 parent_name=parent_name,
             )
         )
 
-    def _extract_singleton_method(self, node, source, symbols, parent_name):
+    def _extract_singleton_method(self, node, source, symbols, parent_name, visibility: str = "public"):
         name_node = node.child_by_field_name("name")
         if name_node is None:
             return
@@ -190,8 +229,8 @@ class RubyExtractor(LanguageExtractor):
                 qualified_name=qualified,
                 signature=sig,
                 docstring=self.get_docstring(node, source),
-                visibility="public",
-                is_exported=True,
+                visibility=visibility,
+                is_exported=visibility == "public",
                 parent_name=parent_name,
             )
         )
@@ -264,56 +303,68 @@ class RubyExtractor(LanguageExtractor):
 
     def _walk_refs(self, node, source, refs, scope_name):
         for child in node.children:
-            ntype = child.type
-            if ntype == "call":
-                self._extract_call(child, source, refs, scope_name)
-            elif ntype == "constant":
-                # Standalone constant reference (e.g. using a class name)
-                name = self.node_text(child, source)
-                refs.append(
-                    self._make_reference(
-                        target_name=name,
-                        kind="reference",
-                        line=child.start_point[0] + 1,
-                        source_name=scope_name,
-                    )
-                )
-            elif ntype == "scope_resolution":
-                # SomeModule::SomeClass
-                name_node = child.child_by_field_name("name")
-                if name_node:
-                    name = self.node_text(name_node, source)
-                    refs.append(
-                        self._make_reference(
-                            target_name=name,
-                            kind="reference",
-                            line=child.start_point[0] + 1,
-                            source_name=scope_name,
-                        )
-                    )
-            else:
-                new_scope = scope_name
-                if ntype == "module":
-                    n = child.child_by_field_name("name")
-                    if n:
-                        mname = self.node_text(n, source)
-                        new_scope = f"{scope_name}::{mname}" if scope_name else mname
-                elif ntype == "class":
-                    n = child.child_by_field_name("name")
-                    if n:
-                        cname = self.node_text(n, source)
-                        new_scope = f"{scope_name}::{cname}" if scope_name else cname
-                elif ntype == "method":
-                    n = child.child_by_field_name("name")
-                    if n:
-                        fname = self.node_text(n, source)
-                        new_scope = f"{scope_name}#{fname}" if scope_name else fname
-                elif ntype == "singleton_method":
-                    n = child.child_by_field_name("name")
-                    if n:
-                        fname = self.node_text(n, source)
-                        new_scope = f"{scope_name}.{fname}" if scope_name else fname
-                self._walk_refs(child, source, refs, new_scope)
+            self._collect_refs_for_child(child, source, refs, scope_name)
+
+    def _collect_refs_for_child(self, child, source, refs, scope_name):
+        """Dispatch one child to the right reference or scope handler."""
+        ntype = child.type
+        if ntype == "call":
+            self._extract_call(child, source, refs, scope_name)
+        elif ntype == "constant":
+            self._append_constant_ref(child, source, refs, scope_name)
+        elif ntype == "scope_resolution":
+            self._append_scope_resolution_ref(child, source, refs, scope_name)
+        else:
+            new_scope = self._derive_child_scope(child, source, scope_name)
+            self._walk_refs(child, source, refs, new_scope)
+
+    def _append_constant_ref(self, node, source, refs, scope_name):
+        """Record a standalone constant reference."""
+        name = self.node_text(node, source)
+        refs.append(
+            self._make_reference(
+                target_name=name,
+                kind="reference",
+                line=node.start_point[0] + 1,
+                source_name=scope_name,
+            )
+        )
+
+    def _append_scope_resolution_ref(self, node, source, refs, scope_name):
+        """Record a SomeModule::SomeClass style reference."""
+        name_node = node.child_by_field_name("name")
+        if name_node is None:
+            return
+        name = self.node_text(name_node, source)
+        refs.append(
+            self._make_reference(
+                target_name=name,
+                kind="reference",
+                line=node.start_point[0] + 1,
+                source_name=scope_name,
+            )
+        )
+
+    def _derive_child_scope(self, child, source, scope_name):
+        """Compute the Ruby qualified name to use when recursing into a child."""
+        ntype = child.type
+        if ntype == "module":
+            return self._scoped_name(child, source, scope_name, "::")
+        if ntype == "class":
+            return self._scoped_name(child, source, scope_name, "::")
+        if ntype == "method":
+            return self._scoped_name(child, source, scope_name, "#")
+        if ntype == "singleton_method":
+            return self._scoped_name(child, source, scope_name, ".")
+        return scope_name
+
+    def _scoped_name(self, node, source, scope_name, separator):
+        """Build a qualified name from an optional parent scope and a node name."""
+        name_node = node.child_by_field_name("name")
+        if name_node is None:
+            return scope_name
+        local_name = self.node_text(name_node, source)
+        return f"{scope_name}{separator}{local_name}" if scope_name else local_name
 
     def _extract_call(self, node, source, refs, scope_name):
         """Extract method calls, require/require_relative, include/extend."""
@@ -334,6 +385,22 @@ class RubyExtractor(LanguageExtractor):
         # Handle include and extend
         if method_name in ("include", "extend") and receiver_node is None:
             self._extract_include_extend(node, method_name, args_node, source, refs, scope_name)
+            return
+
+        # Handle visibility modifiers: private/protected/public :symbol
+        if method_name in ("private", "protected", "public") and receiver_node is None and args_node:
+            for arg in args_node.children:
+                if arg.type == "simple_symbol":
+                    sym = self.node_text(arg, source).lstrip(":")
+                    if sym:
+                        refs.append(
+                            self._make_reference(
+                                target_name=sym,
+                                kind="call",
+                                line=arg.start_point[0] + 1,
+                                source_name=scope_name,
+                            )
+                        )
             return
 
         # Regular method call

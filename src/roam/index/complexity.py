@@ -13,8 +13,9 @@ Computes multi-factor complexity metrics for functions/methods:
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass, field
 
-# ── Node-type mappings per language family ────────────────────────────
+# -- Node-type mappings per language family ----------------------------
 
 # Control flow nodes that increment complexity AND increase nesting
 _CONTROL_FLOW = {
@@ -27,20 +28,13 @@ _CONTROL_FLOW = {
     "with_statement",
     "match_statement",
     # JS/TS
-    "if_statement",
-    "for_statement",
     "for_in_statement",
-    "while_statement",
     "do_statement",
     "switch_statement",
-    "try_statement",
     "catch_clause",
     # Java/C#/Go/Rust
-    "for_statement",
     "enhanced_for_statement",
     "foreach_statement",
-    "while_statement",
-    "do_statement",
     "if_expression",
     "match_expression",
     # General
@@ -223,7 +217,7 @@ def _merge(target: dict, source_r: dict):
     target["callback_depth"] = max(target["callback_depth"], source_r["callback_depth"])
 
 
-# ── Halstead metrics ────────────────────────────────────────────────
+# -- Halstead metrics ------------------------------------------------
 
 # Operator node types (control flow, assignments, calls, etc.)
 _OPERATOR_TYPES = {
@@ -384,7 +378,7 @@ def _find_function_node(tree, line_start: int, line_end: int):
     return _search(root)
 
 
-def compute_symbol_complexity(tree, source: bytes, line_start: int, line_end: int) -> dict:
+def compute_symbol_complexity(tree, source: bytes, line_start: int, line_end: int, *, func_node=None) -> dict:
     """Compute complexity metrics for a single symbol.
 
     Args:
@@ -392,10 +386,15 @@ def compute_symbol_complexity(tree, source: bytes, line_start: int, line_end: in
         source: raw source bytes
         line_start: 1-indexed start line of the symbol
         line_end: 1-indexed end line of the symbol
+        func_node: pre-located function AST node. When supplied, skips the
+            ``_find_function_node`` lookup — caller has already done it
+            (e.g. ``compute_and_store`` which uses the same node twice
+            per iteration). Pass ``None`` to do the lookup here.
 
     Returns dict with all metric fields, or None if symbol node not found.
     """
-    func_node = _find_function_node(tree, line_start, line_end)
+    if func_node is None:
+        func_node = _find_function_node(tree, line_start, line_end)
     if func_node is None:
         # Fall back: compute from source line range
         return _complexity_from_source(source, line_start, line_end)
@@ -481,7 +480,7 @@ def _complexity_from_source(source: bytes, line_start: int, line_end: int) -> di
     }
 
 
-# ── Math signal extraction (piggybacks on per-symbol AST walk) ──────
+# -- Math signal extraction (piggybacks on per-symbol AST walk) ------
 
 # Loop node types (cross-language)
 _LOOP_NODES = {
@@ -503,8 +502,13 @@ _SUBSCRIPT_NODES = {
     "bracket_access",
 }
 
-# Comparison operator tokens
-_COMPARE_OPS = {"<", ">", "<=", ">=", "==", "!=", "<>"}
+# Comparison operator tokens. ``===`` / ``!==`` are PHP/JS strict-
+# equality (semantically equality with type check); treating them as
+# "compare" lets PHP nested-lookup callers (e.g.
+# InsuranceReportController::annualFundSummary) reach the detector
+# triplet — without my new ``loop_eq_with_dependent_write`` signal they
+# wouldn't be useful FP-prone signals on their own.
+_COMPARE_OPS = {"<", ">", "<=", ">=", "==", "!=", "<>", "===", "!=="}
 
 # Augmented assignment node types and tokens
 _AUGMENTED_ASSIGN_NODES = {"augmented_assignment"}
@@ -526,192 +530,454 @@ _LOOP_LOOKUP_CALLS = {
     "IndexOf",
 }
 
+# A known mutating collection method invalidates invariance of its receiver,
+# even when the call has no arguments. This is not alias/purity analysis.
+_COLLECTION_MUTATORS = {
+    "push",
+    "pop",
+    "shift",
+    "unshift",
+    "splice",
+    "sort",
+    "reverse",
+    "fill",
+    "copyWithin",
+    "add",
+    "set",
+    "delete",
+    "clear",
+    "append",
+    "extend",
+    "insert",
+    "remove",
+    "discard",
+    "update",
+}
+
+# Lowercase qualified calls whose result can change without changing arguments.
+# Shared with the detector so older indexed leaf signals are also filtered.
+_VOLATILE_LOOP_CALLS = frozenset(
+    {
+        "time.monotonic",
+        "time.time",
+        "time.perf_counter",
+        "monotonic",
+        "perf_counter",
+        "random.random",
+        "random.randrange",
+        "random.randint",
+        "random.uniform",
+        "date.now",
+        "performance.now",
+        "math.random",
+        "crypto.randomuuid",
+        "crypto.getrandomvalues",
+        "process.hrtime",
+        "process.hrtime.bigint",
+    }
+)
+
+
+@dataclass
+class _MathSignalState:
+    symbol_lower: str = ""
+    max_loop_depth: int = 0
+    has_nested: bool = False
+    calls_in_loops: list[str] = field(default_factory=list)
+    calls_in_loops_qualified: list[str] = field(default_factory=list)
+    subscript_in_loops: bool = False
+    has_self_call: bool = False
+    self_call_count: int = 0
+    loop_with_compare: bool = False
+    loop_with_accumulator: bool = False
+    loop_with_multiplication: bool = False
+    loop_with_modulo: bool = False
+    str_concat_in_loop: bool = False
+    loop_invariant_calls: list[str] = field(default_factory=list)
+    loop_lookup_calls: list[str] = field(default_factory=list)
+    front_ops_in_loop: bool = False
+    loop_bound_small: bool = False
+    # Discriminator for the nested-lookup detector: True iff some loop
+    # body contains an `if` whose condition is an equality comparing two
+    # DIFFERENT per-iteration variables and whose then-branch contains a
+    # write (assignment or call) that references at least one of those
+    # variables. This is the structural fingerprint of an O(n*m) hash-
+    # joinable lookup; streaming-output and matrix-traversal patterns
+    # never match. See `detect_nested_lookup` for usage.
+    loop_eq_with_dependent_write: bool = False
+
+
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _operator_tokens(node, source: bytes) -> list[str]:
+    return [
+        source[child.start_byte : child.end_byte].decode("utf-8", errors="replace")
+        for child in node.children
+        if not child.is_named
+    ]
+
+
+def _enter_loop(node, source: bytes, loop_depth: int, loop_vars: set[str], state: _MathSignalState):
+    new_depth = loop_depth + 1
+    state.max_loop_depth = max(state.max_loop_depth, new_depth)
+    if new_depth >= 2:
+        state.has_nested = True
+    if _is_bounded_loop(node, source):
+        state.loop_bound_small = True
+    return new_depth, loop_vars | _extract_loop_vars(node, source) | _loop_written_names(node, source)
+
+
+def _loop_written_names(node, source: bytes) -> set[str]:
+    """Treat loop-local writes as varying, including derived temporaries.
+
+    This is deliberately conservative: even an assignment of a constant
+    inside the loop is not proof that hoisting its consumers is safe.
+    """
+    names: set[str] = set()
+    stack = list(node.named_children)
+    while stack:
+        child = stack.pop()
+        if child.type in _FUNCTION_NODES:
+            continue
+        if child.type in {"call", "call_expression"} and _call_target_name(child, source) in _COLLECTION_MUTATORS:
+            receiver = _call_receiver_node(child)
+            pending = [receiver] if receiver is not None else []
+            while pending:
+                item = pending.pop()
+                if item.type in {"identifier", "this", "super"}:
+                    names.add(source[item.start_byte : item.end_byte].decode("utf-8", errors="replace"))
+                pending.extend(item.named_children)
+        if child.type in {
+            "assignment",
+            "augmented_assignment",
+            "assignment_expression",
+            "augmented_assignment_expression",
+            "variable_declarator",
+            "update_expression",
+        }:
+            target = (
+                child.child_by_field_name("left")
+                or child.child_by_field_name("name")
+                or child.child_by_field_name("argument")
+            )
+            if target is not None:
+                # Include the receiver of a field/subscript write: mutating
+                # obj.x also invalidates calls consuming obj or obj.x.
+                pending = [target]
+                while pending:
+                    item = pending.pop()
+                    if item.type in {"identifier", "this", "super", "shorthand_property_identifier_pattern"}:
+                        names.add(source[item.start_byte : item.end_byte].decode("utf-8", errors="replace"))
+                    pending.extend(item.named_children)
+        stack.extend(child.named_children)
+    return names
+
+
+def _is_same_function_call(node, source: bytes, state: _MathSignalState) -> bool:
+    name = _call_target_name(node, source)
+    if not name or name.lower() != state.symbol_lower:
+        return False
+    receiver = _call_receiver_node(node)
+    if receiver is None:
+        return True
+    return source[receiver.start_byte : receiver.end_byte].decode("utf-8", errors="replace") in {"self", "this", "cls"}
+
+
+def _record_self_call(node, source: bytes, state: _MathSignalState) -> None:
+    name = _call_target_name(node, source)
+    if name and state.symbol_lower and _is_same_function_call(node, source, state):
+        state.has_self_call = True
+        state.self_call_count += 1
+
+
+def _lookup_is_membership_test(node, source: bytes, name: str) -> bool:
+    """JS indexOf produces a position; only a sentinel comparison proves membership.
+
+    Assigning/returning the index (or comparing it to an arbitrary position)
+    requires its numeric value, which Set.has cannot preserve. Keep this
+    conservative rather than assuming dataflow through derived temporaries.
+    """
+    if name in {"includes", "indexOf", "lastIndexOf"}:
+        args = _call_args_node(node)
+        if args is None or len([child for child in args.named_children if child.type != "comment"]) != 1:
+            # fromIndex searches a subrange, not the whole collection.
+            return False
+        receiver = _call_receiver_node(node)
+        pending = [receiver] if receiver is not None else []
+        while pending:
+            child = pending.pop()
+            if child.type in {"call", "call_expression", "new_expression"}:
+                # A fresh/dynamic receiver may differ on every iteration.
+                return False
+            pending.extend(child.named_children)
+    if name not in {"indexOf", "lastIndexOf"}:
+        return True
+    expression = node
+    while expression.parent is not None and expression.parent.type == "parenthesized_expression":
+        expression = expression.parent
+    parent = expression.parent
+    if parent is None or parent.type != "binary_expression":
+        return False
+    left = parent.child_by_field_name("left")
+    right = parent.child_by_field_name("right")
+    if left is None or right is None:
+        return False
+    operators = _operator_tokens(parent, source)
+    if len(operators) != 1:
+        return False
+    operator = operators[0]
+    if left == expression:
+        sentinel = source[right.start_byte : right.end_byte].decode("utf-8", errors="replace").replace(" ", "")
+    elif right == expression:
+        sentinel = source[left.start_byte : left.end_byte].decode("utf-8", errors="replace").replace(" ", "")
+        operator = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(operator, operator)
+    else:
+        return False
+    return (sentinel == "-1" and operator in {"==", "===", "!=", "!==", ">", "<="}) or (
+        sentinel == "0" and operator in {">=", "<"}
+    )
+
+
+def _call_has_volatile_input(node, source: bytes) -> bool:
+    """Include nested receivers/arguments: Math.random().toString() varies too."""
+    stack = [node]
+    while stack:
+        child = stack.pop()
+        if child.type in _FUNCTION_NODES:
+            continue
+        if child.type in {"call", "call_expression"}:
+            qualified = _call_target_qualified(child, source) or ""
+            if qualified.lower() in _VOLATILE_LOOP_CALLS:
+                return True
+        stack.extend(child.named_children)
+    return False
+
+
+def _record_loop_call(node, source: bytes, loop_vars: set[str], state: _MathSignalState) -> None:
+    name = _call_target_name(node, source)
+    qualified = _call_target_qualified(node, source)
+    if name:
+        state.calls_in_loops.append(name)
+        if state.symbol_lower and _is_same_function_call(node, source, state):
+            state.has_self_call = True
+            state.self_call_count += 1
+    if qualified:
+        state.calls_in_loops_qualified.append(qualified)
+    if not name:
+        return
+
+    receiver_uses_loop = _call_receiver_uses_loop_vars(node, source, loop_vars)
+    args_use_loop = _call_args_use_loop_vars(node, source, loop_vars)
+    if loop_vars and not (receiver_uses_loop or args_use_loop) and not _call_has_volatile_input(node, source):
+        state.loop_invariant_calls.append(qualified or name)
+    if (
+        name in _LOOP_LOOKUP_CALLS
+        and loop_vars
+        and not receiver_uses_loop
+        and args_use_loop
+        and _lookup_is_membership_test(node, source, name)
+    ):
+        state.loop_lookup_calls.append(qualified or name)
+    if _is_front_operation_call(node, source, name):
+        state.front_ops_in_loop = True
+
+
+def _record_compare_ops(node, source: bytes, state: _MathSignalState) -> None:
+    for op in _operator_tokens(node, source):
+        if op in _COMPARE_OPS:
+            state.loop_with_compare = True
+        if op in _MULTIPLY_OPS:
+            state.loop_with_multiplication = True
+        if op in _MODULO_OPS:
+            state.loop_with_modulo = True
+
+
+def _record_augmented_assignment(node, source: bytes, string_vars: set[str], state: _MathSignalState) -> None:
+    state.loop_with_accumulator = True
+    for op in _operator_tokens(node, source):
+        if op in _MULTIPLY_OPS:
+            state.loop_with_multiplication = True
+        if op in _MODULO_OPS:
+            state.loop_with_modulo = True
+    target = _augmented_assign_target(node, source)
+    if target and target in string_vars:
+        state.str_concat_in_loop = True
+
+
+def _record_expression_ops(node, source: bytes, state: _MathSignalState) -> None:
+    for op in _operator_tokens(node, source):
+        if op in _AUGMENTED_ASSIGN_OPS:
+            state.loop_with_accumulator = True
+        if op in _MULTIPLY_OPS:
+            state.loop_with_multiplication = True
+        if op in _MODULO_OPS:
+            state.loop_with_modulo = True
+
+
+def _record_loop_node(node, source: bytes, loop_vars: set[str], string_vars: set[str], state: _MathSignalState) -> None:
+    ntype = node.type
+    if ntype in ("call_expression", "call"):
+        _record_loop_call(node, source, loop_vars, state)
+    if ntype in _SUBSCRIPT_NODES:
+        state.subscript_in_loops = True
+    if ntype in ("binary_expression", "comparison_operator"):
+        _record_compare_ops(node, source, state)
+    if ntype in _AUGMENTED_ASSIGN_NODES:
+        _record_augmented_assignment(node, source, string_vars, state)
+    elif ntype in ("binary_expression", "assignment_expression", "expression_statement"):
+        _record_expression_ops(node, source, state)
+
+
+def _resolve_loop_body(node):
+    """Return the body child of a loop node, or None if not identifiable."""
+    body_node = None
+    try:
+        body_node = node.child_by_field_name("body")
+    except (AttributeError, TypeError):
+        # tree-sitter node API varies by grammar/binding: an alternate
+        # binding may lack ``child_by_field_name`` (AttributeError) or
+        # differ in signature (TypeError). Genuine bugs propagate.
+        body_node = None
+    if body_node is None:
+        # Fallback for grammars that don't expose ``body`` as a
+        # field: take the last block-like child as the body.
+        for child in reversed(node.children):
+            if child.type in (
+                "block",
+                "compound_statement",
+                "statement_block",
+                "do_block",
+                "suite",
+            ):
+                body_node = child
+                break
+    return body_node
+
+
+def _walk_loop_children(node, body_node, new_depth, loop_depth, new_loop_vars, loop_vars, walk):
+    """Walk loop children: body at ``new_depth``; head/iterator at ``loop_depth``.
+
+    ``==`` not ``is`` — tree-sitter returns a fresh Python wrapper from
+    ``child_by_field_name`` even when the underlying C-level node is
+    identical to one in ``.children``. Identity check would always be
+    False and we'd walk the body at the outer depth.
+    """
+    for child in node.children:
+        if child == body_node:
+            walk(child, new_depth, new_loop_vars)
+        else:
+            walk(child, loop_depth, loop_vars)
+
+
+def _record_node_signals(
+    node,
+    ntype: str,
+    source: bytes,
+    loop_depth: int,
+    loop_vars: set[str],
+    string_vars: set[str],
+    state: _MathSignalState,
+) -> None:
+    """Record algorithmic signals for one non-loop, non-function node."""
+    if loop_depth > 0:
+        _record_loop_node(node, source, loop_vars, string_vars, state)
+        # Nested-lookup discriminator: when we see an ``if`` inside a
+        # loop body, check whether its condition compares two
+        # different loop iter vars for equality and whether the
+        # then-branch writes to one of them. This is the structural
+        # tell that separates a real hash-joinable lookup from a
+        # streaming-output O(n*m) (e.g. CSV row*col emission).
+        if ntype == "if_statement" and not state.loop_eq_with_dependent_write:
+            _check_equality_with_dependent_write(node, source, loop_vars, state)
+    if loop_depth == 0 and ntype in ("call_expression", "call"):
+        _record_self_call(node, source, state)
+
+
+def _walk_loop(node, source: bytes, loop_depth: int, loop_vars: set[str], state: _MathSignalState, walk) -> None:
+    """Enter a loop and walk its children at the correct loop depth.
+
+    Responsibility: preserve signal fidelity when entering a loop,
+    including the grammar fallback that walks all children if no
+    identifiable body exists.
+    """
+    new_depth, new_loop_vars = _enter_loop(node, source, loop_depth, loop_vars, state)
+    body_node = _resolve_loop_body(node)
+    if body_node is not None:
+        _walk_loop_children(node, body_node, new_depth, loop_depth, new_loop_vars, loop_vars, walk)
+        return
+    # Last-resort: preserve old behaviour (walk all children at
+    # increased depth) so we don't silently drop signals on languages
+    # whose grammar we don't recognise here.
+    for child in node.children:
+        walk(child, new_depth, new_loop_vars)
+
+
+def _walk_nested_function(node, func_node, walk) -> None:
+    """Walk a nested function body with a fresh loop scope.
+
+    Responsibility: isolate nested function scopes from the enclosing
+    loop so callbacks and parameter defaults are not mis-attributed to
+    the outer loop context.
+    """
+    for child in node.children:
+        walk(child, 0, set())
+
 
 def _extract_math_signals(func_node, source: bytes, symbol_name: str) -> dict:
     """Walk a function AST node once and extract algorithmic signals.
 
     Returns a dict suitable for storing in the ``math_signals`` table.
     """
-    max_loop_depth = 0
-    has_nested = False
-    calls_in_loops: list[str] = []
-    calls_in_loops_qualified: list[str] = []
-    subscript_in_loops = False
-    has_self_call = False
-    self_call_count = 0
-    loop_with_compare = False
-    loop_with_accumulator = False
-    loop_with_multiplication = False
-    loop_with_modulo = False
-    str_concat_in_loop = False
-    loop_invariant_calls: list[str] = []
-    loop_lookup_calls: list[str] = []
-    front_ops_in_loop = False
-    loop_bound_small = False
-
-    symbol_lower = symbol_name.lower() if symbol_name else ""
-
     # --- Pre-scan: find variables initialized to string literals ---
     # This enables detection of quadratic string building (str += in loop)
     string_vars: set[str] = set()
     _scan_string_inits(func_node, source, string_vars)
+    state = _MathSignalState(symbol_lower=symbol_name.lower() if symbol_name else "")
 
     def _walk(node, loop_depth: int, loop_vars: set[str]):
-        nonlocal max_loop_depth, has_nested, subscript_in_loops
-        nonlocal has_self_call, self_call_count
-        nonlocal loop_with_compare, loop_with_accumulator
-        nonlocal loop_with_multiplication, loop_with_modulo
-        nonlocal str_concat_in_loop, front_ops_in_loop
-        nonlocal loop_bound_small
-
         ntype = node.type
 
-        # --- Loop entry ---
         if ntype in _LOOP_NODES:
-            new_depth = loop_depth + 1
-            if new_depth > max_loop_depth:
-                max_loop_depth = new_depth
-            if new_depth >= 2:
-                has_nested = True
-            # Extract loop variable names and check for bounded iteration
-            lv = _extract_loop_vars(node, source)
-            new_loop_vars = loop_vars | lv
-            if _is_bounded_loop(node, source):
-                loop_bound_small = True
-            for child in node.children:
-                _walk(child, new_depth, new_loop_vars)
+            _walk_loop(node, source, loop_depth, loop_vars, state, _walk)
             return
 
-        # --- Inside a loop: check for signals ---
-        if loop_depth > 0:
-            # Call expressions inside loops
-            if ntype in ("call_expression", "call"):
-                name = _call_target_name(node, source)
-                qualified = _call_target_qualified(node, source)
-                if name:
-                    calls_in_loops.append(name)
-                    if symbol_lower and name.lower() == symbol_lower:
-                        has_self_call = True
-                        self_call_count += 1
-                if qualified:
-                    calls_in_loops_qualified.append(qualified)
-                if name:
-                    receiver_uses_loop = _call_receiver_uses_loop_vars(node, source, loop_vars)
-                    args_use_loop = _call_args_use_loop_vars(node, source, loop_vars)
-                    # Check if call is loop-invariant (args and receiver do not
-                    # depend on loop variables).
-                    if loop_vars and not (receiver_uses_loop or args_use_loop):
-                        loop_invariant_calls.append(qualified or name)
-                    # Lookup anti-pattern: linear scan on an invariant receiver
-                    # with loop-varying arguments.
-                    if name in _LOOP_LOOKUP_CALLS and loop_vars and not receiver_uses_loop and args_use_loop:
-                        loop_lookup_calls.append(qualified or name)
-                    # Front insertion/removal anti-pattern.
-                    if _is_front_operation_call(node, source, name):
-                        front_ops_in_loop = True
+        if ntype in _FUNCTION_NODES and node is not func_node:
+            _walk_nested_function(node, func_node, _walk)
+            return
 
-            # Subscript access inside loops
-            if ntype in _SUBSCRIPT_NODES:
-                subscript_in_loops = True
+        _record_node_signals(node, ntype, source, loop_depth, loop_vars, string_vars, state)
 
-            # Comparison inside loops
-            if ntype in ("binary_expression", "comparison_operator"):
-                for child in node.children:
-                    if not child.is_named:
-                        op = source[child.start_byte : child.end_byte].decode("utf-8", errors="replace")
-                        if op in _COMPARE_OPS:
-                            loop_with_compare = True
-                        if op in _MULTIPLY_OPS:
-                            loop_with_multiplication = True
-                        if op in _MODULO_OPS:
-                            loop_with_modulo = True
-
-            # Augmented assignment inside loops
-            if ntype in _AUGMENTED_ASSIGN_NODES:
-                loop_with_accumulator = True
-                for child in node.children:
-                    if child.is_named:
-                        continue
-                    op = source[child.start_byte : child.end_byte].decode("utf-8", errors="replace")
-                    if op in _MULTIPLY_OPS:
-                        loop_with_multiplication = True
-                    if op in _MODULO_OPS:
-                        loop_with_modulo = True
-                # Check for string concatenation: str_var += ...
-                target = _augmented_assign_target(node, source)
-                if target and target in string_vars:
-                    str_concat_in_loop = True
-            elif ntype in ("binary_expression", "assignment_expression", "expression_statement"):
-                for child in node.children:
-                    if not child.is_named:
-                        op = source[child.start_byte : child.end_byte].decode("utf-8", errors="replace")
-                        if op in _AUGMENTED_ASSIGN_OPS:
-                            loop_with_accumulator = True
-                        if op in _MULTIPLY_OPS:
-                            loop_with_multiplication = True
-                        if op in _MODULO_OPS:
-                            loop_with_modulo = True
-
-        # --- Self-call detection outside loops too ---
-        if loop_depth == 0 and ntype in ("call_expression", "call"):
-            name = _call_target_name(node, source)
-            if name and symbol_lower and name.lower() == symbol_lower:
-                has_self_call = True
-                self_call_count += 1
-
-        # Recurse children
         for child in node.children:
             _walk(child, loop_depth, loop_vars)
 
     _walk(func_node, 0, set())
 
-    # Deduplicate calls list while preserving order
-    seen: set[str] = set()
-    unique_calls: list[str] = []
-    for c in calls_in_loops:
-        if c not in seen:
-            seen.add(c)
-            unique_calls.append(c)
-
-    seen_q: set[str] = set()
-    unique_calls_qualified: list[str] = []
-    for c in calls_in_loops_qualified:
-        if c not in seen_q:
-            seen_q.add(c)
-            unique_calls_qualified.append(c)
-
-    # Deduplicate loop-invariant calls
-    seen_inv: set[str] = set()
-    unique_inv: list[str] = []
-    for c in loop_invariant_calls:
-        if c not in seen_inv:
-            seen_inv.add(c)
-            unique_inv.append(c)
-
-    seen_lookup: set[str] = set()
-    unique_lookup: list[str] = []
-    for c in loop_lookup_calls:
-        if c not in seen_lookup:
-            seen_lookup.add(c)
-            unique_lookup.append(c)
-
     return {
-        "loop_depth": max_loop_depth,
-        "has_nested_loops": int(has_nested),
-        "calls_in_loops": unique_calls,
-        "calls_in_loops_qualified": unique_calls_qualified,
-        "subscript_in_loops": int(subscript_in_loops),
-        "has_self_call": int(has_self_call),
-        "self_call_count": self_call_count,
-        "loop_with_compare": int(loop_with_compare),
-        "loop_with_accumulator": int(loop_with_accumulator),
-        "loop_with_multiplication": int(loop_with_multiplication),
-        "loop_with_modulo": int(loop_with_modulo),
-        "str_concat_in_loop": int(str_concat_in_loop),
-        "loop_invariant_calls": unique_inv,
-        "loop_lookup_calls": unique_lookup,
-        "front_ops_in_loop": int(front_ops_in_loop),
-        "loop_bound_small": int(loop_bound_small),
+        "loop_depth": state.max_loop_depth,
+        "has_nested_loops": int(state.has_nested),
+        "calls_in_loops": _dedupe_preserve_order(state.calls_in_loops),
+        "calls_in_loops_qualified": _dedupe_preserve_order(state.calls_in_loops_qualified),
+        "subscript_in_loops": int(state.subscript_in_loops),
+        "has_self_call": int(state.has_self_call),
+        "self_call_count": state.self_call_count,
+        "loop_with_compare": int(state.loop_with_compare),
+        "loop_with_accumulator": int(state.loop_with_accumulator),
+        "loop_with_multiplication": int(state.loop_with_multiplication),
+        "loop_with_modulo": int(state.loop_with_modulo),
+        "str_concat_in_loop": int(state.str_concat_in_loop),
+        "loop_invariant_calls": _dedupe_preserve_order(state.loop_invariant_calls),
+        "loop_lookup_calls": _dedupe_preserve_order(state.loop_lookup_calls),
+        "front_ops_in_loop": int(state.front_ops_in_loop),
+        "loop_bound_small": int(state.loop_bound_small),
+        "loop_eq_with_dependent_write": int(state.loop_eq_with_dependent_write),
     }
 
 
@@ -841,25 +1107,75 @@ def _augmented_assign_target(node, source: bytes) -> str:
     return ""
 
 
+def _extract_identifier_var(node, source: bytes) -> set[str]:
+    """Extract a bare identifier loop variable (Python, Go, etc.)."""
+    return {source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")}
+
+
+def _extract_php_variable_name_var(node, source: bytes) -> set[str]:
+    """Extract a PHP variable_name loop variable, stripping the leading ``$``."""
+    name_node = None
+    try:
+        name_node = node.child_by_field_name("name")
+    except (AttributeError, TypeError):
+        # tree-sitter node API varies by grammar/binding (missing method
+        # or differing signature); fall back to child scan. Genuine bugs
+        # propagate.
+        name_node = None
+    if name_node is None:
+        for sub in node.children:
+            if sub.type == "name":
+                name_node = sub
+                break
+    if name_node is not None:
+        return {source[name_node.start_byte : name_node.end_byte].decode("utf-8", errors="replace")}
+    raw = source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+    return {raw.lstrip("$")}
+
+
+def _extract_pattern_list_vars(node, source: bytes) -> set[str]:
+    """Extract identifiers from a pattern_list / tuple_pattern / pair node."""
+    result: set[str] = set()
+    for sub in node.children:
+        if sub.type == "identifier":
+            result.add(source[sub.start_byte : sub.end_byte].decode("utf-8", errors="replace"))
+    return result
+
+
+def _extract_js_var_declarator_vars(node, source: bytes) -> set[str]:
+    """Extract identifiers from JS variable_declaration / lexical_declaration nodes."""
+    result: set[str] = set()
+    for sub in node.children:
+        if sub.type == "variable_declarator":
+            for ssub in sub.children:
+                if ssub.type == "identifier":
+                    result.add(source[ssub.start_byte : ssub.end_byte].decode("utf-8", errors="replace"))
+    return result
+
+
 def _extract_loop_vars(loop_node, source: bytes) -> set[str]:
-    """Extract loop variable names from a for/foreach loop node."""
+    """Extract loop variable names from a for/foreach loop node.
+
+    Strips PHP's leading ``$`` so a foreach ``$templates as $t`` yields
+    ``{"t"}`` — matches identifier text we later see inside the body
+    (where the receiver of ``$t->code`` is a ``variable_name`` whose
+    inner ``name`` child reads as ``t``).
+    """
     result: set[str] = set()
     for child in loop_node.children:
         # Python: for x in ..., Go: for i, v := range ...
         if child.type in ("identifier",):
-            result.add(source[child.start_byte : child.end_byte].decode("utf-8", errors="replace"))
+            result.update(_extract_identifier_var(child, source))
+        # PHP: foreach ($templates as $t) — the iter var is a
+        # variable_name whose `name` field is the bare identifier.
+        elif child.type == "variable_name":
+            result.update(_extract_php_variable_name_var(child, source))
         # Python pattern_list / tuple: for x, y in ...
         elif child.type in ("pattern_list", "tuple_pattern", "pair"):
-            for sub in child.children:
-                if sub.type == "identifier":
-                    result.add(source[sub.start_byte : sub.end_byte].decode("utf-8", errors="replace"))
+            result.update(_extract_pattern_list_vars(child, source))
         # JS: for (const x of ...) / for (let x in ...)
         elif child.type in ("variable_declaration", "lexical_declaration"):
-            for sub in child.children:
-                if sub.type == "variable_declarator":
-                    for ssub in sub.children:
-                        if ssub.type == "identifier":
-                            result.add(source[ssub.start_byte : ssub.end_byte].decode("utf-8", errors="replace"))
+            result.update(_extract_js_var_declarator_vars(child, source))
         # Stop at the body — we only want the loop header vars
         if child.type in ("block", "statement_block", "compound_statement"):
             break
@@ -880,11 +1196,26 @@ def _call_uses_loop_vars(call_node, source: bytes, loop_vars: set[str]) -> bool:
 
 
 def _node_has_loop_var(node, source: bytes, loop_vars: set[str]) -> bool:
-    """Return True when ``node`` references any variable from ``loop_vars``."""
-    if node.type == "identifier":
+    """Return True when ``node`` references any variable from ``loop_vars``.
+
+    Handles both bare ``identifier`` nodes (Python/JS/Go/Java/…) and PHP's
+    ``variable_name`` wrapper, whose inner ``name`` child holds the raw
+    identifier text without the ``$`` sigil.
+    """
+    ntype = node.type
+    if ntype in {"identifier", "this", "super"}:
         name = source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
         if name in loop_vars:
             return True
+    elif ntype == "variable_name":
+        # PHP: $t — the `name` child is the bare identifier we matched on
+        # in _extract_loop_vars (after stripping the `$`).
+        for sub in node.children:
+            if sub.type == "name":
+                name = source[sub.start_byte : sub.end_byte].decode("utf-8", errors="replace")
+                if name in loop_vars:
+                    return True
+                break
     for child in node.children:
         if _node_has_loop_var(child, source, loop_vars):
             return True
@@ -935,6 +1266,178 @@ def _call_arg_texts(call_node, source: bytes) -> list[str]:
     return out
 
 
+# -- Equality + dependent-write detection (nested-lookup discriminator) --
+
+# AST node types that constitute "writes" inside an if-branch — used to
+# distinguish a real lookup pattern from streaming output.
+_WRITE_NODES = {
+    "assignment",
+    "assignment_expression",
+    "augmented_assignment",
+}
+_CALL_NODES = {"call", "call_expression"}
+# Equality operator tokens. PHP includes the strict variants ``===``/``!==``.
+_EQ_OPS = {"==", "===", "!=", "!==", "<>", "eq", "ne", "is", "is not"}
+
+
+def _equality_operands(cmp_node, source: bytes):
+    """If ``cmp_node`` is an equality comparison, return its two operand
+    nodes; otherwise ``None``. Handles tree-sitter's ``binary_expression``
+    (PHP/JS/Java/Go/C#) and Python's dedicated ``comparison_operator``."""
+    ntype = cmp_node.type
+    if ntype not in ("binary_expression", "comparison_operator"):
+        return None
+    named = [c for c in cmp_node.children if c.is_named]
+    # Find the operator token among the unnamed children.
+    op_tokens = [
+        source[c.start_byte : c.end_byte].decode("utf-8", errors="replace") for c in cmp_node.children if not c.is_named
+    ]
+    has_eq = any(t in _EQ_OPS for t in op_tokens)
+    if not has_eq:
+        return None
+    if len(named) < 2:
+        return None
+    return named[0], named[-1]
+
+
+def _root_var_name(node, source: bytes) -> str:
+    """Walk down the leftmost spine of ``node`` to find the root variable
+    that an expression like ``$e->code`` or ``a['id']`` is rooted at.
+    Returns the bare identifier text (no ``$``) or empty string."""
+    cur = node
+    # Descend until we hit a leaf identifier / variable_name.
+    while True:
+        ntype = cur.type
+        if ntype == "identifier":
+            return source[cur.start_byte : cur.end_byte].decode("utf-8", errors="replace")
+        if ntype == "variable_name":
+            for sub in cur.children:
+                if sub.type == "name":
+                    return source[sub.start_byte : sub.end_byte].decode("utf-8", errors="replace")
+            return source[cur.start_byte : cur.end_byte].decode("utf-8", errors="replace").lstrip("$")
+        # Descend into the leftmost named child.
+        next_child = None
+        for c in cur.children:
+            if c.is_named:
+                next_child = c
+                break
+        if next_child is None or next_child is cur:
+            return ""
+        cur = next_child
+
+
+def _if_condition_node(if_node):
+    """Return the condition expression node of an ``if`` statement
+    across language grammars. Handles Python's bare condition child,
+    PHP/JS/Java's parenthesized_expression wrapper, and Rust's
+    let_condition."""
+    try:
+        cond = if_node.child_by_field_name("condition")
+    except (AttributeError, TypeError):
+        # tree-sitter node API varies by grammar/binding (missing method or
+        # differing signature); fall back to named-child scan. Genuine bugs
+        # propagate.
+        cond = None
+    if cond is None:
+        # Fallback: first named child that's not an "if" keyword.
+        for c in if_node.children:
+            if c.is_named and c.type not in ("if", "else", "block", "compound_statement", "statement_block", "suite"):
+                cond = c
+                break
+    if cond is None:
+        return None
+    # Unwrap parenthesized_expression / parenthesized_expression-like wrappers.
+    if cond.type in (
+        "parenthesized_expression",
+        "parenthesized_expression",
+    ):
+        for c in cond.children:
+            if c.is_named:
+                return c
+    return cond
+
+
+def _if_consequence_nodes(if_node):
+    """Return the then-branch body node(s) of an ``if`` statement."""
+    try:
+        body = if_node.child_by_field_name("consequence")
+    except (AttributeError, TypeError):
+        # tree-sitter node API varies by grammar/binding (missing method or
+        # differing signature); fall back to block-child scan. Genuine bugs
+        # propagate.
+        body = None
+    if body is None:
+        try:
+            body = if_node.child_by_field_name("body")
+        except (AttributeError, TypeError):
+            # tree-sitter node API varies by grammar/binding (missing method or
+            # differing signature); fall back to block-child scan. Genuine bugs
+            # propagate.
+            body = None
+    if body is not None:
+        return [body]
+    # Fallback: take the first block-like child after the condition.
+    bodies = []
+    seen_cond = False
+    for c in if_node.children:
+        if c.type in ("block", "compound_statement", "statement_block", "suite"):
+            bodies.append(c)
+        if c.type in ("parenthesized_expression", "binary_expression", "comparison_operator"):
+            seen_cond = True
+    if not bodies and seen_cond:
+        return [c for c in if_node.children if c.is_named]
+    return bodies
+
+
+def _branch_has_dependent_write(branch_node, source: bytes, vars_of_interest: set[str]) -> bool:
+    """Walk ``branch_node`` recursively. Return True iff some assignment
+    or call subtree references one of ``vars_of_interest``."""
+    if branch_node is None or not vars_of_interest:
+        return False
+    ntype = branch_node.type
+    if ntype in _WRITE_NODES:
+        if _node_has_loop_var(branch_node, source, vars_of_interest):
+            return True
+    if ntype in _CALL_NODES:
+        if _node_has_loop_var(branch_node, source, vars_of_interest):
+            return True
+    for child in branch_node.children:
+        if _branch_has_dependent_write(child, source, vars_of_interest):
+            return True
+    return False
+
+
+def _check_equality_with_dependent_write(if_node, source: bytes, loop_vars: set[str], state: _MathSignalState) -> None:
+    """If ``if_node`` is an if-statement whose condition compares two
+    different per-iteration variables for equality AND whose then-branch
+    writes to one of them, set the discriminator flag on ``state``."""
+    if state.loop_eq_with_dependent_write:
+        return  # short-circuit: one true match is enough
+    if not loop_vars:
+        return
+    cond = _if_condition_node(if_node)
+    if cond is None:
+        return
+    operands = _equality_operands(cond, source)
+    if operands is None:
+        return
+    left, right = operands
+    left_root = _root_var_name(left, source)
+    right_root = _root_var_name(right, source)
+    if not left_root or not right_root:
+        return
+    if left_root == right_root:
+        return  # equality on the same var (e.g. self-compare) — not a join
+    # Both roots must be loop iteration variables we've observed.
+    if left_root not in loop_vars or right_root not in loop_vars:
+        return
+    vars_of_interest = {left_root, right_root}
+    for branch in _if_consequence_nodes(if_node):
+        if _branch_has_dependent_write(branch, source, vars_of_interest):
+            state.loop_eq_with_dependent_write = True
+            return
+
+
 def _is_zero_literal(text: str) -> bool:
     t = text.strip().lower()
     return t in {"0", "0u", "0l", "0ul", "0.0", "0.0f", "0.0d"}
@@ -962,37 +1465,50 @@ def _is_front_operation_call(call_node, source: bytes, call_name: str) -> bool:
     return False
 
 
+def _integer_node_value(node, source: bytes) -> int | None:
+    if node.type not in ("integer", "number"):
+        return None
+    text = source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+    try:
+        return int(text)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _call_argument_nodes(call_node) -> list:
+    for child in call_node.children:
+        if child.type in ("argument_list", "arguments"):
+            return [arg for arg in child.children if arg.is_named]
+    return []
+
+
+def _is_small_range_call(node, source: bytes) -> bool:
+    if node.type not in ("call_expression", "call"):
+        return False
+    if _call_target_name(node, source) != "range":
+        return False
+    return any(
+        (value := _integer_node_value(arg, source)) is not None and value < 100 for arg in _call_argument_nodes(node)
+    )
+
+
+def _is_small_literal_collection(node) -> bool:
+    if node.type not in ("list", "tuple", "set"):
+        return False
+    return sum(1 for child in node.children if child.is_named) < 20
+
+
 def _is_bounded_loop(loop_node, source: bytes) -> bool:
     """Check if a loop iterates over a known-small bounded range.
 
     Detects: range(N) where N < 100, iteration over tuple/list literals.
     """
-    for child in loop_node.children:
-        # range(N) with small literal
-        if child.type in ("call_expression", "call"):
-            fn_name = _call_target_name(child, source)
-            if fn_name == "range":
-                # Check for a single integer argument < 100
-                for sub in child.children:
-                    if sub.type in ("argument_list", "arguments"):
-                        for arg in sub.children:
-                            if arg.type in ("integer", "number"):
-                                try:
-                                    val = int(source[arg.start_byte : arg.end_byte].decode("utf-8", errors="replace"))
-                                    if val < 100:
-                                        return True
-                                except (ValueError, OverflowError):
-                                    pass
-        # Iteration over a small literal collection
-        if child.type in ("list", "tuple", "set"):
-            # Count elements
-            elem_count = sum(1 for c in child.children if c.is_named)
-            if elem_count < 20:
-                return True
-    return False
+    return any(
+        _is_small_range_call(child, source) or _is_small_literal_collection(child) for child in loop_node.children
+    )
 
 
-# ── Batch computation + storage ──────────────────────────────────────
+# -- Batch computation + storage --------------------------------------
 
 
 def compute_and_store(
@@ -1033,7 +1549,11 @@ def compute_and_store(
         if ls is None or le is None:
             continue
 
-        metrics = compute_symbol_complexity(tree, source, ls, le)
+        # Locate the function node ONCE — both complexity + math signals
+        # need it. Saves an entire AST descent per callable on big files.
+        func_node = _find_function_node(tree, ls, le)
+
+        metrics = compute_symbol_complexity(tree, source, ls, le, func_node=func_node)
         if metrics is None:
             continue
 
@@ -1055,8 +1575,7 @@ def compute_and_store(
             )
         )
 
-        # Extract math signals from same AST node
-        func_node = _find_function_node(tree, ls, le)
+        # Extract math signals from same AST node (re-using func_node).
         if func_node is not None:
             import json as _json_mod
 
@@ -1080,6 +1599,7 @@ def compute_and_store(
                     _json_mod.dumps(msig["loop_lookup_calls"]),
                     msig["front_ops_in_loop"],
                     msig["loop_bound_small"],
+                    msig["loop_eq_with_dependent_write"],
                 )
             )
 
@@ -1102,7 +1622,8 @@ def compute_and_store(
                 loop_with_compare, loop_with_accumulator,
                 loop_with_multiplication, loop_with_modulo, self_call_count,
                 str_concat_in_loop, loop_invariant_calls, loop_lookup_calls,
-                front_ops_in_loop, loop_bound_small)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                front_ops_in_loop, loop_bound_small,
+                loop_eq_with_dependent_write)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             math_batch,
         )

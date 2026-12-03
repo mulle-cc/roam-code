@@ -12,7 +12,8 @@ Key functions:
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+import warnings
+from bisect import bisect_left
 
 import networkx as nx
 
@@ -20,6 +21,39 @@ _MIN_PARTITION_SIZE = 5
 _GAP_STOP_THRESHOLD = 1e-6
 _HIGH_GAP = 0.5
 _MED_GAP = 0.1
+
+# Sparse Laplacian eigensolver for lambda2 and the Fiedler vector. The
+# networkx default, tracemin_pcg, runs its inner CG without an iteration
+# limit and gains about lambda2/lambda3 per outer step: on a 2,351-node file
+# graph where that ratio is 0.998 it took minutes, while tracemin_lu matched
+# dense eigvalsh to 1e-10 in under a second. The fixed seed makes the start
+# vector, and so the run time and the value, reproducible.
+EIGENSOLVER_METHOD = "tracemin_lu"
+EIGENSOLVER_SEED = 0
+
+
+def _fiedler_solver_exceptions() -> tuple[type[BaseException], ...]:
+    """Expected failures from optional numeric deps and eigensolvers."""
+    exceptions: list[type[BaseException]] = [
+        ImportError,
+        ValueError,
+        ArithmeticError,
+        nx.NetworkXError,
+        nx.NetworkXNotImplemented,
+    ]
+    try:
+        import numpy as np
+    except ImportError:
+        pass
+    else:
+        exceptions.append(np.linalg.LinAlgError)
+    try:
+        from scipy.sparse.linalg import ArpackError
+    except ImportError:
+        pass
+    else:
+        exceptions.append(ArpackError)
+    return tuple(exceptions)
 
 
 def _fiedler_split(G: nx.Graph):
@@ -33,11 +67,11 @@ def _fiedler_split(G: nx.Graph):
     if not nx.is_connected(G):
         return None
     try:
-        fv = nx.linalg.algebraicconnectivity.fiedler_vector(G, method="tracemin_pcg")
-    except Exception:
+        fv = nx.linalg.algebraicconnectivity.fiedler_vector(G, method=EIGENSOLVER_METHOD, seed=EIGENSOLVER_SEED)
+    except _fiedler_solver_exceptions():
         try:
-            fv = nx.linalg.algebraicconnectivity.fiedler_vector(G, method="lobpcg")
-        except Exception:
+            fv = nx.linalg.algebraicconnectivity.fiedler_vector(G, method="lobpcg", seed=EIGENSOLVER_SEED)
+        except _fiedler_solver_exceptions():
             return None
     node_arr = list(G.nodes())
     neg = [node_arr[i] for i, v in enumerate(fv) if v < 0]
@@ -128,14 +162,47 @@ def _bisect_recursive(UG, nodes, max_depth, depth, partition_map, counter):
 
 
 def _compute_algebraic_connectivity(G: nx.Graph) -> float:
-    """Return algebraic connectivity (lambda2) of G, or 0.0 on failure."""
+    """Return algebraic connectivity (lambda2) of G, or 0.0 on failure.
+
+    The 0.0 return is overloaded across three cases:
+      * ``len(G) < 2`` — domain-legitimate (trivial graph).
+      * ``not nx.is_connected(G)`` — domain-legitimate (disconnected).
+      * eigensolver crash with the numeric stack present — compute-unavailable;
+        emits a ``RuntimeWarning`` so the lineage isn't silent.
+        ``fiedler_partition`` treats 0.0 as "stop bisecting" which is the right
+        *behaviour* on compute failure even though the *signal* is now degraded.
+      * numpy / scipy simply not installed — the documented, CI-tested optional
+        state (see the ``Fallback contracts (minimal dependencies)`` lane). That
+        is a configuration fact, not an anomaly, so it goes to the quiet
+        observability channel instead of stderr. It used to print a raw
+        ``RuntimeWarning`` with a ``site-packages`` path in the middle of
+        ``roam init`` — command 2 of the documented 4-command golden path —
+        which reads as a crash. ``roam health`` still reports the metric as
+        ``n/a`` with the extra to install, so the degradation stays visible
+        exactly once, where it means something.
+    """
     if len(G) < 2:
         return 0.0
     if not nx.is_connected(G):
         return 0.0
     try:
-        return float(nx.linalg.algebraicconnectivity.algebraic_connectivity(G))
-    except Exception:
+        return float(
+            nx.linalg.algebraicconnectivity.algebraic_connectivity(G, method=EIGENSOLVER_METHOD, seed=EIGENSOLVER_SEED)
+        )
+    except ImportError as exc:
+        # ModuleNotFoundError subclasses ImportError, so this covers both the
+        # missing-numpy and missing-scipy forms networkx raises.
+        from roam.observability import log_swallowed
+
+        log_swallowed("spectral:_compute_algebraic_connectivity:numeric_stack_absent", exc)
+        return 0.0
+    except Exception as exc:
+        warnings.warn(
+            f"_compute_algebraic_connectivity failed ({type(exc).__name__}): {exc}; "
+            "returning 0.0 sentinel — bisection will halt at this subgraph",
+            category=RuntimeWarning,
+            stacklevel=2,
+        )
         return 0.0
 
 
@@ -195,19 +262,41 @@ def spectral_communities(G, k=None):
     if n_parts <= k:
         remap = {old: new for new, old in enumerate(partitions)}
         return {node: remap[pid] for node, pid in raw.items()}
-    merged = dict(raw)
-    while len(set(merged.values())) > k:
-        counts = defaultdict(int)
-        for pid in merged.values():
-            counts[pid] += 1
-        smallest = min(counts, key=lambda p: counts[p])
-        all_pids = sorted(set(merged.values()))
-        idx = all_pids.index(smallest)
-        target = all_pids[idx + 1] if idx + 1 < len(all_pids) else all_pids[idx - 1]
-        merged = {n: (target if p == smallest else p) for n, p in merged.items()}
-    final_pids = sorted(set(merged.values()))
+    # Maintain partition counts/order incrementally instead of rescanning every
+    # node on each merge iteration. `counts` insertion order tracks each pid's
+    # first appearance (via `order`), so the (count, order) tie-break reproduces
+    # the original `min(counts, ...)` choice exactly; `active` stays sorted by
+    # pid so neighbor selection matches the prior `sorted(set(...))` logic.
+    counts: dict = {}
+    order: dict = {}
+    for pid in raw.values():
+        if pid not in counts:
+            counts[pid] = 0
+            order[pid] = len(order)
+        counts[pid] += 1
+    active = sorted(counts)
+    merge_map: dict = {}
+    while len(counts) > k:
+        smallest = min(counts, key=lambda p: (counts[p], order[p]))
+        idx = bisect_left(active, smallest)
+        if idx >= len(active) or active[idx] != smallest:
+            raise RuntimeError("active partition ids must include the selected partition")
+        target = active[idx + 1] if idx + 1 < len(active) else active[idx - 1]
+        counts[target] += counts[smallest]
+        order[target] = min(order[target], order[smallest])
+        del counts[smallest]
+        del order[smallest]
+        active.pop(idx)
+        merge_map[smallest] = target
+
+    def _resolve(pid):
+        while pid in merge_map:
+            pid = merge_map[pid]
+        return pid
+
+    final_pids = sorted(counts)
     remap2 = {old: new for new, old in enumerate(final_pids)}
-    return {node: remap2[pid] for node, pid in merged.items()}
+    return {node: remap2[_resolve(pid)] for node, pid in raw.items()}
 
 
 def verdict_from_gap(gap: float) -> str:

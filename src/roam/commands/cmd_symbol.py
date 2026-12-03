@@ -1,7 +1,17 @@
-"""Show symbol definition, callers, and callees."""
+"""Show symbol definition, callers, and callees.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because symbol outputs are invocation-scoped definition +
+caller/callee enumerations — not per-location violations. See
+action.yml _SUPPORTED_SARIF allowlist + W1175-RESEARCH Bucket B
+propagation plan + W1148 audit memo.
+"""
+
+from __future__ import annotations
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index, find_symbol, symbol_not_found
 from roam.db.connection import open_db
 from roam.db.queries import (
@@ -15,16 +25,35 @@ from roam.output.formatter import (
     format_signature,
     json_envelope,
     loc,
+    resolution_disclosure,
     section,
     to_json,
     truncate_lines,
 )
 
-_EDGE_PRIORITY = {"call": 0, "template": 0, "inherits": 1, "implements": 2, "import": 3}
+# W543-followup: the priority tiers for ``inherits`` / ``implements`` /
+# ``uses_trait`` mirror :data:`roam.db.edge_kinds.INHERITANCE_EDGE_KINDS`;
+# ``import`` mirrors :data:`roam.db.edge_kinds.IMPORT_EDGE_KINDS` (plural
+# ``'imports'`` collapses to the same priority via the default fallback).
+# Keeping the mapping inline rather than computed off the canonical
+# tuples preserves the explicit ordering: call < inherits < implements
+# < uses_trait < import. ``uses_trait`` previously hit the default
+# priority (1) — making it explicit means a future addition to the
+# canonical inheritance set is a one-line change here, not a silent
+# behaviour shift.
+_EDGE_PRIORITY = {
+    "call": 0,
+    "template": 0,
+    "inherits": 1,
+    "implements": 2,
+    "uses_trait": 2,
+    "import": 3,
+    "imports": 3,
+}
 
 
 def _dedup_edges(edges):
-    """Dedup edges by symbol, preferring call > inherits > implements > import."""
+    """Dedup edges by symbol, preferring call > inherits > implements/uses_trait > import."""
     best = {}
     for c in edges:
         sid = c["id"]
@@ -34,12 +63,32 @@ def _dedup_edges(edges):
     return [v[0] for v in best.values()]
 
 
+@roam_capability(
+    name="symbol",
+    category="exploration",
+    summary="Show symbol definition, callers, and callees",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command()
-@click.argument("name")
+@click.argument("name", metavar="SYMBOL")
 @click.option("--full", is_flag=True, help="Show all results without truncation")
 @click.pass_context
 def symbol(ctx, name, full):
-    """Show symbol definition, callers, and callees."""
+    """Show definition, callers, and callees for SYMBOL.
+
+    SYMBOL is a symbol identifier (bare name or qualified name). Unlike
+    ``search`` (which finds symbols matching a pattern), this command
+    shows detailed information about one symbol including callers,
+    callees, and graph metrics.
+    """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     ensure_index()
 
@@ -47,20 +96,57 @@ def symbol(ctx, name, full):
         s = find_symbol(conn, name)
 
         if s is None:
-            click.echo(symbol_not_found(conn, name, json_mode=json_mode))
-            raise SystemExit(1)
+            # W1272 — Pattern-2c Convention (c): unresolved exits 0 with a
+            # resolution=unresolved + partial_success disclosure. A
+            # symbol lookup for a missing name is "I tried and there's
+            # nothing to show" (a valid no-op success), not a tool
+            # failure. Keep the FTS suggestion list in text mode.
+            unresolved_block = resolution_disclosure("unresolved", target=name or "")
+            if json_mode:
+                click.echo(
+                    to_json(
+                        json_envelope(
+                            "symbol",
+                            summary={
+                                "verdict": f"Symbol '{name}' not found",
+                                "partial_success": True,
+                                "state": "not_found",
+                                **unresolved_block,
+                            },
+                            symbol=name or "",
+                            **unresolved_block,
+                        )
+                    )
+                )
+            else:
+                click.echo(symbol_not_found(conn, name, json_mode=False))
+            return
         metrics = conn.execute(METRICS_FOR_SYMBOL, (s["id"],)).fetchone()
         callers = conn.execute(CALLERS_OF, (s["id"],)).fetchall()
         callees = conn.execute(CALLEES_OF, (s["id"],)).fetchall()
         deduped_callers = _dedup_edges(callers) if callers else []
         deduped_callees = _dedup_edges(callees) if callees else []
 
+        # W1245 Pattern-2 variant-D: disclose which resolver tier matched
+        # so MCP consumers can distinguish an exact-symbol-match success
+        # from a fuzzy-LIKE-fallback "success" that landed on a different
+        # symbol than the user requested.
+        resolution_tier = s.get("_resolution_tier", "symbol")
+        resolution_block = resolution_disclosure(resolution_tier, target=s["qualified_name"] or s["name"])
+        fuzzy_suffix = " [fuzzy resolution]" if resolution_tier != "symbol" else ""
+
         if json_mode:
+            _sym_loc = loc(s["file_path"], s["line_start"])
+            _verdict = (
+                f"{s['name']}: {abbrev_kind(s['kind'])} at {_sym_loc}, "
+                f"{len(deduped_callers)} callers, {len(deduped_callees)} callees"
+                f"{fuzzy_suffix}"
+            )
             data = {
                 "name": s["qualified_name"] or s["name"],
                 "kind": s["kind"],
                 "signature": s["signature"] or "",
-                "location": loc(s["file_path"], s["line_start"]),
+                "location": _sym_loc,
                 "docstring": s["docstring"] or "",
             }
             if metrics:
@@ -90,16 +176,27 @@ def symbol(ctx, name, full):
                     json_envelope(
                         "symbol",
                         summary={
+                            "verdict": _verdict,
                             "callers": len(deduped_callers),
                             "callees": len(deduped_callees),
+                            "caller_metric_definition": "direct_in_degree",
+                            # W1245 Pattern-2 variant-D resolution disclosure.
+                            **resolution_block,
                         },
                         **data,
+                        **resolution_block,
                     )
                 )
             )
             return
 
         # --- Text output ---
+        _sym_loc = loc(s["file_path"], s["line_start"])
+        _verdict = (
+            f"{s['name']}: {abbrev_kind(s['kind'])} at {_sym_loc}, "
+            f"{len(deduped_callers)} callers, {len(deduped_callees)} callees"
+        )
+        click.echo(f"VERDICT: {_verdict}\n")
         sig = format_signature(s["signature"])
         click.echo(f"{abbrev_kind(s['kind'])}  {s['qualified_name'] or s['name']}")
         if sig:

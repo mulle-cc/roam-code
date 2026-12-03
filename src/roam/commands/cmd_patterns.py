@@ -1,4 +1,15 @@
-"""Detect common architectural patterns in the codebase symbol graph."""
+"""Detect common architectural patterns in the codebase symbol graph.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because patterns outputs are invocation-scoped design-pattern
+catalogs (Factory / Singleton / Observer / Strategy / etc. instances
+detected in the graph) — not per-location code violations. The output
+describes informational design-pattern occurrences rather than defects
+at source coordinates; identifying a Factory or Strategy instance is
+not a finding to remediate. SARIF audiences scan for per-finding
+rule_id + region rows. See action.yml _SUPPORTED_SARIF allowlist +
+W1175-RESEARCH propagation plan + W1224-audit memo.
+"""
 
 from __future__ import annotations
 
@@ -7,8 +18,10 @@ from collections import defaultdict
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index
-from roam.db.connection import open_db
+from roam.db.connection import batched_in, open_db
+from roam.db.edge_kinds import CALL_EDGE_KINDS, inheritance_in_clause
 from roam.output.formatter import abbrev_kind, json_envelope, loc, to_json
 
 
@@ -18,7 +31,7 @@ def _is_test_or_detector_path(file_path):
     base = os.path.basename(p)
     if base.startswith("test_") or base.endswith("_test.py"):
         return True
-    if "tests/" in p or "test/" in p or "__tests__/" in p or "spec/" in p:
+    if any(part in {"tests", "test", "__tests__", "spec"} for part in p.split("/")[:-1]):
         return True
     # Exclude the patterns detector itself to avoid self-referential matches
     if base == "cmd_patterns.py":
@@ -99,9 +112,20 @@ def _detect_singleton(conn):
     return results
 
 
-def _detect_factory(conn):
-    """Detect Factory pattern: functions/classes named create_*, make_*,
-    build_*, *Factory, *Builder that have outgoing edges to constructors.
+def _detect_factory(conn, *, strict=False):
+    """Detect Factory pattern with subtype split.
+
+    Two outputs in one pass:
+    - ``true_factory`` — emits when the symbol has outgoing edges to a
+      class/constructor target. The dogfood signal: ``createLogger``,
+      ``ColumnBuilder``, ``createResourceQuery``.
+    - ``builder_helper`` — name matches but no class instantiation
+      detected. ``buildTsv`` / ``buildHeaderSearchParams`` /
+      ``buildKinisiDocumentDisplay`` land here. Useful to know about,
+      but not architectural factories — separated so they don't
+      drown the real factories in pattern output.
+
+    ``strict=True`` drops builder helpers entirely (see ``--strict-factory``).
     """
     # Name-pattern based detection
     rows = conn.execute(
@@ -109,9 +133,9 @@ def _detect_factory(conn):
         "s.line_start "
         "FROM symbols s JOIN files f ON s.file_id = f.id "
         "WHERE ("
-        "  s.name LIKE 'create_%' OR s.name LIKE 'Create%' "
-        "  OR s.name LIKE 'make_%' OR s.name LIKE 'Make%' "
-        "  OR s.name LIKE 'build_%' OR s.name LIKE 'Build%' "
+        "  s.name LIKE 'create\\_%' ESCAPE '\\' OR s.name LIKE 'Create%' "
+        "  OR s.name LIKE 'make\\_%' ESCAPE '\\' OR s.name LIKE 'Make%' "
+        "  OR s.name LIKE 'build\\_%' ESCAPE '\\' OR s.name LIKE 'Build%' "
         "  OR s.name LIKE '%Factory' OR s.name LIKE '%factory' "
         "  OR s.name LIKE '%Builder' OR s.name LIKE '%builder' "
         ") "
@@ -131,19 +155,25 @@ def _detect_factory(conn):
             (r["id"],),
         ).fetchall()
 
-        creates = [t["name"] for t in targets if t["kind"] in ("class", "constructor")]
+        creates_classes = [t["name"] for t in targets if t["kind"] in ("class", "constructor")]
+        is_true_factory = bool(creates_classes)
+        if strict and not is_true_factory:
+            continue
 
         results.append(
             {
                 "pattern": "factory",
+                "subtype": "true_factory" if is_true_factory else "builder_helper",
                 "name": r["qualified_name"] or r["name"],
                 "kind": r["kind"],
                 "location": loc(r["file_path"], r["line_start"]),
-                "creates": creates[:5],
-                "confidence": "high" if creates else "medium",
+                "creates": creates_classes[:5],
+                "confidence": "high" if is_true_factory else "low",
             }
         )
 
+    # Surface true factories first so they don't get buried.
+    results.sort(key=lambda x: 0 if x["subtype"] == "true_factory" else 1)
     return results
 
 
@@ -356,18 +386,22 @@ def _detect_middleware(conn):
         seen.add(r["id"])
 
         # Look for call-chain: what does this symbol call, and what calls it?
+        # W512: edge-kind vocabulary lives in roam.db.edge_kinds. Pure call
+        # edges only — middleware chains are call-graph relationships,
+        # not reference relationships.
+        call_kind_ph = ", ".join("?" for _ in CALL_EDGE_KINDS)
         callees = conn.execute(
-            "SELECT DISTINCT t.id, t.name, t.kind FROM edges e "
-            "JOIN symbols t ON e.target_id = t.id "
-            "WHERE e.source_id = ? AND e.kind = 'call'",
-            (r["id"],),
+            f"SELECT DISTINCT t.id, t.name, t.kind FROM edges e "
+            f"JOIN symbols t ON e.target_id = t.id "
+            f"WHERE e.source_id = ? AND e.kind IN ({call_kind_ph})",
+            (r["id"], *CALL_EDGE_KINDS),
         ).fetchall()
 
         callers = conn.execute(
-            "SELECT DISTINCT t.id, t.name, t.kind FROM edges e "
-            "JOIN symbols t ON e.source_id = t.id "
-            "WHERE e.target_id = ? AND e.kind = 'call'",
-            (r["id"],),
+            f"SELECT DISTINCT t.id, t.name, t.kind FROM edges e "
+            f"JOIN symbols t ON e.source_id = t.id "
+            f"WHERE e.target_id = ? AND e.kind IN ({call_kind_ph})",
+            (r["id"], *CALL_EDGE_KINDS),
         ).fetchall()
 
         # Check if part of a chain (has both callers and callees, or
@@ -397,7 +431,10 @@ def _detect_strategy(conn):
     """Detect Strategy pattern: multiple classes inheriting from the same parent
     with similar method signatures.
     """
-    # Find inheritance edges, group by target (parent class)
+    # Find inheritance edges, group by target (parent class).
+    # W543-followup: source the inheritance-kind tuple from the
+    # canonical helper so a future widening (e.g. ``uses_trait``,
+    # already in :data:`INHERITANCE_EDGE_KINDS`) reaches every reader.
     rows = conn.execute(
         "SELECT e.source_id, e.target_id, "
         "src.name as child_name, src.qualified_name as child_qname, "
@@ -411,7 +448,7 @@ def _detect_strategy(conn):
         "JOIN symbols tgt ON e.target_id = tgt.id "
         "JOIN files sf ON src.file_id = sf.id "
         "JOIN files tf ON tgt.file_id = tf.id "
-        "WHERE e.kind IN ('inherits', 'implements') "
+        f"WHERE {inheritance_in_clause('e.kind')} "
         "AND tgt.kind IN ('class', 'interface', 'trait')"
     ).fetchall()
 
@@ -426,6 +463,9 @@ def _detect_strategy(conn):
             "location": loc(r["parent_path"], r["parent_line"]),
         }
 
+    child_ids = list(dict.fromkeys(r["source_id"] for r in rows))
+    methods_by_child = _load_strategy_methods_by_child(conn, child_ids)
+
     results = []
     for parent_id, children in by_parent.items():
         # Strategy requires 2+ implementations
@@ -437,11 +477,7 @@ def _detect_strategy(conn):
         # Check if children have overlapping method names (shared interface)
         child_methods = {}
         for child in children:
-            methods = conn.execute(
-                "SELECT name FROM symbols WHERE parent_id = ? AND kind IN ('method', 'function')",
-                (child["source_id"],),
-            ).fetchall()
-            child_methods[child["child_name"]] = {m["name"] for m in methods}
+            child_methods[child["child_name"]] = methods_by_child.get(child["source_id"], set())
 
         # Find common methods across implementations
         if child_methods:
@@ -468,6 +504,19 @@ def _detect_strategy(conn):
         )
 
     return results
+
+
+def _load_strategy_methods_by_child(conn, child_ids):
+    """Preserve per-child interfaces while querying method symbols once."""
+    method_rows = batched_in(
+        conn,
+        "SELECT parent_id, name FROM symbols WHERE parent_id IN ({ph}) AND kind IN ('method', 'function')",
+        child_ids,
+    )
+    methods_by_child = defaultdict(set)
+    for row in method_rows:
+        methods_by_child[row["parent_id"]].add(row["name"])
+    return methods_by_child
 
 
 def _detect_decorator(conn):
@@ -567,12 +616,90 @@ _PATTERN_DETECTORS = {
 _VALID_PATTERNS = list(_PATTERN_DETECTORS.keys())
 
 
+def _format_pattern_detail(key: str, inst: dict) -> str:
+    """Render the per-pattern detail string for an instance."""
+    if key == "singleton":
+        return f"  accessor: {inst['accessor']}"
+    if key == "factory":
+        subtype = inst.get("subtype", "")
+        if subtype == "builder_helper":
+            return "  [builder helper — returns POJO/primitive]"
+        if inst.get("creates"):
+            return f"  creates: {', '.join(inst['creates'][:3])}"
+        return ""
+    if key == "observer":
+        parts = []
+        if inst.get("emitters"):
+            parts.append(f"emits: {', '.join(inst['emitters'][:3])}")
+        if inst.get("subscriber_count"):
+            parts.append(f"{inst['subscriber_count']} subscriber(s)")
+        return f"  {', '.join(parts)}" if parts else ""
+    if key == "repository":
+        if inst.get("data_methods"):
+            return f"  methods: {', '.join(inst['data_methods'][:4])}"
+        return ""
+    if key == "middleware":
+        if inst.get("chain_next"):
+            return f"  chains to: {', '.join(inst['chain_next'][:3])}"
+        return ""
+    if key == "strategy":
+        n = inst.get("implementation_count", 0)
+        detail = f"  {n} impl(s)"
+        if inst.get("shared_methods"):
+            detail += f", shared: {', '.join(inst['shared_methods'][:3])}"
+        if inst.get("implementations"):
+            detail += f"\n    impls: {', '.join(inst['implementations'][:5])}"
+            if n > 5:
+                detail += f" +{n - 5} more"
+        return detail
+    if key == "decorator":
+        if inst.get("usage_count"):
+            return f"  used {inst['usage_count']}x"
+    return ""
+
+
+def _print_pattern_instances(key: str, instances: list[dict]) -> None:
+    for inst in instances:
+        name = inst["name"]
+        location = inst["location"]
+        confidence = inst.get("confidence", "")
+        conf_tag = f"  [{confidence}]" if confidence else ""
+        detail = _format_pattern_detail(key, inst)
+        click.echo(f"  {abbrev_kind(inst['kind'])}  {name:<40s}  {location}{conf_tag}{detail}")
+    click.echo()
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="patterns",
+    category="architecture",
+    summary="Detect common architectural patterns in the codebase",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core", "architecture"),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command()
+@click.option(
+    "--strict-factory",
+    "strict_factory",
+    is_flag=True,
+    default=False,
+    help=(
+        "Drop builder-helper functions (build_X / make_X returning POJOs). "
+        "Default keeps them but tags them with subtype='builder_helper' so "
+        "true factories aren't buried."
+    ),
+)
 @click.option(
     "--pattern",
     "pattern_filter",
@@ -581,13 +708,17 @@ _VALID_PATTERNS = list(_PATTERN_DETECTORS.keys())
     help="Filter to a specific pattern type",
 )
 @click.pass_context
-def patterns(ctx, pattern_filter):
+def patterns(ctx, pattern_filter, strict_factory):
     """Detect common architectural patterns in the codebase.
+
+    Unlike ``smells`` (which flags negative anti-patterns), this command
+    discovers positive design patterns like Singleton, Factory, and Observer.
 
     Analyzes the symbol graph to find Singleton, Factory, Observer,
     Repository, Middleware, Strategy, and Decorator patterns.
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
+    token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
     ensure_index()
 
     with open_db(readonly=True) as conn:
@@ -599,10 +730,20 @@ def patterns(ctx, pattern_filter):
             detectors = {pattern_filter: _PATTERN_DETECTORS[pattern_filter]}
 
         for key, (label, detect_fn) in detectors.items():
-            hits = detect_fn(conn)
+            if key == "factory":
+                hits = detect_fn(conn, strict=strict_factory)
+            else:
+                hits = detect_fn(conn)
             if hits:
                 all_results[key] = {"label": label, "instances": hits}
                 total += len(hits)
+
+        # --- Build verdict ---
+        if all_results:
+            top_parts = [f"{key}({len(data['instances'])})" for key, data in list(all_results.items())[:3]]
+            verdict = f"{total} design patterns detected: {', '.join(top_parts)}"
+        else:
+            verdict = "no patterns detected"
 
         # --- JSON output ---
         if json_mode:
@@ -619,10 +760,12 @@ def patterns(ctx, pattern_filter):
                     json_envelope(
                         "patterns",
                         summary={
+                            "verdict": verdict,
                             "total_patterns": total,
                             "pattern_types": len(all_results),
                             "types_found": list(all_results.keys()),
                         },
+                        budget=token_budget,
                         patterns=patterns_json,
                     )
                 )
@@ -631,59 +774,33 @@ def patterns(ctx, pattern_filter):
 
         # --- Text output ---
         if not all_results:
+            click.echo(f"VERDICT: {verdict}\n")
             click.echo("No architectural patterns detected.")
             if pattern_filter:
                 click.echo(f"  (filtered to: {pattern_filter})")
             return
 
+        click.echo(f"VERDICT: {verdict}\n")
         click.echo(f"Architectural patterns detected ({total} total):\n")
 
         for key, data in all_results.items():
             label = data["label"]
             instances = data["instances"]
+            # Round 4 #38: split factory output into "true factories"
+            # and "builder helpers" sub-sections so real factories stop
+            # being buried by buildXxx/makeXxx helpers.
+            if key == "factory":
+                true_factories = [i for i in instances if i.get("subtype") == "true_factory"]
+                builder_helpers = [i for i in instances if i.get("subtype") == "builder_helper"]
+                if true_factories:
+                    click.echo(f"{label} (true factories — {len(true_factories)}):")
+                    _print_pattern_instances(key, true_factories)
+                if builder_helpers:
+                    click.echo(f"{label} (builder helpers — {len(builder_helpers)}, returns POJO/primitive):")
+                    _print_pattern_instances(key, builder_helpers)
+                if not true_factories and not builder_helpers:
+                    click.echo(f"{label} ({len(instances)} instance{'s' if len(instances) != 1 else ''}):")
+                    _print_pattern_instances(key, instances)
+                continue
             click.echo(f"{label} ({len(instances)} instance{'s' if len(instances) != 1 else ''}):")
-
-            for inst in instances:
-                name = inst["name"]
-                location = inst["location"]
-                confidence = inst.get("confidence", "")
-                conf_tag = f"  [{confidence}]" if confidence else ""
-
-                # Pattern-specific details
-                detail = ""
-                if key == "singleton":
-                    detail = f"  accessor: {inst['accessor']}"
-                elif key == "factory":
-                    if inst["creates"]:
-                        detail = f"  creates: {', '.join(inst['creates'][:3])}"
-                elif key == "observer":
-                    parts = []
-                    if inst["emitters"]:
-                        parts.append(f"emits: {', '.join(inst['emitters'][:3])}")
-                    if inst["subscriber_count"]:
-                        parts.append(f"{inst['subscriber_count']} subscriber(s)")
-                    detail = f"  {', '.join(parts)}" if parts else ""
-                elif key == "repository":
-                    if inst["data_methods"]:
-                        detail = f"  methods: {', '.join(inst['data_methods'][:4])}"
-                elif key == "middleware":
-                    parts = []
-                    if inst["chain_next"]:
-                        parts.append(f"chains to: {', '.join(inst['chain_next'][:3])}")
-                    detail = f"  {', '.join(parts)}" if parts else ""
-                elif key == "strategy":
-                    n = inst["implementation_count"]
-                    detail = f"  {n} impl(s)"
-                    if inst["shared_methods"]:
-                        detail += f", shared: {', '.join(inst['shared_methods'][:3])}"
-                    if inst["implementations"]:
-                        detail += f"\n    impls: {', '.join(inst['implementations'][:5])}"
-                        if n > 5:
-                            detail += f" +{n - 5} more"
-                elif key == "decorator":
-                    if inst["usage_count"]:
-                        detail = f"  used {inst['usage_count']}x"
-
-                click.echo(f"  {abbrev_kind(inst['kind'])}  {name:<40s}  {location}{conf_tag}{detail}")
-
-            click.echo()
+            _print_pattern_instances(key, instances)

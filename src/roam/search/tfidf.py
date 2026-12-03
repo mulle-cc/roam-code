@@ -4,6 +4,15 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
+
+# ---------------------------------------------------------------------------
+# Pre-compiled regex patterns for tokenization
+# ---------------------------------------------------------------------------
+
+_RE_NON_ALNUM = re.compile(r"[^a-zA-Z0-9]+")
+_RE_CAMEL_SPLIT = re.compile(r"([a-z])([A-Z])")
+_RE_UPPER_SPLIT = re.compile(r"([A-Z]+)([A-Z][a-z])")
 
 # ---------------------------------------------------------------------------
 # Stopwords: common English + common code tokens
@@ -63,7 +72,6 @@ _STOPWORDS = frozenset(
         "self",
         "return",
         "import",
-        "from",
         "def",
         "class",
         "function",
@@ -115,20 +123,28 @@ _SUFFIXES = (
 )
 
 
-def tokenize(text: str) -> list[str]:
-    """Split text into tokens: lowercase, split on non-alnum, filter stopwords, stem."""
+def tokenize(text: str | None) -> list[str]:
+    """Split text into tokens: lowercase, split on non-alnum, filter stopwords, stem.
+
+    W1029: ``text`` accepts ``None`` so callers can pass raw SQL row values
+    (e.g. ``row["signature"]``) without the cargo-cult ``or ""`` defensive
+    wrapper. Returns an empty list on ``None``/empty.
+    """
     if not text:
         return []
     # Split on non-alphanumeric first (preserve case for camelCase detection)
-    raw = re.split(r"[^a-zA-Z0-9]+", text)
+    raw = _RE_NON_ALNUM.split(text)
     tokens = []
+    split_camel_case = _RE_CAMEL_SPLIT.sub
+    split_acronym_boundary = _RE_UPPER_SPLIT.sub
+    boundary_replacement = r"\1 \2"
     for tok in raw:
         if not tok:
             continue
         # camelCase / PascalCase split (before lowercasing)
-        parts = re.sub(r"([a-z])([A-Z])", r"\1 \2", tok)
+        parts = split_camel_case(boundary_replacement, tok)
         # Also split on transitions like "XMLParser" -> "XML Parser"
-        parts = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", parts)
+        parts = split_acronym_boundary(boundary_replacement, parts)
         for part in parts.split():
             part = part.lower()
             if part in _STOPWORDS or len(part) < 2:
@@ -164,37 +180,33 @@ def build_corpus(conn) -> dict[int, dict[str, float]]:
 
     # Build per-document term frequencies
     doc_tfs: dict[int, dict[str, float]] = {}
-    df: dict[str, int] = {}  # document frequency per term
+    df: Counter[str] = Counter()  # document frequency per term
 
     for row in rows:
         sid = row["id"]
         # Weight: name 3x, qualified_name 2x, signature 1x, kind 1x
         tokens: list[str] = []
-        name_tokens = tokenize(row["name"] or "")
+        name_tokens = tokenize(row["name"])
         tokens.extend(name_tokens * 3)
-        qn_tokens = tokenize(row["qualified_name"] or "")
+        qn_tokens = tokenize(row["qualified_name"])
         tokens.extend(qn_tokens * 2)
-        tokens.extend(tokenize(row["signature"] or ""))
-        tokens.extend(tokenize(row["kind"] or ""))
+        tokens.extend(tokenize(row["signature"]))
+        tokens.extend(tokenize(row["kind"]))
 
         if not tokens:
             continue
 
         # Compute raw TF
-        tf: dict[str, float] = {}
-        for t in tokens:
-            tf[t] = tf.get(t, 0) + 1
+        tf_raw = Counter(tokens)
 
         # Normalize TF by max frequency
-        max_freq = max(tf.values()) if tf else 1
-        for t in tf:
-            tf[t] = tf[t] / max_freq
+        max_freq = max(tf_raw.values()) if tf_raw else 1
+        tf: dict[str, float] = {t: c / max_freq for t, c in tf_raw.items()}
 
         doc_tfs[sid] = tf
 
         # Update document frequency (each term counted once per doc)
-        for t in tf:
-            df[t] = df.get(t, 0) + 1
+        df.update(tf.keys())
 
     # Compute IDF
     n_docs = len(doc_tfs)
@@ -214,47 +226,6 @@ def build_corpus(conn) -> dict[int, dict[str, float]]:
         result[sid] = vec
 
     return result
-
-
-def compute_tfidf_vectors(conn) -> list[dict]:
-    """Return list of ``{symbol_id, name, file_path, kind, vector}`` dicts."""
-    corpus = build_corpus(conn)
-    if not corpus:
-        return []
-
-    sym_ids = list(corpus.keys())
-    # Batch-fetch symbol metadata
-    meta: dict[int, dict] = {}
-    batch_size = 400
-    for i in range(0, len(sym_ids), batch_size):
-        batch = sym_ids[i : i + batch_size]
-        ph = ",".join("?" for _ in batch)
-        rows = conn.execute(
-            f"SELECT s.id, s.name, f.path as file_path, s.kind "
-            f"FROM symbols s JOIN files f ON s.file_id = f.id "
-            f"WHERE s.id IN ({ph})",
-            batch,
-        ).fetchall()
-        for r in rows:
-            meta[r["id"]] = {
-                "name": r["name"],
-                "file_path": r["file_path"],
-                "kind": r["kind"],
-            }
-
-    results = []
-    for sid, vec in corpus.items():
-        m = meta.get(sid, {})
-        results.append(
-            {
-                "symbol_id": sid,
-                "name": m.get("name", ""),
-                "file_path": m.get("file_path", ""),
-                "kind": m.get("kind", ""),
-                "vector": vec,
-            }
-        )
-    return results
 
 
 # ---------------------------------------------------------------------------
@@ -290,7 +261,7 @@ def cosine_similarity(vec_a: dict[str, float], vec_b: dict[str, float]) -> float
 # ---------------------------------------------------------------------------
 
 
-def search(conn, query: str, top_k: int = 10) -> list[dict]:
+def tfidf_search(conn, query: str, top_k: int = 10) -> list[dict]:
     """Search symbols using TF-IDF cosine similarity.
 
     Returns top-k results: ``[{score, symbol_id, name, file_path, kind, line_start}]``.
@@ -300,9 +271,7 @@ def search(conn, query: str, top_k: int = 10) -> list[dict]:
         return []
 
     # Build query vector (simple TF, no IDF needed for short queries)
-    query_vec: dict[str, float] = {}
-    for t in query_tokens:
-        query_vec[t] = query_vec.get(t, 0) + 1
+    query_vec: Counter[str] = Counter(query_tokens)
 
     # Build corpus
     corpus = build_corpus(conn)
@@ -324,14 +293,16 @@ def search(conn, query: str, top_k: int = 10) -> list[dict]:
     top = scores[:top_k]
 
     # Fetch metadata for top results
+    from roam.db.connection import batched_in
+
     sym_ids = [sid for _, sid in top]
-    ph = ",".join("?" for _ in sym_ids)
-    rows = conn.execute(
-        f"SELECT s.id, s.name, f.path as file_path, s.kind, s.line_start, s.line_end "
-        f"FROM symbols s JOIN files f ON s.file_id = f.id "
-        f"WHERE s.id IN ({ph})",
+    rows = batched_in(
+        conn,
+        "SELECT s.id, s.name, f.path as file_path, s.kind, s.line_start, s.line_end "
+        "FROM symbols s JOIN files f ON s.file_id = f.id "
+        "WHERE s.id IN ({ph})",
         sym_ids,
-    ).fetchall()
+    )
 
     meta = {r["id"]: r for r in rows}
 

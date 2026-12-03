@@ -6,27 +6,14 @@ import logging
 import os
 import re
 import struct
+from collections.abc import Mapping
+from contextvars import ContextVar
 from pathlib import Path
 
+from roam.observability import log_swallowed
+from roam.parser_pack import LanguageNotFoundError, get_parser, has_language
+
 log = logging.getLogger(__name__)
-
-from tree_sitter_language_pack import get_parser as _lp_get_parser
-
-
-def get_parser(grammar: str):
-    """Get a tree-sitter parser, preferring mulle-objc for objc/mulle-objc."""
-    if grammar in ("objc", "mulle-objc"):
-        try:
-            import tree_sitter_objc as _ts_mulle_objc
-            from tree_sitter import Language, Parser
-            lang = Language(_ts_mulle_objc.language())
-            return Parser(lang)
-        except Exception:
-            pass
-    if grammar == "mulle-objc":
-        # mulle-objc not installed, fall back to objc from language-pack
-        grammar = "objc"
-    return _lp_get_parser(grammar)
 
 # Map file extensions to tree-sitter language names.
 # This is the single canonical source of truth for extension → language mapping.
@@ -70,6 +57,8 @@ EXTENSION_MAP = {
     # Scala
     ".scala": "scala",
     ".sc": "scala",
+    # Dart (Tier 1, dedicated extractor in dart_lang.py)
+    ".dart": "dart",
     # Tier-2 / tree-sitter-only languages (no dedicated roam extractor)
     ".lua": "lua",
     ".zig": "zig",
@@ -83,7 +72,6 @@ EXTENSION_MAP = {
     ".r": "r",
     ".R": "r",
     ".jl": "julia",
-    ".dart": "dart",
     ".sh": "bash",
     ".bash": "bash",
     ".zsh": "bash",
@@ -135,11 +123,69 @@ GRAMMAR_ALIASES = {
     "mdx": "markdown",
 }
 
-# Languages that use regex-only extraction (no tree-sitter grammar)
+# 3 languages with regex-only extraction (no tree-sitter grammar in the pack).
+# Consumed by parser.py:288 (skip parse stage), languages/registry.py:165 (skip
+# extractor dispatch), cmd_syntax_check.py:114 (skip syntax-validation pass).
+# Adding a language here requires a corresponding regex-only *_lang.py
+# implementation in src/roam/languages/.
 REGEX_ONLY_LANGUAGES = frozenset({"foxpro", "yaml", "hcl"})
 
-# Track parse error stats
-parse_errors = {"no_grammar": 0, "parse_error": 0, "unreadable": 0}
+# Languages whose entry in GRAMMAR_ALIASES is a STAND-IN: the grammar belongs to
+# a DIFFERENT language and merely resembles this one closely enough to extract
+# structure from. Extraction still works and is worth having; a syntax VERDICT
+# is not, because an ERROR node is then attributable to the grammar mismatch and
+# not to the source. Measured on a valid Salesforce class: `with sharing`,
+# inline SOQL, `update x.values()` and `global` each produce ERROR/MISSING nodes
+# under the java grammar, and apex_lang.py hand-writes regexes (_SHARING_RE,
+# _SOQL_FROM_RE, _DML_RE) for exactly those constructs — roam already knows the
+# grammar cannot parse them. The permissive stand-ins fail the other way: html
+# and markdown never emit ERROR nodes, so a .page/.cmp/.mdx file publishes
+# "clean" having verified nothing.
+#
+# c_sharp -> csharp is deliberately EXCLUDED: that is a naming alias for the
+# same language (the pack spells it "csharp"), not a stand-in, and C# keeps its
+# real syntax check.
+#
+# Consumed by cmd_syntax_check.py (skip + `grammar_is_stand_in` disclosure),
+# cmd_verify.py:_SYNTAX_SKIP_LANGS (same skip, one definition), and parse_file
+# below (routes ERROR nodes to the stand_in_grammar counter, not syntax_error).
+#
+# 6 entries, measured: every language whose configured grammar is a stand-in for
+# a different language rather than its own. Apex was the one that surfaced it --
+# routed to the java grammar, so 100% of valid Salesforce classes read as broken
+# -- and the sweep that followed found the other 5 by the same test: parse a
+# known-good file of that language and see whether the grammar can represent it.
+# Two directions of falseness live here, which is why the set is explicit rather
+# than derived: apex/aura/visualforce/sfxml emit ERROR nodes on valid source, and
+# jsonc/mdx emit none on invalid source, so a file publishes "clean" having
+# verified nothing.
+SYNTAX_UNVERIFIABLE_LANGUAGES = frozenset({"apex", "aura", "visualforce", "sfxml", "jsonc", "mdx"})
+
+# Track parse error stats.
+# ``stand_in_grammar`` counts files that parsed under a SYNTAX_UNVERIFIABLE
+# grammar and produced ERROR nodes. Those are NOT syntax errors in the source --
+# see SYNTAX_UNVERIFIABLE_LANGUAGES -- so they get their own name. They stay in
+# get_parse_error_count()'s total (the parse WAS degraded) so the corpus verdict
+# is unchanged by this split; only the wording changes.
+parse_errors = {
+    "no_grammar": 0,
+    "parse_error": 0,
+    "unreadable": 0,
+    "syntax_error": 0,
+    "stand_in_grammar": 0,
+}
+
+
+# Index runs collect paths in their own context. Other parser callers (for
+# example, the corpus diagnostic) retain the counters without adding paths.
+active_parse_issues: ContextVar[dict[Path, str] | None] = ContextVar("active_parse_issues", default=None)
+
+
+def record_parse_issue(path: Path, kind: str) -> None:
+    parse_errors[kind] += 1
+    issues = active_parse_issues.get()
+    if issues is not None and kind not in {"stand_in_grammar", "no_grammar"}:
+        issues[path] = kind
 
 
 def _plugin_language_extensions() -> dict[str, str]:
@@ -147,7 +193,7 @@ def _plugin_language_extensions() -> dict[str, str]:
         from roam.plugins import get_plugin_language_extensions
 
         return get_plugin_language_extensions()
-    except Exception:
+    except ImportError:
         return {}
 
 
@@ -156,7 +202,7 @@ def _plugin_grammar_aliases() -> dict[str, str]:
         from roam.plugins import get_plugin_language_grammar_aliases
 
         return get_plugin_language_grammar_aliases()
-    except Exception:
+    except ImportError:
         return {}
 
 
@@ -175,8 +221,12 @@ def _find_sct_path(scx_path: Path) -> Path | None:
         for f in parent.iterdir():
             if f.stem.lower() == stem_lower and f.suffix.lower() == ".sct":
                 return f
-    except OSError:
-        pass
+    except OSError as exc:
+        # Loud-fallback per CLAUDE.md §"Make fallback chains loud" — an
+        # unreadable directory yields a None .sct path, which packs the .scx
+        # with an empty memo and silently produces an under-extracted FoxPro
+        # form. Surface the lineage so the missing memo has a discoverable cause.
+        log_swallowed(f"index.parser:find_sct:scan:{parent}", exc)
     return None
 
 
@@ -193,8 +243,12 @@ def _pack_scx_sct(scx_path: Path, scx_bytes: bytes) -> bytes:
         try:
             with open(sct_path, "rb") as f:
                 sct_bytes = f.read()
-        except OSError:
-            pass
+        except OSError as exc:
+            # Loud-fallback per CLAUDE.md §"Make fallback chains loud" — the
+            # .sct path resolved but is unreadable; the blob is packed with an
+            # empty memo and the FoxPro form is silently under-extracted.
+            # Surface the lineage to distinguish this from a genuinely-absent .sct.
+            log_swallowed(f"index.parser:pack_scx:read_sct:{sct_path}", exc)
     return struct.pack(">I", len(scx_bytes)) + scx_bytes + sct_bytes
 
 
@@ -236,53 +290,30 @@ def _preprocess_vue(source: bytes) -> tuple[bytes, str]:
     Preserves line numbers by replacing non-script regions with blank lines.
     """
     text = source.decode("utf-8", errors="replace")
-    lines = text.split("\n")
     effective_lang = "javascript"
 
     # Find all <script...>...</script> regions
     script_pattern = re.compile(
-        r"<script(\s[^>]*)?>.*?</script>",
+        r"<script(?P<attrs>\s[^>]*)?>(?P<body>.*?)</script>",
         re.DOTALL,
     )
 
-    # Track which lines belong to script blocks
-    script_line_flags = [False] * len(lines)
+    # Blank non-script text while preserving source positions and line numbers.
+    output = ["\n" if ch == "\n" else " " for ch in text]
 
     for match in script_pattern.finditer(text):
-        attrs = match.group(1) or ""
+        attrs = match.group("attrs") or ""
         if 'lang="ts"' in attrs or "lang='ts'" in attrs or 'lang="tsx"' in attrs:
             effective_lang = "typescript"
 
-        # Find the line range for the script content (excluding the tags)
-        block_start = text[: match.start()].count("\n")
+        start, end = match.span("body")
+        output[start:end] = text[start:end]
 
-        # Find the opening tag end line and closing tag start line
-        inner_text = match.group(0)
-        opening_tag_end = inner_text.index(">") + 1
-        opening_lines = inner_text[:opening_tag_end].count("\n")
-        closing_tag_start = inner_text.rfind("</script>")
-        closing_lines = inner_text[:closing_tag_start].count("\n")
-
-        # +1 to skip the opening tag line, no +1 on end to exclude </script>
-        content_start = block_start + opening_lines + 1
-        content_end = block_start + closing_lines
-
-        for i in range(content_start, min(content_end, len(lines))):
-            script_line_flags[i] = True
-
-    # Build output: keep script lines, blank out everything else
-    output_lines = []
-    for i, line in enumerate(lines):
-        if script_line_flags[i]:
-            output_lines.append(line)
-        else:
-            output_lines.append("")
-
-    processed = "\n".join(output_lines)
+    processed = "".join(output)
     return processed.encode("utf-8"), effective_lang
 
 
-def parse_file(path: Path, language: str | None = None):
+def parse_file(path: Path, language: str | None = None, *, source: bytes | None = None):
     """Parse a file with tree-sitter and return (tree, source_bytes, language).
 
     Returns (None, None, None) if parsing fails.
@@ -296,9 +327,10 @@ def parse_file(path: Path, language: str | None = None):
     if language is None:
         return None, None, None  # Not a supported extension, expected skip
 
-    source = read_source(path)
     if source is None:
-        parse_errors["unreadable"] += 1
+        source = read_source(path)
+    if source is None:
+        record_parse_issue(path, "unreadable")
         log.warning("Unreadable file: %s", path)
         return None, None, None
 
@@ -316,18 +348,49 @@ def parse_file(path: Path, language: str | None = None):
     plugin_alias = _plugin_grammar_aliases().get(language)
     grammar = plugin_alias or GRAMMAR_ALIASES.get(language, language)
 
+    if not has_language(grammar):
+        record_parse_issue(path, "no_grammar")
+        return None, None, None  # Grammar not available, expected skip
+
     try:
         parser = get_parser(grammar)
-    except Exception:
-        parse_errors["no_grammar"] += 1
+    except (LanguageNotFoundError, LookupError):
+        record_parse_issue(path, "no_grammar")
         return None, None, None  # Grammar not available, expected skip
 
     try:
         tree = parser.parse(source)
-    except Exception as e:
-        parse_errors["parse_error"] += 1
+    except ValueError as e:
+        record_parse_issue(path, "parse_error")
         log.warning("Parse error in %s: %s", path, e)
         return None, None, None
+    if tree is None:
+        record_parse_issue(path, "parse_error")
+        log.warning("Parse error in %s: parser returned no tree", path)
+        return None, None, None
+
+    # tree-sitter is error-tolerant: it does not raise on malformed source,
+    # it returns a tree with ERROR nodes in it. So neither branch above sees
+    # a file of pure garbage — it "parses" and simply yields no symbols,
+    # which is indistinguishable from a genuinely empty module unless the
+    # error nodes are counted here.
+    try:
+        if tree.root_node.has_error:
+            # A stand-in grammar's ERROR nodes describe the grammar mismatch,
+            # not the file. Count them, name them differently.
+            if language in SYNTAX_UNVERIFIABLE_LANGUAGES:
+                record_parse_issue(path, "stand_in_grammar")
+            else:
+                record_parse_issue(path, "syntax_error")
+    except AttributeError as exc:  # pragma: no cover - older tree-sitter bindings
+        # Not silent: this counter decides whether a zero-symbol index is a
+        # legitimate empty tree or a broken one. A binding without
+        # ``has_error`` makes every file look clean, which downgrades a
+        # refusal into a false success -- exactly the failure this counter
+        # exists to prevent. Say so rather than swallowing it.
+        from roam.observability import log_swallowed
+
+        log_swallowed("index.parser:has_error_unavailable", exc)
 
     return tree, source, language
 
@@ -449,13 +512,56 @@ def scan_template_references(
     return refs
 
 
-def get_parse_error_summary() -> str:
+def reset_parse_errors() -> None:
+    """Zero the counters at the start of an index run.
+
+    ``parse_errors`` is module state, so without this it accumulates for the
+    life of the process. That was harmless while it only fed a log line, but
+    the corpus verdict now reads it to decide an exit code, and a stale count
+    from an earlier run in the same process would refuse a perfectly good
+    index. In-process callers (the test suite's CliRunner, the MCP server)
+    are exactly where that happens; a one-shot CLI process never noticed.
+    """
+    for key in parse_errors:
+        parse_errors[key] = 0
+
+
+def get_parse_error_count() -> int:
+    """Return the total number of files this process failed to parse.
+
+    Sums every failure mode: unreadable bytes, a grammar that rejected the
+    file, and a language with no grammar installed. A caller that has just
+    run an index can use a zero here to distinguish "every file parsed and
+    simply defines no symbols" from "the parsers understood nothing" —
+    two situations that are otherwise identical in the database, because
+    both leave the ``symbols`` table empty.
+
+    Only meaningful in the process that did the indexing; the counters are
+    module state, not persisted. A caller that did not index must treat the
+    number as unknown rather than as zero.
+    """
+    return int(
+        parse_errors["unreadable"]
+        + parse_errors["parse_error"]
+        + parse_errors["no_grammar"]
+        + parse_errors["syntax_error"]
+        + parse_errors["stand_in_grammar"]
+    )
+
+
+def get_parse_error_summary(counts: Mapping[str, int] | None = None) -> str:
     """Return a summary of parse errors for logging."""
+    if counts is None:
+        counts = parse_errors
     parts = []
-    if parse_errors["unreadable"]:
-        parts.append(f"{parse_errors['unreadable']} unreadable")
-    if parse_errors["parse_error"]:
-        parts.append(f"{parse_errors['parse_error']} parse errors")
-    if parse_errors["no_grammar"]:
-        parts.append(f"{parse_errors['no_grammar']} no grammar")
+    if counts.get("unreadable"):
+        parts.append(f"{counts['unreadable']} unreadable")
+    if counts.get("parse_error"):
+        parts.append(f"{counts['parse_error']} parse errors")
+    if counts.get("no_grammar"):
+        parts.append(f"{counts['no_grammar']} no grammar")
+    if counts.get("syntax_error"):
+        parts.append(f"{counts['syntax_error']} with syntax errors")
+    if counts.get("stand_in_grammar"):
+        parts.append(f"{counts['stand_in_grammar']} not syntax-checked (grammar is a stand-in)")
     return ", ".join(parts) if parts else ""

@@ -122,37 +122,39 @@ class TestDeferLoading:
         assert len(names) == len(set(names)), f"Duplicate tool names found: {[n for n in names if names.count(n) > 1]}"
 
     def test_core_tools_match_preset(self, full_preset_tools):
-        """Verify the _CORE_TOOLS set matches what we expect."""
+        """Verify the _CORE_TOOLS set matches the empirical-winners snapshot.
+
+        Re-pinned 2026-05-26 after the 57 → 16 core rewrite. Previous
+        shape (57 tools) collapsed to the dogfood-firing subset:
+        compounds + comprehension + the empirical-winner pairs
+        (batch_search, coupling, deps) that posted the biggest token /
+        time wins in 25+ A/B runs.
+        """
         _, core_names, _ = full_preset_tools
         expected_core = {
-            # compound operations (4)
-            "roam_explore",
+            # Compound operations
             "roam_prepare_change",
-            "roam_review_change",
             "roam_diagnose_issue",
-            # comprehension (5)
+            # Comprehension flagships
             "roam_understand",
             "roam_search_symbol",
-            "roam_context",
             "roam_file_info",
-            "roam_deps",
-            # daily workflow (7)
-            "roam_preflight",
-            "roam_diff",
-            "roam_pr_risk",
-            "roam_affected_tests",
-            "roam_impact",
             "roam_uses",
-            "roam_syntax_check",
-            # code quality (5)
-            "roam_health",
-            "roam_dead_code",
-            "roam_complexity_report",
-            "roam_diagnose",
-            "roam_trace",
-            # batch operations (2)
+            # Empirical-winners (2026-05-23 A/B: -69 to -84% tokens)
             "roam_batch_search",
-            "roam_batch_get",
+            "roam_coupling",
+            "roam_deps",
+            # Code quality / safety surface
+            "roam_dead_code",
+            "roam_taint",
+            "roam_grep",
+            "roam_metrics",
+            # Live-state alerts
+            "roam_alerts",
+            # Free-form intent dispatcher
+            "roam_ask",
+            # Large-response handle retrieval
+            "roam_fetch_handle",
         }
         assert core_names == expected_core, (
             f"Core tools mismatch.\n  Extra: {core_names - expected_core}\n  Missing: {expected_core - core_names}"

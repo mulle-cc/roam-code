@@ -1,12 +1,20 @@
-"""Show directory contents: exports, signatures, and dependencies."""
+"""Show directory contents: exports, signatures, and dependencies.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because module outputs are invocation-scoped symbol registries
+— not per-location violations. Editor consumers should use the JSON
+envelope directly. See action.yml _SUPPORTED_SARIF allowlist
++ W1175-RESEARCH Bucket B propagation plan + W1148 audit memo.
+"""
+
+from __future__ import annotations
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index
 from roam.db.connection import batched_in, open_db
 from roam.db.queries import (
-    FILE_IMPORTED_BY,
-    FILE_IMPORTS,
     FILES_IN_DIR,
     SYMBOLS_IN_DIR,
 )
@@ -22,27 +30,55 @@ from roam.output.formatter import (
 
 
 def _module_deps(conn, file_ids):
-    """Compute external import/imported-by maps for a set of file IDs."""
+    """Compute external import/imported-by maps for a set of file IDs.
+
+    Bulk-fetches all incoming/outgoing file_edges in two batched queries
+    instead of one per file_id (was 2 * N queries for N files).
+    """
     file_id_set = set(file_ids)
-    imports_external = {}
-    imported_by_external = {}
-    for fid in file_ids:
-        for row in conn.execute(FILE_IMPORTS, (fid,)).fetchall():
-            if row["id"] not in file_id_set:
-                imports_external[row["path"]] = imports_external.get(row["path"], 0) + row["symbol_count"]
-        for row in conn.execute(FILE_IMPORTED_BY, (fid,)).fetchall():
-            if row["id"] not in file_id_set:
-                imported_by_external[row["path"]] = imported_by_external.get(row["path"], 0) + row["symbol_count"]
+    imports_external: dict = {}
+    imported_by_external: dict = {}
+    if not file_ids:
+        return imports_external, imported_by_external
+
+    import_rows = batched_in(
+        conn,
+        "SELECT fe.source_file_id AS src, f.id AS id, f.path AS path, "
+        "fe.symbol_count AS symbol_count "
+        "FROM file_edges fe JOIN files f ON fe.target_file_id = f.id "
+        "WHERE fe.source_file_id IN ({ph})",
+        list(file_ids),
+    )
+    for row in import_rows:
+        if row["id"] not in file_id_set:
+            imports_external[row["path"]] = imports_external.get(row["path"], 0) + (row["symbol_count"] or 0)
+
+    imported_by_rows = batched_in(
+        conn,
+        "SELECT fe.target_file_id AS tgt, f.id AS id, f.path AS path, "
+        "fe.symbol_count AS symbol_count "
+        "FROM file_edges fe JOIN files f ON fe.source_file_id = f.id "
+        "WHERE fe.target_file_id IN ({ph})",
+        list(file_ids),
+    )
+    for row in imported_by_rows:
+        if row["id"] not in file_id_set:
+            imported_by_external[row["path"]] = imported_by_external.get(row["path"], 0) + (row["symbol_count"] or 0)
+
     return imports_external, imported_by_external
 
 
 def _collect_sym_ids(conn, files):
-    """Collect all symbol IDs for a list of files."""
-    all_sym_ids = set()
-    for f in files:
-        for sr in conn.execute("SELECT id FROM symbols WHERE file_id = ?", (f["id"],)).fetchall():
-            all_sym_ids.add(sr["id"])
-    return all_sym_ids
+    """Collect all symbol IDs for a list of files (single batched query)."""
+    file_ids = [f["id"] for f in files]
+    if not file_ids:
+        return set()
+    rows = batched_in(
+        conn,
+        "SELECT id FROM symbols WHERE file_id IN ({ph})",
+        file_ids,
+    )
+    return {r["id"] for r in rows}
 
 
 def _module_cohesion(conn, all_sym_ids):
@@ -67,15 +103,35 @@ def _module_cohesion(conn, all_sym_ids):
     return cohesion, internal_edges, total_edges
 
 
+@roam_capability(
+    name="module",
+    category="exploration",
+    summary="Show directory contents: exports, signatures, deps",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core", "architecture"),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command()
 @click.argument("path")
 @click.pass_context
 def module(ctx, path):
-    """Show directory contents: exports, signatures, deps."""
+    """Show directory contents: exports, signatures, deps.
+
+    Unlike ``map`` (which gives a project-wide overview with PageRank rankings), this
+    command analyzes a single directory's cohesion, API surface percentage, and external
+    coupling.
+    """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     ensure_index()
 
     path = path.replace("\\", "/").rstrip("/")
+    _fuzzy = False  # W805-K Bug 2: track fuzzy-substring fallback
 
     with open_db(readonly=True) as conn:
         if path == ".":
@@ -91,7 +147,25 @@ def module(ctx, path):
             files = conn.execute(FILES_IN_DIR, (pattern,)).fetchall()
             if not files:
                 files = conn.execute(FILES_IN_DIR, (f"%{path}/%",)).fetchall()
+                if files:
+                    _fuzzy = True
         if not files:
+            # W805-K Bug 1: path-not-found must emit JSON envelope in --json mode.
+            if json_mode:
+                click.echo(
+                    to_json(
+                        json_envelope(
+                            "module",
+                            summary={
+                                "verdict": f"no files found under: {path}/",
+                                "state": "path_not_found",
+                                "partial_success": True,
+                            },
+                            isError=True,
+                        )
+                    )
+                )
+                return
             click.echo(f"No files found under: {path}/")
             raise SystemExit(1)
 
@@ -108,6 +182,8 @@ def module(ctx, path):
             symbols = conn.execute(SYMBOLS_IN_DIR, (sym_pattern,)).fetchall()
             if not symbols:
                 symbols = conn.execute(SYMBOLS_IN_DIR, (f"%{path}/%",)).fetchall()
+                if symbols:
+                    _fuzzy = True
 
         file_ids = [f["id"] for f in files]
         imports_external, imported_by_external = _module_deps(conn, file_ids)
@@ -119,15 +195,27 @@ def module(ctx, path):
         ext_importers = len(imported_by_external)
 
         if json_mode:
+            _verdict = f"{path}/: {len(files)} files, {exported_count} symbols, {ext_importers} importers"
+            _summary: dict = {
+                "verdict": _verdict,
+                "file_count": len(files),
+                "cohesion_pct": round(cohesion),
+                "external_importers": ext_importers,
+            }
+            # W805-K Bug 3: 0-symbol module must disclose empty state.
+            if exported_count == 0:
+                _summary["state"] = "no_symbols"
+                _summary["partial_success"] = True
+                _summary["verdict"] = f"module {path}/ empty: 0 symbols indexed across {len(files)} files"
+            # W805-K Bug 2: fuzzy-substring fallback must disclose resolution.
+            if _fuzzy:
+                _summary.setdefault("partial_success", True)
+                _summary["resolution"] = "fuzzy_substring"
             click.echo(
                 to_json(
                     json_envelope(
                         "module",
-                        summary={
-                            "file_count": len(files),
-                            "cohesion_pct": round(cohesion),
-                            "external_importers": ext_importers,
-                        },
+                        summary=_summary,
                         path=path,
                         file_count=len(files),
                         files=[{"path": f["path"], "language": f["language"], "lines": f["line_count"]} for f in files],
@@ -151,6 +239,8 @@ def module(ctx, path):
             return
 
         # --- Text output ---
+        _verdict = f"{path}/: {len(files)} files, {exported_count} symbols, {ext_importers} importers"
+        click.echo(f"VERDICT: {_verdict}\n")
         click.echo(f"Module: {path}/  ({len(files)} files)")
         click.echo()
 

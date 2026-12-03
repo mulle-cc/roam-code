@@ -15,6 +15,10 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Union
+
+from roam._signature_utils import parse_param_names as _parse_param_names
+from roam.db.edge_kinds import CALL_EDGE_KINDS
 
 # ---------------------------------------------------------------------------
 # Data structures
@@ -130,8 +134,6 @@ _ASSIGN_PATTERNS = (
     re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*[\+\-\*/%]="),
 )
 
-_IGNORED_PARAMS = {"_", "self", "cls", "this"}
-
 
 def _detect_sanitizer(name: str, qualified_name: str | None = None) -> bool:
     """Return True if the symbol name suggests a sanitizer function."""
@@ -140,83 +142,124 @@ def _detect_sanitizer(name: str, qualified_name: str | None = None) -> bool:
     return any(s in lower or s in qn for s in _SANITIZER_NAMES)
 
 
-def _parse_param_names(signature: str | None) -> list[str]:
-    """Extract parameter names from a signature string like ``def foo(a, b=1)``."""
-    if not signature:
-        return []
-    m = re.search(r"\(([^)]*)\)", signature)
-    if not m:
-        return []
-    params_str = m.group(1).strip()
-    if not params_str:
-        return []
-
-    depth = 0
-    current: list[str] = []
-    parts: list[str] = []
-    for ch in params_str:
-        if ch in "([{<":
-            depth += 1
-            current.append(ch)
-        elif ch in ")]}>":
-            depth -= 1
-            current.append(ch)
-        elif ch == "," and depth == 0:
-            parts.append("".join(current).strip())
-            current = []
-        else:
-            current.append(ch)
-    if current:
-        parts.append("".join(current).strip())
-
-    names: list[str] = []
-    for part in parts:
-        token = part
-        while token.startswith("*"):
-            token = token[1:]
-        token = token.split(":", 1)[0].split("=", 1)[0].strip()
-        if token and token not in _IGNORED_PARAMS:
-            names.append(token)
-    return names
-
-
-def _read_body_lines(conn, symbol_id: int, project_root: Path) -> tuple[list[str], str | None, int]:
-    """Read body lines for a symbol from disk.
-
-    Returns ``(body_lines, signature, line_start)`` where *body_lines*
-    excludes the declaration line itself.
-    """
-    row = conn.execute(
-        """
-        SELECT s.line_start, s.line_end, s.signature,
-               f.path AS file_path
-        FROM symbols s
-        JOIN files f ON s.file_id = f.id
-        WHERE s.id = ?
-        """,
-        (symbol_id,),
-    ).fetchone()
-    if row is None:
-        return [], None, 0
-
-    ls = row["line_start"] or 1
-    le = row["line_end"] or ls
-    rel_path = row["file_path"] or ""
-    full_path = project_root / rel_path
-    try:
-        text = full_path.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return [], row["signature"], ls
-
-    all_lines = text.splitlines()
-    # body_lines: everything after declaration line
-    body = all_lines[ls : min(le, len(all_lines))]
-    return body, row["signature"], ls
+# ``_parse_param_names`` is imported from ``roam._signature_utils`` at
+# the top of this module (W856 hoist — was duplicated in
+# ``rules/dataflow.py``).
 
 
 # ---------------------------------------------------------------------------
 # Intra-procedural variable taint tracking
 # ---------------------------------------------------------------------------
+
+
+TaintOrigin = tuple[str, Union[int, str]]
+
+
+@dataclass
+class _TaintTrackState:
+    param_taints_return: dict[int, bool] = field(default_factory=dict)
+    param_to_sink: dict[int, list[str]] = field(default_factory=dict)
+    return_from_source: bool = False
+    found_sources: list[str] = field(default_factory=list)
+    found_sinks: list[str] = field(default_factory=list)
+
+
+def _initial_tainted_vars(param_names: list[str]) -> dict[str, set[TaintOrigin]]:
+    return {pname: {("param", idx)} for idx, pname in enumerate(param_names)}
+
+
+def _line_has_sanitizer(line_lower: str, sanitizer_names: frozenset[str]) -> bool:
+    return any(sname in line_lower for sname in sanitizer_names)
+
+
+def _assigned_var(line: str) -> str | None:
+    for pat in _ASSIGN_PATTERNS:
+        match = pat.search(line)
+        if match:
+            return match.group(1).strip()
+    return None
+
+
+def _assignment_rhs(line: str, assigned_var: str | None) -> str:
+    if assigned_var and "=" in line:
+        return line[line.index("=") + 1 :]
+    return line
+
+
+def _rhs_taint(
+    rhs: str,
+    tainted_vars: dict[str, set[TaintOrigin]],
+    sources: tuple[str, ...],
+    state: _TaintTrackState,
+) -> set[TaintOrigin]:
+    out: set[TaintOrigin] = set()
+    rhs_lower = rhs.lower()
+    for src in sources:
+        if src.lower() in rhs_lower:
+            out.add(("source", src))
+            if src not in state.found_sources:
+                state.found_sources.append(src)
+            break
+
+    for ident in set(_IDENT_RE.findall(rhs)):
+        if ident in tainted_vars:
+            out.update(tainted_vars[ident])
+    return out
+
+
+def _apply_assignment_taint(
+    tainted_vars: dict[str, set[TaintOrigin]],
+    assigned_var: str | None,
+    rhs_taint: set[TaintOrigin],
+    is_sanitize_line: bool,
+) -> None:
+    if not assigned_var:
+        return
+    if is_sanitize_line:
+        tainted_vars.pop(assigned_var, None)
+    elif rhs_taint:
+        tainted_vars[assigned_var] = rhs_taint
+    else:
+        tainted_vars.pop(assigned_var, None)
+
+
+def _record_return_taint(line: str, tainted_vars: dict[str, set[TaintOrigin]], state: _TaintTrackState) -> None:
+    if not (line.startswith("return ") or line == "return"):
+        return
+    for ident in set(_IDENT_RE.findall(line[6:])):
+        if ident not in tainted_vars:
+            continue
+        for origin in tainted_vars[ident]:
+            if origin[0] == "param":
+                state.param_taints_return[int(origin[1])] = True
+            elif origin[0] == "source":
+                state.return_from_source = True
+
+
+def _record_sink_taint(
+    line: str,
+    line_lower: str,
+    tainted_vars: dict[str, set[TaintOrigin]],
+    sinks: tuple[str, ...],
+    state: _TaintTrackState,
+) -> None:
+    for sink in sinks:
+        if sink.lower() not in line_lower:
+            continue
+        if sink not in state.found_sinks:
+            state.found_sinks.append(sink)
+        sink_idents = set(_IDENT_RE.findall(line))
+        for ident in sink_idents:
+            if ident not in tainted_vars:
+                continue
+            for origin in tainted_vars[ident]:
+                if origin[0] != "param":
+                    continue
+                pidx = int(origin[1])
+                state.param_to_sink.setdefault(pidx, [])
+                if sink not in state.param_to_sink[pidx]:
+                    state.param_to_sink[pidx].append(sink)
+        break
 
 
 def _track_variable_taint(
@@ -237,103 +280,25 @@ def _track_variable_taint(
     """
     # tainted_vars maps variable name -> set of taint origins
     # An origin is either ("param", idx) or ("source", pattern_str)
-    tainted_vars: dict[str, set[tuple[str, int | str]]] = {}
-
-    # Initialise params as tainted
-    for idx, pname in enumerate(param_names):
-        tainted_vars[pname] = {("param", idx)}
-
-    param_taints_return: dict[int, bool] = {}
-    param_to_sink: dict[int, list[str]] = {}
-    return_from_source = False
-    found_sources: list[str] = []
-    found_sinks: list[str] = []
+    tainted_vars = _initial_tainted_vars(param_names)
+    state = _TaintTrackState()
 
     for raw_line in body_lines:
         line = raw_line.strip()
         line_lower = line.lower()
 
-        # ---- Check for sanitizer calls clearing taint ----
-        is_sanitize_line = False
-        for sname in sanitizer_names:
-            if sname in line_lower:
-                is_sanitize_line = True
-                break
-
-        # ---- Check for assignment ----
-        assigned_var: str | None = None
-        for pat in _ASSIGN_PATTERNS:
-            m = pat.search(line)
-            if m:
-                assigned_var = m.group(1).strip()
-                break
-
-        # ---- Determine taint of the right-hand side ----
-        rhs = line
-        if assigned_var and "=" in rhs:
-            eq_idx = rhs.index("=")
-            rhs = rhs[eq_idx + 1 :]
-
-        rhs_taint: set[tuple[str, int | str]] = set()
-
-        # Check if RHS references a source
-        for src in sources:
-            if src.lower() in rhs.lower():
-                rhs_taint.add(("source", src))
-                if src not in found_sources:
-                    found_sources.append(src)
-                break
-
-        # Check if RHS references tainted variables
-        rhs_idents = set(_IDENT_RE.findall(rhs))
-        for ident in rhs_idents:
-            if ident in tainted_vars:
-                rhs_taint.update(tainted_vars[ident])
-
-        # If this is a sanitizer call, kill the taint
-        if is_sanitize_line and assigned_var:
-            tainted_vars.pop(assigned_var, None)
-        elif assigned_var and rhs_taint:
-            tainted_vars[assigned_var] = rhs_taint
-        elif assigned_var:
-            # Clean assignment — clear any previous taint
-            tainted_vars.pop(assigned_var, None)
-
-        # ---- Check return statements ----
-        if line.startswith("return ") or line == "return":
-            return_idents = set(_IDENT_RE.findall(line[6:]))
-            for ident in return_idents:
-                if ident in tainted_vars:
-                    for origin in tainted_vars[ident]:
-                        if origin[0] == "param":
-                            param_taints_return[origin[1]] = True
-                        elif origin[0] == "source":
-                            return_from_source = True
-
-        # ---- Check sink calls ----
-        for sink in sinks:
-            if sink.lower() in line_lower:
-                if sink not in found_sinks:
-                    found_sinks.append(sink)
-                # Find tainted args flowing into this sink
-                sink_idents = set(_IDENT_RE.findall(line))
-                for ident in sink_idents:
-                    if ident in tainted_vars:
-                        for origin in tainted_vars[ident]:
-                            if origin[0] == "param":
-                                pidx = origin[1]
-                                if pidx not in param_to_sink:
-                                    param_to_sink[pidx] = []
-                                if sink not in param_to_sink[pidx]:
-                                    param_to_sink[pidx].append(sink)
-                break
+        assigned_var = _assigned_var(line)
+        rhs_taint = _rhs_taint(_assignment_rhs(line, assigned_var), tainted_vars, sources, state)
+        _apply_assignment_taint(tainted_vars, assigned_var, rhs_taint, _line_has_sanitizer(line_lower, sanitizer_names))
+        _record_return_taint(line, tainted_vars, state)
+        _record_sink_taint(line, line_lower, tainted_vars, sinks, state)
 
     return {
-        "param_taints_return": param_taints_return,
-        "param_to_sink": param_to_sink,
-        "return_from_source": return_from_source,
-        "direct_sources": found_sources,
-        "direct_sinks": found_sinks,
+        "param_taints_return": state.param_taints_return,
+        "param_to_sink": state.param_to_sink,
+        "return_from_source": state.return_from_source,
+        "direct_sources": state.found_sources,
+        "direct_sinks": state.found_sinks,
     }
 
 
@@ -345,15 +310,24 @@ def compute_intra_summary(
     param_names: list[str],
     sources: tuple[str, ...],
     sinks: tuple[str, ...],
+    *,
+    sym_name: str | None = None,
+    sym_qname: str | None = None,
 ) -> TaintSummary:
-    """Compute intra-procedural taint summary for a single symbol."""
-    # Fetch name for sanitizer detection
-    row = conn.execute(
-        "SELECT name, qualified_name FROM symbols WHERE id = ?",
-        (symbol_id,),
-    ).fetchone()
-    sym_name = row["name"] if row else ""
-    sym_qname = row["qualified_name"] if row else None
+    """Compute intra-procedural taint summary for a single symbol.
+
+    ``sym_name`` / ``sym_qname`` are used for sanitizer detection. Batch
+    callers that already hold the symbol row (``compute_all_summaries``)
+    pass them to skip the per-symbol DB fetch; when ``sym_name`` is
+    omitted, both are fetched from ``conn``.
+    """
+    if sym_name is None:
+        row = conn.execute(
+            "SELECT name, qualified_name FROM symbols WHERE id = ?",
+            (symbol_id,),
+        ).fetchone()
+        sym_name = row["name"] if row else ""
+        sym_qname = row["qualified_name"] if row else None
 
     is_sanitizer = _detect_sanitizer(sym_name, sym_qname)
 
@@ -393,8 +367,17 @@ def compute_all_summaries(
     *,
     sources: tuple[str, ...] | None = None,
     sinks: tuple[str, ...] | None = None,
+    source_cache=None,
 ) -> dict[int, TaintSummary]:
-    """Compute intra-procedural taint summaries for all functions/methods."""
+    """Compute intra-procedural taint summaries for all functions/methods.
+
+    Args:
+        source_cache: Optional ``{rel_path: (source_bytes, tree)}`` mapping
+            populated upstream during Phase 2 (parse_extract). When the file
+            is present in the cache, the cached bytes are reused instead of
+            re-opening the file from disk (W440). Defaults to ``None``
+            (backwards-compatible).
+    """
     src = sources or _DEFAULT_SOURCES
     snk = sinks or _DEFAULT_SINKS
 
@@ -427,35 +410,38 @@ def compute_all_summaries(
         # Read file (cached)
         all_lines = file_cache.get(rel_path)
         if all_lines is None:
-            full_path = root / rel_path
-            try:
-                text = full_path.read_text(encoding="utf-8", errors="replace")
-            except Exception:
-                all_lines = []
+            # W440: prefer the upstream (source_bytes, tree) cache from
+            # Phase 2 before falling back to a fresh disk read.
+            cached = source_cache.get(rel_path) if source_cache else None
+            if cached is not None:
+                src_bytes = cached[0]
+                try:
+                    all_lines = src_bytes.decode("utf-8", errors="replace").splitlines()
+                except (AttributeError, TypeError):
+                    all_lines = []
             else:
-                all_lines = text.splitlines()
+                full_path = root / rel_path
+                try:
+                    text = full_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    all_lines = []
+                else:
+                    all_lines = text.splitlines()
             file_cache[rel_path] = all_lines
 
         # Body lines (after declaration line)
         body = all_lines[ls : min(le, len(all_lines))] if all_lines else []
 
-        param_names = _parse_param_names(signature)
-        is_sanitizer = _detect_sanitizer(sym_name, sym_qname)
-
-        if not body:
-            summaries[sym_id] = TaintSummary(symbol_id=sym_id, is_sanitizer=is_sanitizer)
-            continue
-
-        result = _track_variable_taint(body, param_names, src, snk, _SANITIZER_NAMES)
-
-        summaries[sym_id] = TaintSummary(
-            symbol_id=sym_id,
-            param_taints_return=result["param_taints_return"],
-            param_to_sink=result["param_to_sink"],
-            return_from_source=result["return_from_source"],
-            direct_sources=result["direct_sources"],
-            direct_sinks=result["direct_sinks"],
-            is_sanitizer=is_sanitizer,
+        summaries[sym_id] = compute_intra_summary(
+            conn,
+            sym_id,
+            body,
+            signature,
+            _parse_param_names(signature),
+            src,
+            snk,
+            sym_name=sym_name,
+            sym_qname=sym_qname,
         )
 
     return summaries
@@ -464,6 +450,134 @@ def compute_all_summaries(
 # ---------------------------------------------------------------------------
 # Inter-procedural propagation
 # ---------------------------------------------------------------------------
+
+
+def _build_call_adjacency(conn) -> dict[int, list[int]]:
+    """Build a source_id → list[target_id] adjacency for call edges.
+    One round-trip to the DB.
+
+    W512: edge-kind vocabulary lives in :mod:`roam.db.edge_kinds`. The
+    canonical writer value is the singular ``'call'`` (see
+    ``src/roam/index/relations.py`` and every language extractor under
+    ``src/roam/languages/*_lang.py``); plural ``'calls'`` is included
+    defensively for plugin extractors. Pre-W493 the plural-only filter
+    returned zero rows and silently made the inter-procedural DFS a no-op.
+    """
+    call_edges: dict[int, list[int]] = {}
+    kind_ph = ", ".join("?" for _ in CALL_EDGE_KINDS)
+    rows = conn.execute(
+        f"SELECT source_id, target_id FROM edges WHERE kind IN ({kind_ph})",
+        CALL_EDGE_KINDS,
+    ).fetchall()
+    for row in rows:
+        call_edges.setdefault(row["source_id"], []).append(row["target_id"])
+    return call_edges
+
+
+def _findings_from_param_origin(
+    origin_sym: int,
+    callee_id: int,
+    pidx: int,
+    callee_summary: TaintSummary,
+    summaries: dict[int, TaintSummary],
+    chain_so_far: list[int],
+    depth: int,
+) -> list[TaintFinding]:
+    """Findings emitted when a param-tainted argument flows through to a
+    callee that has a sink at the same parameter index."""
+    sinks_hit = callee_summary.param_to_sink.get(pidx, [])
+    if not sinks_hit:
+        return []
+    origin_summary = summaries.get(origin_sym)
+    source_type = "param"
+    if origin_summary and origin_summary.direct_sources:
+        source_type = origin_summary.direct_sources[0]
+    return [
+        TaintFinding(
+            source_symbol_id=origin_sym,
+            sink_symbol_id=callee_id,
+            source_type=source_type,
+            sink_type=sink,
+            call_chain=[origin_sym] + chain_so_far,
+            confidence=max(0.3, 0.9 - 0.1 * depth),
+        )
+        for sink in sinks_hit
+    ]
+
+
+def _findings_from_source_origin(
+    origin_sym: int,
+    callee_id: int,
+    source_label: str,
+    callee_summary: TaintSummary,
+    chain_so_far: list[int],
+    depth: int,
+) -> list[TaintFinding]:
+    """Findings emitted when a source-tainted value is passed to a callee
+    that has any sink at any parameter."""
+    out: list[TaintFinding] = []
+    for _pidx, sinks_hit in callee_summary.param_to_sink.items():
+        for sink in sinks_hit:
+            out.append(
+                TaintFinding(
+                    source_symbol_id=origin_sym,
+                    sink_symbol_id=callee_id,
+                    source_type=source_label,
+                    sink_type=sink,
+                    call_chain=[origin_sym] + chain_so_far,
+                    confidence=max(0.3, 0.9 - 0.1 * depth),
+                )
+            )
+    return out
+
+
+def _compute_returned_taint(
+    callee_summary: TaintSummary,
+    taint_origins: set[tuple[str, int | str]],
+) -> set[tuple[str, int | str]]:
+    """Decide what taint flows back through this callee's return value."""
+    returned_taint: set[tuple[str, int | str]] = set()
+    for origin in taint_origins:
+        if origin[0] == "param":
+            pidx = origin[1]
+            if callee_summary.param_taints_return.get(pidx, False):
+                returned_taint.update(taint_origins)
+        elif origin[0] == "source" and callee_summary.return_from_source:
+            returned_taint.add(origin)
+    if callee_summary.return_from_source:
+        for src in callee_summary.direct_sources:
+            returned_taint.add(("source", src))
+    return returned_taint
+
+
+def _initial_taint_origins(summary: TaintSummary) -> set[tuple[str, int | str]]:
+    """Seed taint origins for a starting symbol."""
+    taint_origins: set[tuple[str, int | str]] = set()
+    if summary.return_from_source:
+        for src in summary.direct_sources:
+            taint_origins.add(("source", src))
+    for pidx in summary.param_taints_return:
+        taint_origins.add(("param", pidx))
+    return taint_origins
+
+
+def _direct_findings(sym_id: int, summary: TaintSummary) -> list[TaintFinding]:
+    """Source-to-sink within a single function — emit immediately, no
+    propagation needed."""
+    if not (summary.direct_sources and summary.direct_sinks):
+        return []
+    return [
+        TaintFinding(
+            source_symbol_id=sym_id,
+            sink_symbol_id=sym_id,
+            source_type=src,
+            sink_type=snk,
+            call_chain=[sym_id],
+            confidence=0.9,
+        )
+        for src in summary.direct_sources
+        for snk in summary.direct_sinks
+    ]
 
 
 def propagate_taint(
@@ -481,16 +595,9 @@ def propagate_taint(
     - If callee.param_taints_return[i], the call result inherits taint.
     - If callee is a sanitizer, taint dies.
     """
-    # Build adjacency from edges table for call edges
-    call_edges: dict[int, list[int]] = {}
-    rows = conn.execute("SELECT source_id, target_id FROM edges WHERE kind = 'calls'").fetchall()
-    for row in rows:
-        src = row["source_id"]
-        tgt = row["target_id"]
-        call_edges.setdefault(src, []).append(tgt)
-
+    call_edges = _build_call_adjacency(conn)
     findings: list[TaintFinding] = []
-    visited_pairs: set[tuple[int, int, int]] = set()  # (source_sym, sink_sym, depth)
+    visited_pairs: set[tuple[int, int, int]] = set()  # (origin, callee, depth)
 
     def _propagate(
         origin_sym: int,
@@ -501,110 +608,39 @@ def propagate_taint(
     ):
         if depth > max_depth:
             return
-
-        callees = call_edges.get(current_sym, [])
-        for callee_id in callees:
+        for callee_id in call_edges.get(current_sym, []):
             callee_summary = summaries.get(callee_id)
-            if callee_summary is None:
+            if callee_summary is None or callee_summary.is_sanitizer:
                 continue
-
-            # If callee is a sanitizer, taint dies
-            if callee_summary.is_sanitizer:
-                continue
-
-            new_chain = chain + [callee_id]
             pair_key = (origin_sym, callee_id, depth)
             if pair_key in visited_pairs:
                 continue
             visited_pairs.add(pair_key)
+            new_chain = chain + [callee_id]
 
-            # Check if any taint origin is a param that flows to a sink
-            # in the callee (simplified: we assume arg position matches
-            # the taint origin param index for direct calls)
             for origin in taint_origins:
                 if origin[0] == "param":
-                    pidx = origin[1]
-                    sinks_hit = callee_summary.param_to_sink.get(pidx, [])
-                    for sink in sinks_hit:
-                        # Get source info from the origin symbol
-                        origin_summary = summaries.get(origin_sym)
-                        source_type = "param"
-                        if origin_summary and origin_summary.direct_sources:
-                            source_type = origin_summary.direct_sources[0]
-                        findings.append(
-                            TaintFinding(
-                                source_symbol_id=origin_sym,
-                                sink_symbol_id=callee_id,
-                                source_type=source_type,
-                                sink_type=sink,
-                                call_chain=[origin_sym] + new_chain,
-                                confidence=max(0.3, 0.9 - 0.1 * depth),
-                            )
+                    findings.extend(
+                        _findings_from_param_origin(
+                            origin_sym, callee_id, origin[1], callee_summary, summaries, new_chain, depth
                         )
+                    )
                 elif origin[0] == "source":
-                    # A source-tainted value is passed to callee
-                    for pidx, sinks_hit in callee_summary.param_to_sink.items():
-                        for sink in sinks_hit:
-                            findings.append(
-                                TaintFinding(
-                                    source_symbol_id=origin_sym,
-                                    sink_symbol_id=callee_id,
-                                    source_type=str(origin[1]),
-                                    sink_type=sink,
-                                    call_chain=[origin_sym] + new_chain,
-                                    confidence=max(0.3, 0.9 - 0.1 * depth),
-                                )
-                            )
-
-            # Propagate through callee if it returns tainted data
-            returned_taint: set[tuple[str, int | str]] = set()
-            for origin in taint_origins:
-                if origin[0] == "param":
-                    pidx = origin[1]
-                    if callee_summary.param_taints_return.get(pidx, False):
-                        returned_taint.update(taint_origins)
-                elif origin[0] == "source":
-                    if callee_summary.return_from_source:
-                        returned_taint.add(origin)
-
-            if callee_summary.return_from_source:
-                for src in callee_summary.direct_sources:
-                    returned_taint.add(("source", src))
-
-            if returned_taint:
-                _propagate(origin_sym, callee_id, returned_taint, new_chain, depth + 1)
-
-    # Start propagation from symbols that have source-tainted data
-    for sym_id, summary in summaries.items():
-        if summary.is_sanitizer:
-            continue
-
-        taint_origins: set[tuple[str, int | str]] = set()
-
-        # Source-tainted returns: the function itself produces tainted data
-        if summary.return_from_source:
-            for src in summary.direct_sources:
-                taint_origins.add(("source", src))
-
-        # Params that flow to sinks in callees
-        for pidx in summary.param_taints_return:
-            taint_origins.add(("param", pidx))
-
-        # Direct source-to-sink within the function: record as finding
-        if summary.direct_sources and summary.direct_sinks:
-            for src in summary.direct_sources:
-                for snk in summary.direct_sinks:
-                    findings.append(
-                        TaintFinding(
-                            source_symbol_id=sym_id,
-                            sink_symbol_id=sym_id,
-                            source_type=src,
-                            sink_type=snk,
-                            call_chain=[sym_id],
-                            confidence=0.9,
+                    findings.extend(
+                        _findings_from_source_origin(
+                            origin_sym, callee_id, str(origin[1]), callee_summary, new_chain, depth
                         )
                     )
 
+            returned_taint = _compute_returned_taint(callee_summary, taint_origins)
+            if returned_taint:
+                _propagate(origin_sym, callee_id, returned_taint, new_chain, depth + 1)
+
+    for sym_id, summary in summaries.items():
+        if summary.is_sanitizer:
+            continue
+        findings.extend(_direct_findings(sym_id, summary))
+        taint_origins = _initial_taint_origins(summary)
         if taint_origins:
             _propagate(sym_id, sym_id, taint_origins, [], 0)
 
@@ -676,12 +712,18 @@ def store_taint_data(
 # ---------------------------------------------------------------------------
 
 
-def compute_and_store_taint(conn, root: Path, G=None) -> None:
+def compute_and_store_taint(conn, root: Path, G=None, *, source_cache=None) -> None:
     """Full taint pipeline: intra-summaries, propagation, storage.
 
     Called from the indexer after graph construction.
+
+    Args:
+        source_cache: Optional ``{rel_path: (source_bytes, tree)}`` mapping
+            populated upstream during Phase 2 (parse_extract). Forwarded to
+            ``compute_all_summaries`` to eliminate Phase 5's redundant file
+            I/O (W440). Defaults to ``None`` (backwards-compatible).
     """
-    summaries = compute_all_summaries(conn, root)
+    summaries = compute_all_summaries(conn, root, source_cache=source_cache)
     if not summaries:
         return
 

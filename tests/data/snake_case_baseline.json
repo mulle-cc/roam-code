@@ -1,0 +1,97 @@
+[
+  {
+    "file": "src/roam/commands/cmd_doc_staleness.py",
+    "function": "visit_FunctionDef",
+    "line": 221
+  },
+  {
+    "file": "src/roam/commands/cmd_doc_staleness.py",
+    "function": "visit_AsyncFunctionDef",
+    "line": 224
+  },
+  {
+    "file": "src/roam/commands/cmd_doc_staleness.py",
+    "function": "visit_ClassDef",
+    "line": 227
+  },
+  {
+    "file": "src/roam/security/tenant_scope.py",
+    "function": "visit_FunctionDef",
+    "line": 128
+  },
+  {
+    "file": "src/roam/security/tenant_scope.py",
+    "function": "visit_AsyncFunctionDef",
+    "line": 132
+  },
+  {
+    "file": "src/roam/security/tenant_scope.py",
+    "function": "visit_ClassDef",
+    "line": 136
+  },
+  {
+    "file": "src/roam/world_model/fabricated_success.py",
+    "function": "visit_FunctionDef",
+    "line": 183
+  },
+  {
+    "file": "src/roam/world_model/fabricated_success.py",
+    "function": "visit_AsyncFunctionDef",
+    "line": 186
+  },
+  {
+    "file": "src/roam/world_model/return_in_finally.py",
+    "function": "visit_FunctionDef",
+    "line": 73
+  },
+  {
+    "file": "src/roam/world_model/return_in_finally.py",
+    "function": "visit_AsyncFunctionDef",
+    "line": 76
+  },
+  {
+    "file": "src/roam/world_model/return_in_finally.py",
+    "function": "visit_AsyncFor",
+    "line": 110
+  },
+  {
+    "file": "src/roam/world_model/return_in_finally.py",
+    "function": "visit_FunctionDef",
+    "line": 123
+  },
+  {
+    "file": "src/roam/world_model/return_in_finally.py",
+    "function": "visit_AsyncFunctionDef",
+    "line": 126
+  },
+  {
+    "file": "src/roam/world_model/unchecked_result.py",
+    "function": "visit_FunctionDef",
+    "line": 114
+  },
+  {
+    "file": "src/roam/world_model/unchecked_result.py",
+    "function": "visit_AsyncFunctionDef",
+    "line": 117
+  },
+  {
+    "file": "src/roam/world_model/unreachable_except.py",
+    "function": "visit_FunctionDef",
+    "line": 158
+  },
+  {
+    "file": "src/roam/world_model/unreachable_except.py",
+    "function": "visit_AsyncFunctionDef",
+    "line": 161
+  },
+  {
+    "file": "src/roam/world_model/unreachable_except.py",
+    "function": "visit_ClassDef",
+    "line": 164
+  },
+  {
+    "file": "src/roam/world_model/unreachable_except.py",
+    "function": "visit_TryStar",
+    "line": 177
+  }
+]

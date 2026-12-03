@@ -26,6 +26,10 @@ from click.testing import CliRunner
 sys.path.insert(0, str(Path(__file__).parent))
 from conftest import assert_json_envelope, invoke_cli, parse_json_output
 
+# All tests share a module-scoped indexed_project fixture. xdist_group ensures
+# they run on the same worker so the fixture is built once, not once per worker.
+pytestmark = pytest.mark.xdist_group("commands_exploration")
+
 # ---------------------------------------------------------------------------
 # Override cli_runner fixture to handle Click 8.2+ (mix_stderr removed)
 # ---------------------------------------------------------------------------
@@ -33,11 +37,134 @@ from conftest import assert_json_envelope, invoke_cli, parse_json_output
 
 @pytest.fixture
 def cli_runner():
-    """Provide a Click CliRunner compatible with Click 8.2+."""
+    """Provide a Click CliRunner (W840: Click 8.3+ dropped mix_stderr kwarg)."""
+    return CliRunner()
+
+
+# W414: All exploration-command tests in this file are read-only against
+# the indexed project (they invoke search/grep/file/symbol/trace/deps/
+# uses/fan/impact and validate output). Re-indexing on every test (the
+# conftest function-scoped `indexed_project`) costs ~2s x 80 = ~3 minutes
+# serial. Override at module scope here so the project is built and
+# indexed once per worker. Mirrors W346's pattern in test_json_contracts.
+@pytest.fixture(scope="module")
+def indexed_project(tmp_path_factory):
+    """Module-scoped indexed Python project for read-only exploration tests."""
+    import textwrap
+
+    proj = tmp_path_factory.mktemp("commands_exploration_proj")
+    (proj / ".gitignore").write_text(".roam/\n", encoding="utf-8")
+    src = proj / "src"
+    src.mkdir()
+
+    (src / "models.py").write_text(
+        textwrap.dedent(
+            '''\
+            class User:
+                """A user model."""
+                def __init__(self, name, email):
+                    self.name = name
+                    self.email = email
+
+                def display_name(self):
+                    return self.name.title()
+
+                def validate_email(self):
+                    return "@" in self.email
+
+
+            class Admin(User):
+                """An admin user."""
+                def __init__(self, name, email, role="admin"):
+                    super().__init__(name, email)
+                    self.role = role
+
+                def promote(self, user):
+                    pass
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (src / "service.py").write_text(
+        textwrap.dedent(
+            '''\
+            from models import User, Admin
+
+
+            def create_user(name, email):
+                """Create a new user."""
+                user = User(name, email)
+                if not user.validate_email():
+                    raise ValueError("Invalid email")
+                return user
+
+
+            def get_display(user):
+                """Get display name."""
+                return user.display_name()
+
+
+            def unused_helper():
+                """This function is never called (dead code)."""
+                return 42
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (src / "utils.py").write_text(
+        textwrap.dedent(
+            '''\
+            def format_name(first, last):
+                """Format a full name."""
+                return f"{first} {last}"
+
+
+            def parse_email(raw):
+                """Parse an email address."""
+                if "@" not in raw:
+                    return None
+                parts = raw.split("@")
+                return {"user": parts[0], "domain": parts[1]}
+
+
+            UNUSED_CONSTANT = "never_referenced"
+            '''
+        ),
+        encoding="utf-8",
+    )
+
+    import os
+    import subprocess
+
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "t@t.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "t@t.com",
+    }
+    subprocess.run(["git", "init"], cwd=str(proj), capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=str(proj), capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(proj), capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=str(proj), capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"],
+        cwd=str(proj),
+        capture_output=True,
+        env=env,
+    )
+
+    from roam.cli import cli
+
+    runner = CliRunner()
+    old_cwd = os.getcwd()
     try:
-        return CliRunner(mix_stderr=False)
-    except TypeError:
-        return CliRunner()
+        os.chdir(str(proj))
+        result = runner.invoke(cli, ["index"], catch_exceptions=False)
+    finally:
+        os.chdir(old_cwd)
+    assert result.exit_code == 0, f"roam index failed:\n{result.output}"
+    return proj
 
 
 # ============================================================================
@@ -282,10 +409,15 @@ class TestFile:
         assert "cls" in output_lower or "class" in output_lower
 
     def test_file_no_args_shows_help(self, cli_runner, indexed_project, monkeypatch):
-        """file with no arguments shows help text."""
+        """file with no arguments shows help text AND exits non-zero.
+
+        The exit code used to be 0 while ``roam --json file`` exited 2 on the
+        same input, so whether an argless invocation "succeeded" depended only
+        on the output format. Help text is still the right thing to print.
+        """
         monkeypatch.chdir(indexed_project)
         result = invoke_cli(cli_runner, ["file"], cwd=indexed_project)
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Usage" in result.output or "skeleton" in result.output.lower() or result.output.strip() != ""
 
 

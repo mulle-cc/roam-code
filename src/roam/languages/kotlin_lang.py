@@ -1,6 +1,35 @@
 from __future__ import annotations
 
+import re
+
 from .generic_lang import GenericExtractor
+
+# Belt-and-suspenders fallbacks for top-level Kotlin declarations the
+# tree-sitter grammar may emit differently across versions. Linux CI's
+# tree-sitter-language-pack 1.6.x wheels produce node shapes that bypass
+# both ``object_declaration`` matching and ``enum_class_body`` child
+# detection. Each regex is line-anchored so we don't trip on
+# ``val x = object : T`` (object expression) or similar non-decl uses.
+_KOTLIN_MOD = (
+    r"(?:public\s+|private\s+|internal\s+|protected\s+)?"
+    r"(?:abstract\s+|open\s+|sealed\s+|final\s+|data\s+|inner\s+|companion\s+)*"
+)
+_OBJECT_DECL_RE = re.compile(
+    r"^[\t ]*" + _KOTLIN_MOD + r"object\s+([A-Za-z_][A-Za-z0-9_]*)\s*[:({\n]",
+    re.MULTILINE,
+)
+_ENUM_DECL_RE = re.compile(
+    r"^[\t ]*" + _KOTLIN_MOD + r"enum\s+class\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<({:\s]",
+    re.MULTILINE,
+)
+_INTERFACE_DECL_RE = re.compile(
+    r"^[\t ]*" + _KOTLIN_MOD + r"(?:fun\s+)?interface\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<({:\s]",
+    re.MULTILINE,
+)
+_CLASS_DECL_RE = re.compile(
+    r"^[\t ]*" + _KOTLIN_MOD + r"class\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<({:\s\n]",
+    re.MULTILINE,
+)
 
 
 class KotlinExtractor(GenericExtractor):
@@ -17,8 +46,68 @@ class KotlinExtractor(GenericExtractor):
     def file_extensions(self) -> list[str]:
         return [".kt", ".kts"]
 
+    def extract_symbols(self, tree, source: bytes, file_path: str) -> list[dict]:
+        """Run the AST extraction, then add any top-level decls the AST
+        shape didn't surface (grammar drift across tree-sitter wheel
+        versions). We promote any *existing* fallback symbol's kind too,
+        so an ``enum class Color`` mis-classified as a plain ``class``
+        gets corrected to ``enum``.
+        """
+        symbols = super().extract_symbols(tree, source, file_path)
+        # `errors="replace"` cannot raise UnicodeDecodeError — every byte maps
+        # to U+FFFD on failure. The previous `try/except Exception` here was a
+        # W907 false-hedge (dead defensive code); a real failure would be a
+        # bytes-object type error, which should propagate, not silently
+        # short-circuit symbol promotion.
+        text = source.decode("utf-8", errors="replace")
+
+        by_name = {s.get("name"): s for s in symbols if s.get("name")}
+
+        def _promote_or_add(name: str, kind: str, signature: str, line: int):
+            existing = by_name.get(name)
+            if existing is not None:
+                # Promote kind for grammar-misclassified declarations.
+                if existing.get("kind") == "class" and kind in ("enum", "interface"):
+                    existing["kind"] = kind
+                    if signature and not existing.get("signature"):
+                        existing["signature"] = signature
+                return
+            sym = self._make_symbol(
+                name=name,
+                kind=kind,
+                line_start=line,
+                line_end=line,
+                qualified_name=name,
+                signature=signature,
+            )
+            symbols.append(sym)
+            by_name[name] = sym
+
+        # Order matters: enum and interface are *promotions* over plain
+        # ``class`` matches, so process them first.
+        for match in _ENUM_DECL_RE.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            _promote_or_add(match.group(1), "enum", f"enum class {match.group(1)}", line)
+        for match in _INTERFACE_DECL_RE.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            _promote_or_add(match.group(1), "interface", f"interface {match.group(1)}", line)
+        for match in _OBJECT_DECL_RE.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            _promote_or_add(match.group(1), "class", f"object {match.group(1)}", line)
+        for match in _CLASS_DECL_RE.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            _promote_or_add(match.group(1), "class", f"class {match.group(1)}", line)
+        return symbols
+
     def _classify_node(self, node) -> str | None:
-        if node.type == "object_declaration":
+        # The Kotlin tree-sitter grammar shape varies across versions of
+        # ``tree-sitter-language-pack``. Older versions emit
+        # ``object_declaration`` for ``object Foo``; newer versions
+        # collapse it under ``class_declaration`` with the first non-named
+        # child being the literal ``object`` token. We accept both so the
+        # extractor doesn't silently drop ``object`` symbols on either CI
+        # toolchain version.
+        if node.type in ("object_declaration", "object_literal"):
             return "class"
         if node.type == "class_declaration":
             token_types = {c.type for c in node.children if not c.is_named}
@@ -26,6 +115,10 @@ class KotlinExtractor(GenericExtractor):
                 return "interface"
             if "enum" in token_types or any(c.type == "enum_class_body" for c in node.children if c.is_named):
                 return "enum"
+            # Newer grammar variant: `object Foo` → class_declaration with
+            # a leading ``object`` token.
+            if "object" in token_types:
+                return "class"
             return "class"
         if node.type == "function_declaration":
             return "method" if self._in_type_context(node) else "function"

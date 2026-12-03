@@ -1,4 +1,17 @@
-"""Show domain-weighted risk ranking of symbols."""
+"""Show domain-weighted risk ranking of symbols.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because risk outputs are invocation-scoped domain-weighted
+ranking aggregates (symbols scored by domain-keyword weight ×
+complexity × churn × fan-in) — not per-location code violations. The
+ranking describes a portfolio-level prioritization signal aggregated
+from sibling metrics, not novel defects at source coordinates. When
+SARIF-shaped findings are needed, run the underlying detectors
+directly (``roam smells --sarif``, ``roam dead --sarif``,
+``roam complexity --sarif``); risk-rank composes them but produces no
+new per-finding rows. See action.yml _SUPPORTED_SARIF allowlist +
+W1175-RESEARCH propagation plan + W1224-audit memo.
+"""
 
 from __future__ import annotations
 
@@ -8,8 +21,11 @@ import re
 
 import click
 
+from roam.capability import roam_capability
+from roam.commands.changed_files import is_test_file
 from roam.commands.resolve import ensure_index
 from roam.db.connection import batched_in, open_db
+from roam.db.edge_kinds import call_or_ref_in_clause
 from roam.output.formatter import abbrev_kind, format_table, json_envelope, loc, to_json
 
 # Default domain keyword -> weight multiplier mapping.
@@ -106,15 +122,19 @@ def _load_custom_domains():
             data = json.load(f)
         if isinstance(data, dict):
             return {str(k).lower(): float(v) for k, v in data.items() if isinstance(v, (int, float))}
-    except (json.JSONDecodeError, ValueError, OSError):
-        pass
+    except (json.JSONDecodeError, ValueError, OSError) as _exc:
+        # A malformed user config is silently ignored — surface lineage so
+        # the user knows their domain-weights.json did not take effect.
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_risk:load_custom_domains", _exc)
     return {}
 
 
 # ---- Path-zone matching ----
 
 _DEFAULT_PATH_ZONES = {
-    "accounting": (("kiniseis/", "accounting/", "vat/", "ledger/", "journal/"), 10),
+    "accounting": (("transactions/", "accounting/", "vat/", "ledger/", "journal/", "entries/"), 10),
     "auth": (("auth/", "login/", "session/"), 8),
     "backup": (("backup/", "restore/"), 6),
     "data": (("migration", "seed"), 4),
@@ -138,8 +158,12 @@ def _load_custom_path_zones():
                     if isinstance(patterns, list) and isinstance(weight, (int, float)):
                         result[str(zone_name)] = (tuple(str(p) for p in patterns), float(weight))
             return result
-    except (json.JSONDecodeError, ValueError, OSError):
-        pass
+    except (json.JSONDecodeError, ValueError, OSError) as _exc:
+        # A malformed user config is silently ignored — surface lineage so
+        # the user knows their path-zones.json did not take effect.
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_risk:load_custom_path_zones", _exc)
     return {}
 
 
@@ -168,6 +192,10 @@ _UI_PATH_PATTERNS = (
     "widgets/",
     "screens/",
 )
+# 4 UI-component extensions used (alongside _UI_PATH_PATTERNS above) to flag
+# files as UI-facing for blast-radius weighting in cmd_risk. Limited to
+# component-file formats; plain .js/.ts are not auto-UI (they need the path
+# pattern signal too).
 _UI_EXTENSIONS = (".vue", ".svelte", ".jsx", ".tsx")
 
 
@@ -221,26 +249,28 @@ def _callee_chain_domain(conn, symbol_id, domains, max_depth=3):
     for depth in range(min(max_depth, len(_CALLEE_DECAY))):
         if not frontier:
             break
+        # W512 / W1237: edge-kind vocabulary lives in roam.db.edge_kinds.
+        # The pre-W1237 filter inlined ``('call', 'uses')`` which both (a)
+        # silently dropped plural 'calls'/'reference'/'references' rows the
+        # canonical writer + plugin extractors emit, AND (b) violated the
+        # closed-enum discipline. Switch to the canonical helper so callee
+        # chains track every legitimate call/reference edge.
         callees = batched_in(
             conn,
-            "SELECT e.target_id, s.name FROM edges e "
+            "SELECT e.source_id, e.target_id, s.name FROM edges e "
             "JOIN symbols s ON e.target_id = s.id "
             "WHERE e.source_id IN ({ph}) "
-            "AND e.kind IN ('call', 'uses')",
+            f"AND {call_or_ref_in_clause('e.kind')}",
             frontier,
         )
         next_frontier = []
-        for callee_id, callee_name in callees:
+        for source_id, callee_id, callee_name in callees:
             if callee_id in visited:
                 continue
             visited.add(callee_id)
             id_to_name[callee_id] = callee_name
             # Record first parent only (BFS guarantees shortest path)
-            if callee_id not in parent:
-                # find which frontier node led here
-                for fid in frontier:
-                    parent[callee_id] = fid
-                    break
+            parent.setdefault(callee_id, source_id)
 
             w, m = _match_domain(callee_name, domains)
             if w <= 1:
@@ -266,6 +296,20 @@ def _callee_chain_domain(conn, symbol_id, domains, max_depth=3):
     return best_weight, best_match, best_via, best_chain
 
 
+@roam_capability(
+    name="risk",
+    category="reports",
+    summary="Show domain-weighted risk ranking of symbols",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command()
 @click.option("-n", "count", default=30, help="Number of symbols to show")
 @click.option(
@@ -275,18 +319,44 @@ def _callee_chain_domain(conn, symbol_id, domains, max_depth=3):
     help='Comma-separated high-weight domain keywords (e.g. "payment,tax,ledger")',
 )
 @click.option("--explain", is_flag=True, help="Show full callee-chain reasoning per symbol")
+@click.option(
+    "--include-tests",
+    is_flag=True,
+    default=False,
+    help=(
+        "Include test files in the ranking. Off by default — test fixtures "
+        "co-change with their src files by design and dominate the headline "
+        ". The 'risk' framing is for production code."
+    ),
+)
+@click.option(
+    "--show-suppressed",
+    "show_suppressed",
+    is_flag=True,
+    default=False,
+    help=(
+        "List the rows that were filtered out (test-file symbols, etc.) "
+        "instead of just counting them. Round 4 S4 — debug the heuristic "
+        "when it over-corrects."
+    ),
+)
 @click.pass_context
-def risk(ctx, count, domain_keywords, explain):
+def risk(ctx, count, domain_keywords, explain, include_tests, show_suppressed):
     """Show domain-weighted risk ranking of symbols.
 
     Combines static risk (fan-in + fan-out + betweenness) with domain
     criticality weights. Financial, auth, and data-integrity symbols
     rank higher than UI symbols.
 
+    Unlike ``fan`` (which ranks by raw fan-in/out degree), this command weights
+    structural connectivity by semantic domain relevance — using name keywords,
+    callee-chain BFS, and file-path zones to surface high-risk business logic
+    over infrastructure code.
+
     Domain matching uses three sources (highest wins):
     - Symbol name keyword matching
     - Callee-chain analysis (what the symbol calls, up to 3 hops)
-    - File path zone matching (e.g. kiniseis/ -> accounting zone)
+    - File path zone matching (e.g. transactions/ -> accounting zone)
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     ensure_index()
@@ -319,18 +389,40 @@ def risk(ctx, count, domain_keywords, explain):
             AND (gm.in_degree + gm.out_degree) > 0
         """).fetchall()
 
+        suppressions = {"test_files": 0}
+        suppressed_items: list[dict] = []
+        if not include_tests:
+            kept = []
+            for r in rows:
+                if is_test_file(r["file_path"]):
+                    suppressions["test_files"] += 1
+                    if show_suppressed:
+                        suppressed_items.append(
+                            {
+                                "name": r["name"],
+                                "kind": r["kind"],
+                                "location": loc(r["file_path"], r["line_start"]),
+                                "reason": "test_file",
+                            }
+                        )
+                    continue
+                kept.append(r)
+            rows = kept
+
         if not rows:
             if json_mode:
                 click.echo(
                     to_json(
                         json_envelope(
                             "risk",
-                            summary={"items": 0, "max_risk": 0},
+                            summary={"verdict": "no risk data — run roam index first", "items": 0, "max_risk": 0},
                             items=[],
                         )
                     )
                 )
             else:
+                click.echo("VERDICT: no risk data — run roam index first")
+                click.echo()
                 click.echo("No graph metrics available. Run `roam index` first.")
             return
 
@@ -416,6 +508,17 @@ def risk(ctx, count, domain_keywords, explain):
         scored.sort(key=lambda x: -x["adjusted_risk"])
         scored = scored[:count]
 
+        # Build verdict
+        _critical_count = sum(1 for s in scored if s["adjusted_risk"] >= 30)
+        _high_count = sum(1 for s in scored if 15 <= s["adjusted_risk"] < 30)
+        _top_name = scored[0]["name"] if scored else "none"
+        _top_risk = scored[0]["adjusted_risk"] if scored else 0
+        _risk_level = "critical" if _critical_count > 0 else "high" if _high_count > 0 else "moderate"
+        _risk_verdict = (
+            f"{_risk_level} risk: {_critical_count} critical, {_high_count} high symbols; "
+            f"top: {_top_name}({_top_risk:.1f})"
+        )
+
         if json_mode:
             items = []
             for s in scored:
@@ -453,18 +556,38 @@ def risk(ctx, count, domain_keywords, explain):
                             "weight": s["zone_weight"],
                         }
                 items.append(item)
+            envelope_extra = {"items": items, "suppressions": suppressions}
+            if show_suppressed and suppressed_items:
+                envelope_extra["suppressed"] = suppressed_items
             click.echo(
                 to_json(
                     json_envelope(
                         "risk",
-                        summary={"count": len(items), "explain": explain},
-                        items=items,
+                        summary={
+                            "verdict": _risk_verdict,
+                            "count": len(items),
+                            "explain": explain,
+                            # Pattern 3a sidecar — disclose the precise
+                            # computation so agents comparing "risk" across
+                            # commands don't conflate this with cmd_pr_risk
+                            # (composite-risk severity) or cmd_migration_plan
+                            # (callers + cross-layer gating).
+                            "adjusted_risk_definition": (
+                                "static_risk(fan_in+fan_out + betweenness, "
+                                "0-10) * max(name|callee|zone) domain_weight; "
+                                "UI files dampened *0.5 when non-zone match"
+                            ),
+                            "static_risk_definition": ("(total_degree/max_total)*5 + (betweenness/max_betweenness)*5"),
+                        },
+                        **envelope_extra,
                     )
                 )
             )
             return
 
         # --- Text output ---
+        click.echo(f"VERDICT: {_risk_verdict}")
+        click.echo()
         click.echo("=== Domain-Weighted Risk ===")
         if domain_keywords:
             click.echo(f"  Custom domain keywords: {domain_keywords}")
@@ -531,3 +654,8 @@ def risk(ctx, count, domain_keywords, explain):
                     table_rows,
                 )
             )
+            if suppressions["test_files"]:
+                click.echo()
+                click.echo(
+                    f"Suppressed {suppressions['test_files']} test-file symbols (use --include-tests to inspect)"
+                )

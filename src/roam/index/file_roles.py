@@ -75,11 +75,17 @@ _PATH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(^|/)docs/"), ROLE_DOCS),
     (re.compile(r"(^|/)doc/"), ROLE_DOCS),
     (re.compile(r"(^|/)documentation/"), ROLE_DOCS),
-    # Examples / samples
+    # Examples / samples / benchmarks
     (re.compile(r"(^|/)examples/"), ROLE_EXAMPLES),
     (re.compile(r"(^|/)example/"), ROLE_EXAMPLES),
     (re.compile(r"(^|/)samples/"), ROLE_EXAMPLES),
     (re.compile(r"(^|/)sample/"), ROLE_EXAMPLES),
+    (re.compile(r"(^|/)benchmarks/"), ROLE_EXAMPLES),
+    (re.compile(r"(^|/)benchmark/"), ROLE_EXAMPLES),
+    (re.compile(r"(^|/)bench/"), ROLE_EXAMPLES),
+    # Tier 1: bench-repos/ is a conventional dir for sample repos used
+    # by benchmark suites (roam-code itself ships these).
+    (re.compile(r"(^|/)bench-repos/"), ROLE_EXAMPLES),
     # Scripts / bin / dev tools
     (re.compile(r"(^|/)scripts/"), ROLE_SCRIPTS),
     (re.compile(r"(^|/)bin/"), ROLE_SCRIPTS),
@@ -134,45 +140,50 @@ _FILENAME_PREFIXES: list[tuple[str, str]] = [
     ("code_of_conduct", ROLE_DOCS),
 ]
 
-# Test filename patterns (compiled regex, matched against basename)
-_TEST_PATTERNS: list[re.Pattern[str]] = [
-    # Python: test_*.py, *_test.py
-    re.compile(r"^test_.*\.py$"),
-    re.compile(r"^.*_test\.py$"),
-    re.compile(r"^conftest\.py$"),
-    # Go: *_test.go
-    re.compile(r"^.*_test\.go$"),
-    # JavaScript / TypeScript: *.test.js, *.test.ts, *.test.jsx, *.test.tsx
-    re.compile(r"^.*\.test\.[jt]sx?$"),
-    # *.spec.js, *.spec.ts, *.spec.jsx, *.spec.tsx
-    re.compile(r"^.*\.spec\.[jt]sx?$"),
-    # Java: *Test.java, *Tests.java
-    re.compile(r"^.*Tests?\.java$"),
-    # Kotlin: *Test.kt, *Tests.kt
-    re.compile(r"^.*Tests?\.kt$"),
-    # C#: *Test.cs, *Tests.cs
-    re.compile(r"^.*Tests?\.cs$"),
-    # Ruby: *_spec.rb
-    re.compile(r"^.*_spec\.rb$"),
-    # PHP: *Test.php
-    re.compile(r"^.*Test\.php$"),
-    # Scala: *Test.scala, *Spec.scala
-    re.compile(r"^.*(?:Test|Spec)\.scala$"),
-    # Elixir: *_test.exs
-    re.compile(r"^.*_test\.exs$"),
-    # Dart: *_test.dart
-    re.compile(r"^.*_test\.dart$"),
-    # Salesforce Apex: *Test.cls
-    re.compile(r"^.*Test\.cls$"),
-    # Rust: tests are usually inline, but test files exist
-    re.compile(r"^.*_test\.rs$"),
-    # Swift: *Tests.swift, *Test.swift
-    re.compile(r"^.*Tests?\.swift$"),
-]
+# Test detection — re-exported from the canonical detector
+# (``roam.index.test_conventions``). W6.2 consolidated test-file
+# detection so this module no longer maintains its own pattern list.
+# Kept as aliases for backward compatibility with external callers that
+# import ``file_roles._TEST_PATTERNS`` or the kind constants.
+from roam.index.test_conventions import (  # noqa: E402 — re-export, must follow ROLE_* constants
+    DEFAULT_TEST_PATTERNS as _TEST_PATTERNS,
+)
+from roam.index.test_conventions import (
+    KIND_E2E as TEST_KIND_E2E,  # noqa: F401 — public re-export under canonical TEST_KIND_* names
+)
+from roam.index.test_conventions import (
+    KIND_INTEGRATION as TEST_KIND_INTEGRATION,  # noqa: F401
+)
+from roam.index.test_conventions import (
+    KIND_SMOKE as TEST_KIND_SMOKE,  # noqa: F401
+)
+from roam.index.test_conventions import (
+    KIND_UNIT as TEST_KIND_UNIT,  # noqa: F401
+)
+from roam.index.test_conventions import (
+    KIND_UNKNOWN as TEST_KIND_UNKNOWN,  # noqa: F401
+)
+from roam.index.test_conventions import (
+    classify_test_kind as _canonical_classify_test_kind,
+)
+from roam.index.test_conventions import (
+    is_test_file as _canonical_is_test_file,
+)
 
-# Extension-based classification (matched against lowercase extension)
-_DOC_EXTENSIONS = frozenset({".md", ".rst", ".adoc", ".asciidoc", ".txt"})
+# Extension-based classification (matched against lowercase extension).
+# Canonical documentation-file extensions used by the file-role classifier and
+# (since W37.5) re-exported as the single source of truth for cmd_intent and
+# cmd_secrets, which previously maintained 3 divergent copies (4-, 3-, and 5-
+# entry sets — the consolidation picked the 5-entry union). Public alias
+# `DOC_EXTENSIONS` exists for import; the underscored name is preserved for
+# backwards compatibility with intra-module callers.
+DOC_EXTENSIONS = frozenset({".md", ".rst", ".adoc", ".asciidoc", ".txt"})
+_DOC_EXTENSIONS = DOC_EXTENSIONS  # backwards-compat alias for in-module use
 
+# 11 extensions classified as configuration by the file-role tier-1 classifier
+# (consumed at file_roles.py:411). Augmented by _CONFIG_FILENAMES below for
+# extensionless config files (.gitignore, etc.). Adding an entry here changes
+# every role-driven verdict (dead-code, gates, conventions).
 _CONFIG_EXTENSIONS = frozenset(
     {
         ".json",
@@ -234,6 +245,11 @@ _CONFIG_FILENAMES = frozenset(
     }
 )
 
+# 60 binary/media/archive/database/compiled extensions classified as data assets
+# (consumed at file_roles.py:399). Broader than discovery.SKIP_EXTENSIONS (53)
+# because role-classification has stricter "not source" semantics — e.g. .csv,
+# .tsv, .parquet, .avro, .ppt, .pptx, .mkv, .ogg, .flac, .tiff, .psd are role-
+# data but discovery still walks them.
 _DATA_EXTENSIONS = frozenset(
     {
         ".png",
@@ -338,7 +354,11 @@ _GENERATED_MARKERS = re.compile(
 
 _SHEBANG_PATTERN = re.compile(r"^#!.*/")
 
-# Extensions eligible for minification detection
+# 2 extensions eligible for minification heuristics — JS/CSS bundles are the
+# only file types where the avg-line-length signal (threshold 110, see
+# _MINIFICATION_AVG_LINE_THRESHOLD below) is reliable. Other bundlers ship
+# alternate extensions (.min.js, .min.css) caught upstream by the filename
+# regex; this set covers the no-min-suffix case.
 _MINIFIABLE_EXTENSIONS = frozenset({".js", ".css"})
 
 _MINIFICATION_AVG_LINE_THRESHOLD = 110
@@ -538,23 +558,37 @@ def classify_file(path: str, content: str | None = None) -> str:
 def is_test(path: str) -> bool:
     """Check if a file is a test file.
 
-    Uses both path-based and filename-based patterns (Tier 1 + Tier 2).
+    Delegates to the canonical ``test_conventions.is_test_file`` detector
+    (W6.2 consolidation). Recognises ~16 test conventions including
+    Python pytest, Go ``*_test.go``, Vitest ``*.test.vue``, etc.
+
     Does not require file content.
     """
-    normalised = _normalise_path(path)
-    _dir, basename, _ext = _get_parts(normalised)
+    return _canonical_is_test_file(path)
 
-    # Path-based check
-    for pattern, role in _PATH_PATTERNS:
-        if role == ROLE_TEST and pattern.search(normalised):
-            return True
 
-    # Filename-based check
-    for pattern in _TEST_PATTERNS:
-        if pattern.match(basename):
-            return True
+def classify_test_kind(path: str) -> str:
+    """Sub-classify a test file. Returns one of:
+    ``unit``, ``integration``, ``e2e``, ``smoke``, or ``unknown``.
 
-    return False
+    Delegates to ``test_conventions.classify_test_kind`` (W6.2
+    consolidation). Path-pattern based with Vitest-aware fallback:
+    colocated ``*.test.{js,ts,jsx,tsx,vue}`` specs default to ``unit``.
+
+    >>> classify_test_kind("tests/e2e/test_login.py")
+    'e2e'
+    >>> classify_test_kind("tests/integration/test_db.py")
+    'integration'
+    >>> classify_test_kind("test/test_auth.py")
+    'unknown'
+    >>> classify_test_kind("test_e2e_signup.py")
+    'e2e'
+    >>> classify_test_kind("src/composables/useFoo.test.ts")
+    'unit'
+    >>> classify_test_kind("src/components/Foo.test.vue")
+    'unit'
+    """
+    return _canonical_classify_test_kind(path)
 
 
 def is_source(path: str) -> bool:

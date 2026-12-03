@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import socket
+import sqlite3
 import time
 import urllib.error
 import urllib.request
@@ -14,7 +16,9 @@ import pytest
 from roam.commands.cmd_watch import (
     DebounceAccumulator,
     WebhookBridge,
+    _PollDeps,
     detect_changes,
+    discover_current_files,
     load_tracked_files,
     poll_loop,
     scan_disk_mtimes,
@@ -217,7 +221,7 @@ class TestWebhookBridge:
             assert payload["ok"] is True
             assert payload["path"] == "/roam/reindex"
         finally:
-            bridge.stop()
+            bridge.shutdown()
 
     def test_reindex_post_enqueues_event(self):
         bridge = WebhookBridge(host="127.0.0.1", port=0, path="/hook")
@@ -231,7 +235,7 @@ class TestWebhookBridge:
             assert events[0]["event"] == "push"
             assert events[0]["force"] is True
         finally:
-            bridge.stop()
+            bridge.shutdown()
 
     def test_secret_required(self):
         bridge = WebhookBridge(host="127.0.0.1", port=0, secret="s3cr3t")
@@ -248,7 +252,31 @@ class TestWebhookBridge:
             assert len(events) == 1
             assert events[0]["event"] == "push"
         finally:
-            bridge.stop()
+            bridge.shutdown()
+
+    def test_invalid_content_length_defaults_to_empty_body(self):
+        bridge = WebhookBridge(host="127.0.0.1", port=0)
+        bridge.start()
+        try:
+            request = (
+                "POST /roam/reindex HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{bridge.port}\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: nope\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+            ).encode("ascii")
+            with socket.create_connection(("127.0.0.1", bridge.port), timeout=2) as sock:
+                sock.sendall(request)
+                response = sock.recv(4096)
+
+            assert response.startswith(b"HTTP/1.0 202")
+            events = bridge.drain_events()
+            assert len(events) == 1
+            assert events[0]["event"] == "webhook"
+            assert events[0]["force"] is False
+        finally:
+            bridge.shutdown()
 
 
 class TestWatchCommand:
@@ -316,8 +344,9 @@ class TestWatchCommand:
         assert kwargs["webhook_force"] is False
         assert kwargs["guardian"] is False
         assert kwargs["guardian_report"] == ""
-        assert kwargs["guardian_health_gate"] == 70.0
-        assert kwargs["guardian_drift_threshold"] == 0.5
+        # guardian_health_gate / guardian_drift_threshold are now consumed by
+        # _PollDeps.for_project() inside watch() rather than forwarded to poll_loop
+        assert isinstance(kwargs["deps"], _PollDeps)
 
     def test_short_i_flag(self):
         mock = self._invoke_watch_with_flags(["-i", "10"])
@@ -368,8 +397,8 @@ class TestWatchCommand:
         _, kwargs = mock.call_args
         assert kwargs["guardian"] is True
         assert kwargs["guardian_report"] == ".roam/guardian.jsonl"
-        assert kwargs["guardian_health_gate"] == 75.0
-        assert kwargs["guardian_drift_threshold"] == 0.4
+        # guardian_health_gate / guardian_drift_threshold are absorbed into deps
+        assert isinstance(kwargs["deps"], _PollDeps)
 
     def test_webhook_bridge_constructed_when_port_set(self):
         from click.testing import CliRunner
@@ -426,11 +455,29 @@ class TestLoadTrackedFiles:
             result = load_tracked_files(tmp_path)
         assert result == {}
 
-    def test_returns_empty_on_exception(self, tmp_path):
+    def test_returns_empty_on_database_error(self, tmp_path):
         with patch("roam.commands.cmd_watch.db_exists", return_value=True):
-            with patch("roam.commands.cmd_watch.open_db", side_effect=Exception("db error")):
+            with patch("roam.commands.cmd_watch.open_db", side_effect=sqlite3.DatabaseError("db error")):
                 result = load_tracked_files(tmp_path)
         assert result == {}
+
+    def test_unexpected_errors_are_not_swallowed(self, tmp_path):
+        with patch("roam.commands.cmd_watch.db_exists", return_value=True):
+            with patch("roam.commands.cmd_watch.open_db", side_effect=RuntimeError("bug")):
+                with pytest.raises(RuntimeError, match="bug"):
+                    load_tracked_files(tmp_path)
+
+
+class TestDiscoverCurrentFiles:
+    def test_returns_empty_on_filesystem_error(self, tmp_path):
+        with patch("roam.index.discovery.discover_files", side_effect=OSError("not ready")):
+            result = discover_current_files(tmp_path)
+        assert result == []
+
+    def test_unexpected_errors_are_not_swallowed(self, tmp_path):
+        with patch("roam.index.discovery.discover_files", side_effect=RuntimeError("bug")):
+            with pytest.raises(RuntimeError, match="bug"):
+                discover_current_files(tmp_path)
 
 
 class TestPollLoopWebhook:
@@ -460,9 +507,7 @@ class TestPollLoopWebhook:
                 debounce=0.0,
                 quiet=True,
                 webhook_only=True,
-                _sleep=_sleep,
-                _external_events=_external_events,
-                _reindex=_reindex,
+                deps=_PollDeps(sleep=_sleep, external_events=_external_events, reindex=_reindex),
             )
         assert calls == [False]
 
@@ -493,9 +538,7 @@ class TestPollLoopWebhook:
                 quiet=True,
                 webhook_only=True,
                 webhook_force=True,
-                _sleep=_sleep,
-                _external_events=_external_events,
-                _reindex=_reindex,
+                deps=_PollDeps(sleep=_sleep, external_events=_external_events, reindex=_reindex),
             )
         assert calls == [True]
 
@@ -542,11 +585,13 @@ class TestPollLoopWebhook:
                 webhook_only=True,
                 guardian=True,
                 guardian_report=".roam/guardian.jsonl",
-                _sleep=_sleep,
-                _external_events=_external_events,
-                _reindex=_reindex,
-                _guardian_collect=_guardian_collect,
-                _guardian_write=_guardian_write,
+                deps=_PollDeps(
+                    sleep=_sleep,
+                    external_events=_external_events,
+                    reindex=_reindex,
+                    guardian_collect=_guardian_collect,
+                    guardian_write=_guardian_write,
+                ),
             )
 
         assert reindex_calls == [False]

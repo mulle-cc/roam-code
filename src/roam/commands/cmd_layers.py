@@ -1,4 +1,11 @@
-"""Show topological layer detection and violations."""
+"""Show topological layer detection and violations.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because layers outputs are invocation-scoped layer assignments
+— not per-location violations. Multi-file expansion would distort SARIF
+semantics. See action.yml _SUPPORTED_SARIF allowlist + W1175-RESEARCH
+Bucket B propagation plan + W1148 audit memo.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +14,7 @@ from collections import Counter
 import click
 import networkx as nx
 
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index
 from roam.db.connection import batched_in, open_db
 from roam.graph.builder import build_symbol_graph
@@ -16,7 +24,7 @@ from roam.output.formatter import (
     format_table,
     json_envelope,
     loc,
-    summary_envelope,
+    strip_list_payloads,
     to_json,
     truncate_lines,
 )
@@ -75,9 +83,26 @@ def _layers_json(conn, formatted, layer_map, max_layer, violations, mermaid=None
     if mermaid is not None:
         extra["mermaid"] = mermaid
 
+    # Compute the same architecture-shape verdict the text mode uses,
+    # so JSON callers don't have to re-derive it from total_layers /
+    # violations. v12.12.8.
+    total_symbols = sum(len(l["symbols"]) for l in formatted) if formatted else 0
+    layer0_count = next((len(l["symbols"]) for l in formatted if l["layer"] == 0), 0)
+    layer0_pct = layer0_count * 100 / total_symbols if total_symbols else 0
+    if max_layer <= 1:
+        shape = "Flat (no layering)"
+    elif layer0_pct > 80:
+        shape = f"Flat ({layer0_pct:.0f}% in Layer 0)"
+    elif layer0_pct > 50:
+        shape = f"Moderate ({layer0_pct:.0f}% in Layer 0, {max_layer + 1} levels)"
+    else:
+        shape = f"Well-layered ({max_layer + 1} levels, even distribution)"
+
     envelope = json_envelope(
         "layers",
         summary={
+            "verdict": f"{shape} — {max_layer + 1} layers, {len(violations)} violation(s)",
+            "shape": shape,
             "total_layers": max_layer + 1,
             "violations": len(violations),
         },
@@ -104,7 +129,7 @@ def _layers_json(conn, formatted, layer_map, max_layer, violations, mermaid=None
         **extra,
     )
     if not detail:
-        envelope = summary_envelope(envelope)
+        envelope = strip_list_payloads(envelope)
     click.echo(to_json(envelope))
 
 
@@ -176,8 +201,10 @@ def _print_deepest_chain(conn, G):
             if info:
                 arrow = "    " if i == 0 else "  -> "
                 click.echo(f"  {arrow}{abbrev_kind(info['kind'])} {info['name']}  {loc(info['file_path'])}")
-    except Exception:
-        pass
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_layers:deepest_chain", _exc)
 
 
 def _layers_mermaid(conn, G, layer_map, formatted, max_layer):
@@ -293,11 +320,41 @@ def _print_violations(conn, violations):
         click.echo(f"  (+{len(violations) - 30} more)")
 
 
+@roam_capability(
+    name="layers",
+    category="architecture",
+    summary="Show dependency layers and violations",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core", "architecture"),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command()
 @click.option("--mermaid", "mermaid_mode", is_flag=True, help="Output Mermaid diagram")
 @click.pass_context
 def layers(ctx, mermaid_mode):
-    """Show dependency layers and violations."""
+    """Show dependency layers and violations.
+
+    Unlike ``guard`` (which uses layer info as one component of a per-symbol
+    risk score), this command shows the full global layering structure with
+    all violations and optional ``--mermaid`` diagram output.
+
+    \b
+    Examples:
+      roam layers
+      roam layers --mermaid
+      roam --json layers
+      roam --detail layers
+
+    See also ``guard`` (per-symbol layer-violation risk),
+    ``clusters`` (community-detection groupings), and ``cut``
+    (min-cut domain-boundary fragility).
+    """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     detail = ctx.obj.get("detail", False) if ctx.obj else False
     token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
@@ -307,12 +364,24 @@ def layers(ctx, mermaid_mode):
         layer_map = detect_layers(G)
 
         if not layer_map:
+            # W807 Pattern-2 empty-corpus disclosure: surface an explicit
+            # empty-state verdict + partial_success + state field so machine
+            # consumers can distinguish "scanned a graph and found no layering"
+            # from "graph is empty / no symbols indexed". LAW 6 — verdict must
+            # work without any other field. LAW 4 anchored on the
+            # ``symbols``/``layers`` concrete-noun terminals.
             if json_mode:
                 click.echo(
                     to_json(
                         json_envelope(
                             "layers",
-                            summary={"total_layers": 0, "violations": 0},
+                            summary={
+                                "verdict": "No layers detected: 0 graph nodes",
+                                "state": "no_graph_nodes",
+                                "partial_success": True,
+                                "total_layers": 0,
+                                "violations": 0,
+                            },
                             budget=token_budget,
                             layers=[],
                             violations=[],
@@ -320,6 +389,7 @@ def layers(ctx, mermaid_mode):
                     )
                 )
             else:
+                click.echo("VERDICT: No layers detected: 0 graph nodes")
                 click.echo("No layers detected (graph is empty).")
             return
 
@@ -360,8 +430,8 @@ def layers(ctx, mermaid_mode):
         layer0_count = next((len(l["symbols"]) for l in formatted if l["layer"] == 0), 0)
         layer0_pct = layer0_count * 100 / total_symbols if total_symbols else 0
 
-        click.echo(f"=== Layers ({max_layer + 1} levels) ===")
-
+        # Compute architecture shape first so the verdict line carries
+        # signal — every other command in the surface leads with VERDICT.
         if max_layer <= 1:
             shape = "Flat (no layering)"
         elif layer0_pct > 80:
@@ -370,12 +440,15 @@ def layers(ctx, mermaid_mode):
             shape = f"Moderate ({layer0_pct:.0f}% in Layer 0, {max_layer + 1} levels)"
         else:
             shape = f"Well-layered ({max_layer + 1} levels, even distribution)"
+        click.echo(f"VERDICT: {shape} — {max_layer + 1} layers, {len(violations)} violation(s)")
+        click.echo()
+        click.echo(f"=== Layers ({max_layer + 1} levels) ===")
         click.echo(f"  Architecture: {shape}")
         click.echo(f"  Violations: {len(violations)}")
 
         if not detail:
             # Summary mode: just show layer count + verdict
-            click.echo("(use --detail for per-layer symbol breakdown and violation list)")
+            click.echo("(run `roam --detail layers` for per-layer symbol breakdown and the violation list)")
             return
 
         for layer_info in formatted:

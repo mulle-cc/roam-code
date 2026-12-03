@@ -1,19 +1,33 @@
-"""Generate Mermaid or DOT architecture diagrams from the codebase graph."""
+"""Generate Mermaid or DOT architecture diagrams from the codebase graph.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because visualize outputs are invocation-scoped topology
+visualization documents — not per-location violations. Editor consumers
+should use the JSON envelope directly. See action.yml _SUPPORTED_SARIF
+allowlist + W1175-RESEARCH Bucket B propagation plan + W1148 audit
+memo.
+"""
 
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import click
-import networkx as nx
 
+if TYPE_CHECKING:
+    import networkx as nx
+
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index, find_symbol
 from roam.db.connection import open_db
 from roam.graph.builder import build_file_graph, build_symbol_graph
 from roam.graph.clusters import detect_clusters, label_clusters
 from roam.graph.cycles import find_cycles
 from roam.graph.pagerank import compute_pagerank
-from roam.output.formatter import json_envelope, to_json
+from roam.output.formatter import json_envelope, resolution_disclosure, to_json
 
 # -- Node shape helpers -------------------------------------------------------
 
@@ -42,7 +56,7 @@ def _mermaid_node(node_id: int, label: str, kind: str, is_file: bool) -> str:
 def _dot_node(node_id: int, label: str, kind: str, is_file: bool) -> str:
     """Return a DOT node definition."""
     nid = f"n{node_id}"
-    safe = label.replace('"', '\\"')
+    safe = _escape_dot_label(label)
     if is_file:
         return f'    {nid} [label="{safe}", shape=box, style=filled, fillcolor="#e0e0e0"];'
     if kind in _CLASS_KINDS:
@@ -52,11 +66,53 @@ def _dot_node(node_id: int, label: str, kind: str, is_file: bool) -> str:
     return f'    {nid} [label="{safe}"];'
 
 
+def _escape_dot_label(text: str) -> str:
+    """Escape characters that break DOT label strings."""
+    return text.replace('"', '\\"')
+
+
+@dataclass(frozen=True)
+class _ReadableNodeSyntax:
+    sanitize_cluster_label: Callable[[str], str]
+    render_node: Callable[[int, str, str, bool], str]
+    cluster_open_template: str
+    cluster_label_template: str | None
+    cluster_close_line: str
+
+
+_MERMAID_READABLE_NODE_SYNTAX = _ReadableNodeSyntax(
+    sanitize_cluster_label=_escape_mermaid,
+    render_node=_mermaid_node,
+    cluster_open_template='    subgraph Cluster_{cid} ["{label}"]',
+    cluster_label_template=None,
+    cluster_close_line="    end",
+)
+
+_DOT_READABLE_NODE_SYNTAX = _ReadableNodeSyntax(
+    sanitize_cluster_label=_escape_dot_label,
+    render_node=_dot_node,
+    cluster_open_template="    subgraph cluster_{cid} {{",
+    cluster_label_template='        label="{label}";',
+    cluster_close_line="    }",
+)
+
+
 # -- Subgraph filtering -------------------------------------------------------
 
 
-def _filter_by_focus(G: nx.DiGraph, conn, focus_name: str, depth: int) -> nx.DiGraph:
-    """BFS neighborhood around a focal symbol."""
+def _filter_by_focus(G: nx.DiGraph, conn, focus_name: str, depth: int) -> tuple[nx.DiGraph, str, str]:
+    """BFS neighborhood around a focal symbol.
+
+    W1245 Pattern-2 variant-D: returns ``(subG, resolution_tier,
+    resolved_target)`` so the caller can disclose which resolver tier
+    matched the focal symbol. ``resolution_tier`` is one of
+    ``{"symbol", "fuzzy"}``; ``resolved_target`` is the qualified name
+    the resolver actually landed on (may differ from the input on a
+    fuzzy LIKE-fallback). Unresolved focus still raises ClickException
+    so the caller can convert to a structured envelope.
+    """
+    import networkx as nx
+
     sym = find_symbol(conn, focus_name)
     if sym is None:
         raise click.ClickException(
@@ -68,15 +124,36 @@ def _filter_by_focus(G: nx.DiGraph, conn, focus_name: str, depth: int) -> nx.DiG
             f"Symbol '{focus_name}' (id={sid}) exists in the index but is not in the graph.\n"
             "  Tip: Run `roam index` to rebuild the graph."
         )
-    return nx.ego_graph(G, sid, radius=depth, undirected=True)
+    tier = sym.get("_resolution_tier", "symbol")
+    resolved_name = sym.get("qualified_name") or sym["name"]
+    return nx.ego_graph(G, sid, radius=depth, undirected=True), tier, resolved_name
 
 
 def _filter_by_pagerank(G: nx.DiGraph, limit: int) -> nx.DiGraph:
-    """Keep the top-N nodes by PageRank and all edges between them."""
+    """Keep the top-N nodes by PageRank and all edges between them.
+
+    Filters framework type aliases (``computed<T>``, ``useState<T>``)
+    before truncation so the visualisation centres on real architectural
+    anchors rather than type-system noise.
+    """
+    from roam.output.framework_filter import is_framework_alias
+
     if len(G) <= limit:
         return G
     pr = compute_pagerank(G)
-    top_ids = sorted(pr, key=pr.get, reverse=True)[:limit]
+    ordered = sorted(pr, key=pr.get, reverse=True)
+    top_ids: list[int] = []
+    for nid in ordered:
+        node = G.nodes[nid]
+        if is_framework_alias(
+            node.get("qualified_name") or node.get("name"),
+            node.get("kind"),
+            node.get("file_path"),
+        ):
+            continue
+        top_ids.append(nid)
+        if len(top_ids) >= limit:
+            break
     return G.subgraph(top_ids).copy()
 
 
@@ -101,6 +178,104 @@ def _cycle_edges(G: nx.DiGraph) -> set[tuple[int, int]]:
     return edges
 
 
+@dataclass(frozen=True)
+class _ReadableDiagramClusters:
+    labels: dict[int, str]
+    groups: dict[int, list[int]]
+    ungrouped: list[int]
+
+
+def _diagram_node_label(data: dict[str, object], node_id: int, is_file_level: bool) -> str:
+    """Use file paths only when paths are the diagram's primary nodes."""
+    key = "path" if is_file_level else "name"
+    value = data.get(key)
+    return str(value) if value is not None else str(node_id)
+
+
+def _cluster_nodes_for_readable_symbol_diagram(
+    G: nx.DiGraph,
+    conn,
+    use_clusters: bool,
+    is_file_level: bool,
+) -> _ReadableDiagramClusters | None:
+    """Partition symbol nodes only when clusters improve diagram readability."""
+    if not use_clusters or is_file_level:
+        return None
+
+    clusters = detect_clusters(G)
+    relevant = {n: c for n, c in clusters.items() if n in G}
+    if not relevant:
+        return None
+
+    groups: dict[int, list[int]] = {}
+    ungrouped: list[int] = []
+    for n in G.nodes():
+        cid = relevant.get(n)
+        if cid is not None:
+            groups.setdefault(cid, []).append(n)
+        else:
+            ungrouped.append(n)
+
+    return _ReadableDiagramClusters(
+        labels=label_clusters(relevant, conn),
+        groups=groups,
+        ungrouped=ungrouped,
+    )
+
+
+def _append_node_lines_in_stable_order(
+    G: nx.DiGraph,
+    lines: list[str],
+    node_ids: Iterable[int],
+    is_file_level: bool,
+    syntax: _ReadableNodeSyntax,
+    prefix: str = "",
+) -> None:
+    """Preserve deterministic node order across both diagram syntaxes."""
+    for n in sorted(node_ids):
+        data = G.nodes[n]
+        node_label = _diagram_node_label(data, n, is_file_level)
+        kind = str(data.get("kind", ""))
+        lines.append(prefix + syntax.render_node(n, node_label, kind, is_file_level))
+
+
+def _emit_nodes_preserving_cluster_coverage(
+    G: nx.DiGraph,
+    lines: list[str],
+    cluster_partition: _ReadableDiagramClusters | None,
+    is_file_level: bool,
+    syntax: _ReadableNodeSyntax,
+) -> None:
+    """Preserve exact node coverage while syntax decides cluster formatting."""
+    if cluster_partition is None:
+        _append_node_lines_in_stable_order(G, lines, G.nodes(), is_file_level, syntax)
+        return
+
+    for cid, members in sorted(cluster_partition.groups.items()):
+        raw_label = cluster_partition.labels.get(cid, f"cluster-{cid}")
+        label = syntax.sanitize_cluster_label(raw_label)
+        lines.append(syntax.cluster_open_template.format(cid=cid, label=label))
+        if syntax.cluster_label_template is not None:
+            lines.append(syntax.cluster_label_template.format(cid=cid, label=label))
+        _append_node_lines_in_stable_order(
+            G,
+            lines,
+            members,
+            is_file_level,
+            syntax,
+            prefix="    ",
+        )
+        lines.append(syntax.cluster_close_line)
+
+    _append_node_lines_in_stable_order(
+        G,
+        lines,
+        cluster_partition.ungrouped,
+        is_file_level,
+        syntax,
+    )
+
+
 # -- Mermaid generation --------------------------------------------------------
 
 
@@ -121,44 +296,19 @@ def _generate_mermaid(
 
     cycle_e = _cycle_edges(G)
 
-    if use_clusters and not is_file_level:
-        clusters = detect_clusters(G)
-        # Only label if we have clusters for nodes in G
-        relevant = {n: c for n, c in clusters.items() if n in G}
-        if relevant:
-            cluster_labels = label_clusters(relevant, conn)
-            # Group nodes by cluster
-            groups: dict[int, list[int]] = {}
-            ungrouped: list[int] = []
-            for n in G.nodes():
-                cid = relevant.get(n)
-                if cid is not None:
-                    groups.setdefault(cid, []).append(n)
-                else:
-                    ungrouped.append(n)
-
-            for cid, members in sorted(groups.items()):
-                label = _escape_mermaid(cluster_labels.get(cid, f"cluster-{cid}"))
-                lines.append(f'    subgraph Cluster_{cid} ["{label}"]')
-                for n in sorted(members):
-                    data = G.nodes[n]
-                    if is_file_level:
-                        node_label = data.get("path", str(n))
-                    else:
-                        node_label = data.get("name", str(n))
-                    kind = data.get("kind", "")
-                    lines.append("    " + _mermaid_node(n, node_label, kind, is_file_level))
-                lines.append("    end")
-
-            for n in sorted(ungrouped):
-                data = G.nodes[n]
-                node_label = data.get("path" if is_file_level else "name", str(n))
-                kind = data.get("kind", "")
-                lines.append(_mermaid_node(n, node_label, kind, is_file_level))
-        else:
-            _emit_flat_nodes_mermaid(G, lines, is_file_level)
-    else:
-        _emit_flat_nodes_mermaid(G, lines, is_file_level)
+    cluster_partition = _cluster_nodes_for_readable_symbol_diagram(
+        G,
+        conn,
+        use_clusters,
+        is_file_level,
+    )
+    _emit_nodes_preserving_cluster_coverage(
+        G,
+        lines,
+        cluster_partition,
+        is_file_level,
+        _MERMAID_READABLE_NODE_SYNTAX,
+    )
 
     # Edges
     for u, v in sorted(G.edges()):
@@ -180,18 +330,6 @@ def _generate_mermaid(
     return "\n".join(lines)
 
 
-def _emit_flat_nodes_mermaid(G: nx.DiGraph, lines: list[str], is_file_level: bool) -> None:
-    """Emit all nodes without subgraph grouping."""
-    for n in sorted(G.nodes()):
-        data = G.nodes[n]
-        if is_file_level:
-            node_label = data.get("path", str(n))
-        else:
-            node_label = data.get("name", str(n))
-        kind = data.get("kind", "")
-        lines.append(_mermaid_node(n, node_label, kind, is_file_level))
-
-
 # -- DOT generation -----------------------------------------------------------
 
 
@@ -209,40 +347,19 @@ def _generate_dot(
 
     cycle_e = _cycle_edges(G)
 
-    if use_clusters and not is_file_level:
-        clusters = detect_clusters(G)
-        relevant = {n: c for n, c in clusters.items() if n in G}
-        if relevant:
-            cluster_labels = label_clusters(relevant, conn)
-            groups: dict[int, list[int]] = {}
-            ungrouped: list[int] = []
-            for n in G.nodes():
-                cid = relevant.get(n)
-                if cid is not None:
-                    groups.setdefault(cid, []).append(n)
-                else:
-                    ungrouped.append(n)
-
-            for cid, members in sorted(groups.items()):
-                label = cluster_labels.get(cid, f"cluster-{cid}").replace('"', '\\"')
-                lines.append(f"    subgraph cluster_{cid} {{")
-                lines.append(f'        label="{label}";')
-                for n in sorted(members):
-                    data = G.nodes[n]
-                    node_label = data.get("path" if is_file_level else "name", str(n))
-                    kind = data.get("kind", "")
-                    lines.append("    " + _dot_node(n, node_label, kind, is_file_level))
-                lines.append("    }")
-
-            for n in sorted(ungrouped):
-                data = G.nodes[n]
-                node_label = data.get("path" if is_file_level else "name", str(n))
-                kind = data.get("kind", "")
-                lines.append(_dot_node(n, node_label, kind, is_file_level))
-        else:
-            _emit_flat_nodes_dot(G, lines, is_file_level)
-    else:
-        _emit_flat_nodes_dot(G, lines, is_file_level)
+    cluster_partition = _cluster_nodes_for_readable_symbol_diagram(
+        G,
+        conn,
+        use_clusters,
+        is_file_level,
+    )
+    _emit_nodes_preserving_cluster_coverage(
+        G,
+        lines,
+        cluster_partition,
+        is_file_level,
+        _DOT_READABLE_NODE_SYNTAX,
+    )
 
     # Edges
     for u, v in sorted(G.edges()):
@@ -257,21 +374,23 @@ def _generate_dot(
     return "\n".join(lines)
 
 
-def _emit_flat_nodes_dot(G: nx.DiGraph, lines: list[str], is_file_level: bool) -> None:
-    """Emit all DOT nodes without subgraph grouping."""
-    for n in sorted(G.nodes()):
-        data = G.nodes[n]
-        if is_file_level:
-            node_label = data.get("path", str(n))
-        else:
-            node_label = data.get("name", str(n))
-        kind = data.get("kind", "")
-        lines.append(_dot_node(n, node_label, kind, is_file_level))
-
-
 # -- CLI command ---------------------------------------------------------------
 
 
+@roam_capability(
+    name="visualize",
+    category="architecture",
+    summary="Generate a Mermaid or DOT architecture diagram",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core", "architecture"),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command()
 @click.option(
     "--format",
@@ -295,7 +414,12 @@ def _emit_flat_nodes_dot(G: nx.DiGraph, lines: list[str], is_file_level: bool) -
 @click.option("--file-level", is_flag=True, help="Use file-level graph")
 @click.pass_context
 def visualize(ctx, fmt, focus, depth, limit, no_clusters, direction, file_level):
-    """Generate a Mermaid or DOT architecture diagram."""
+    """Generate a Mermaid or DOT architecture diagram.
+
+    Unlike ``map`` (which produces a text-based project skeleton), this
+    command generates Mermaid or DOT architecture diagrams with cluster
+    grouping and cycle highlighting.
+    """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     ensure_index()
 
@@ -312,18 +436,62 @@ def visualize(ctx, fmt, focus, depth, limit, no_clusters, direction, file_level)
                     to_json(
                         json_envelope(
                             "visualize",
-                            summary={"verdict": "EMPTY", "nodes": 0, "edges": 0},
+                            summary={
+                                "verdict": "no diagram: 0 symbols indexed — run roam index first",
+                                "nodes": 0,
+                                "edges": 0,
+                                "state": "index_empty",
+                                "partial_success": True,
+                            },
                             diagram="",
+                            agent_contract={
+                                "facts": ["0 nodes", "0 edges"],
+                                "risks": [],
+                                "next_commands": ["roam index"],
+                                "confidence": None,
+                            },
                         )
                     )
                 )
             else:
-                click.echo("VERDICT: EMPTY -- no symbols in index")
+                click.echo("VERDICT: no diagram: 0 symbols indexed -- run roam index first")
             return
 
         # Filter
+        # W1245 Pattern-2 variant-D: track focal-symbol resolver tier so the
+        # envelope can disclose fuzzy-LIKE-fallback matches on --focus. The
+        # overview path (no --focus) skips find_symbol entirely so the tier
+        # stays "symbol" by default. An unresolved --focus is converted to
+        # a structured envelope in json_mode (text-mode keeps the legacy
+        # ClickException for stderr-shape compatibility).
+        resolution_tier = "symbol"
+        resolved_target = focus or None
         if focus:
-            subG = _filter_by_focus(G, conn, focus, depth)
+            try:
+                subG, resolution_tier, resolved_target = _filter_by_focus(G, conn, focus, depth)
+            except click.ClickException as exc:
+                if json_mode:
+                    unresolved_block = resolution_disclosure("unresolved", target=focus)
+                    click.echo(
+                        to_json(
+                            json_envelope(
+                                "visualize",
+                                summary={
+                                    "verdict": f"Cannot visualize: {exc.message}",
+                                    "nodes": 0,
+                                    "edges": 0,
+                                    "format": fmt,
+                                    "focus": focus,
+                                    "error": exc.message,
+                                    **unresolved_block,
+                                },
+                                diagram="",
+                                **unresolved_block,
+                            )
+                        )
+                    )
+                    return
+                raise
         else:
             subG = _filter_by_pagerank(G, limit)
 
@@ -337,6 +505,11 @@ def visualize(ctx, fmt, focus, depth, limit, no_clusters, direction, file_level)
         else:
             diagram = _generate_mermaid(subG, conn, direction, use_clusters, file_level)
 
+        # W1245 disclosure block (only meaningful when --focus walked the
+        # resolver chain; otherwise it's the no-op ``symbol`` default).
+        resolution_block = resolution_disclosure(resolution_tier, target=resolved_target)
+        fuzzy_suffix = " [fuzzy resolution]" if focus and resolution_tier == "fuzzy" else ""
+
         # Output
         if json_mode:
             click.echo(
@@ -344,18 +517,27 @@ def visualize(ctx, fmt, focus, depth, limit, no_clusters, direction, file_level)
                     json_envelope(
                         "visualize",
                         summary={
-                            "verdict": "OK",
+                            # LAW 4 (W17.3): bare ``"OK"`` verdict is
+                            # abstract; name the analytical product.
+                            "verdict": (
+                                f"visualize rendered {fmt} diagram with "
+                                f"{node_count} nodes and {edge_count} edges"
+                                + (f" focused on {focus}" if focus else "")
+                                + fuzzy_suffix
+                            ),
                             "nodes": node_count,
                             "edges": edge_count,
                             "format": fmt,
                             "focus": focus or None,
+                            **resolution_block,
                         },
                         diagram=diagram,
+                        **resolution_block,
                     )
                 )
             )
         else:
             mode = f"focus={focus} depth={depth}" if focus else f"top-{min(limit, len(G))} by PageRank"
-            click.echo(f"VERDICT: OK -- {node_count} nodes, {edge_count} edges ({mode})")
+            click.echo(f"VERDICT: OK -- {node_count} nodes, {edge_count} edges ({mode}){fuzzy_suffix}")
             click.echo("")
             click.echo(diagram)

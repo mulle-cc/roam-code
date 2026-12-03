@@ -1,9 +1,24 @@
-"""Compound refactoring plan for one symbol."""
+"""Compound refactoring plan for one symbol.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because cmd_plan_refactor is a recipe-composer (wraps
+``cmd_guard`` helpers + blast-radius + risk-score + layer-analysis
+into a single refactoring plan for one target symbol). When the
+composed detectors expose per-finding SARIF rows, run them directly
+(``roam smells --sarif``, ``roam complexity --sarif``); plan-refactor
+itself returns an invocation-scoped refactor-plan envelope — not
+novel per-location violations. See ``cmd_pr_prep`` for the parallel
+composer disclosure pattern (W1145) + action.yml _SUPPORTED_SARIF
+allowlist + W1085 composer audit + W1224-audit memo.
+"""
 
 from __future__ import annotations
 
+import sqlite3
+
 import click
 
+from roam.capability import roam_capability
 from roam.commands.cmd_guard import _layer_analysis, _risk_score, _trim_signature
 from roam.commands.context_helpers import (
     gather_symbol_context,
@@ -12,39 +27,22 @@ from roam.commands.context_helpers import (
     get_graph_metrics,
     get_symbol_metrics,
 )
+from roam.commands.context_helpers import (
+    summarize_tests as _summarize_tests,
+)
 from roam.commands.resolve import ensure_index, find_symbol, symbol_not_found
 from roam.db.connection import open_db
-from roam.output.formatter import budget_truncate, json_envelope, loc, to_json
+from roam.output.formatter import (
+    budget_truncate,
+    json_envelope,
+    loc,
+    resolution_disclosure,
+    to_json,
+)
+from roam.output.metric_definitions import CALLER_METRIC_RAW
 
-
-def _summarize_tests(test_hits: list[dict], cap: int) -> tuple[list[dict], int, int]:
-    by_file: dict[str, dict] = {}
-
-    for hit in test_hits:
-        path = hit["file"]
-        kind = hit["kind"]
-        hops = int(hit["hops"])
-        priority = (0 if kind == "DIRECT" else 1, hops)
-
-        existing = by_file.get(path)
-        if existing is None or priority < existing["_priority"]:
-            by_file[path] = {
-                "file": path,
-                "kind": kind,
-                "hops": hops,
-                "via": hit.get("via"),
-                "_priority": priority,
-            }
-
-    rows = sorted(
-        by_file.values(),
-        key=lambda r: (0 if r["kind"] == "DIRECT" else 1, r["hops"], r["file"]),
-    )
-    for row in rows:
-        row.pop("_priority", None)
-
-    direct_files = sum(1 for row in rows if row["kind"] == "DIRECT")
-    return rows[:cap], direct_files, len(rows)
+# ``_summarize_tests`` is imported from ``context_helpers`` at the top
+# of this module (W856 hoist — was duplicated in cmd_guard).
 
 
 def _default_target_file(source_file: str, operation: str) -> str:
@@ -102,12 +100,12 @@ def _simulation_previews(
             compute_graph_metrics,
             metric_delta,
         )
-    except Exception:
+    except ImportError:
         return []
 
     try:
         G = build_symbol_graph(conn)
-    except Exception:
+    except sqlite3.Error:
         return []
 
     sym_id = int(sym["id"])
@@ -265,6 +263,20 @@ def _build_steps(
     return steps
 
 
+@roam_capability(
+    name="plan-refactor",
+    category="refactoring",
+    summary="Build an ordered refactoring plan with risk, test, and impact context",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core", "refactor"),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("plan-refactor")
 @click.argument("symbol")
 @click.option(
@@ -288,7 +300,32 @@ def _build_steps(
 )
 @click.pass_context
 def plan_refactor(ctx, symbol, operation, target_file, max_steps):
-    """Build an ordered refactoring plan with risk, test, and impact context."""
+    """Build an ordered refactoring plan for a symbol (use split for a file).
+
+    Unlike ``suggest-refactoring`` (which screens for refactoring
+    candidates), this command builds a detailed execution plan with
+    simulation previews for a specific symbol.
+
+    \b
+    Examples:
+      roam plan-refactor build_query
+      roam plan-refactor parse_amount --operation extract
+      roam plan-refactor handle_request --target-file src/handlers.py
+      roam plan-refactor render_grid --max-steps 12
+
+    See also ``suggest-refactoring`` (codebase-wide candidate ranking),
+    ``simulate`` (architecture what-if), and ``preflight`` (blast-radius
+    gate before applying the plan).
+
+    \b
+    --detail semantics (W22.3 / Pattern 3 documentation):
+      The ``plan`` array is ALWAYS returned in full -- it is the
+      headline output. ``--detail`` toggles auxiliary list sizes
+      (tests 5 -> all, layer items 8 -> 20, simulation previews
+      first-only -> all) and, in text mode, expands each step with its
+      ``details`` line and ``run:`` command. This is in-place
+      truncation, NOT progressive-disclosure (``strip_list_payloads``).
+    """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
     detail = bool(ctx.obj.get("detail", False)) if ctx.obj else False
@@ -299,10 +336,63 @@ def plan_refactor(ctx, symbol, operation, target_file, max_steps):
     layer_cap = 20 if detail else 8
 
     with open_db(readonly=True) as conn:
+        file_target = conn.execute("SELECT path FROM files WHERE path = ?", (symbol.replace("\\", "/"),)).fetchone()
+        if file_target is not None:
+            import shlex
+
+            followup = f"roam split {shlex.quote(file_target[0])}"
+            verdict = f"Expected a symbol; use {followup} for this file"
+            if json_mode:
+                click.echo(
+                    to_json(
+                        json_envelope(
+                            "plan-refactor",
+                            summary={"verdict": verdict, "partial_success": True, "state": "not_found"},
+                            next_commands=[followup],
+                            **resolution_disclosure("unresolved", target=symbol),
+                        )
+                    )
+                )
+            else:
+                click.echo(f"VERDICT: {verdict}")
+            return
         sym = find_symbol(conn, symbol)
         if sym is None:
-            click.echo(symbol_not_found(conn, symbol, json_mode=json_mode))
-            raise SystemExit(1)
+            # W1280 — Pattern-2c Convention (c): unresolved exits 0 with a
+            # resolution=unresolved + partial_success disclosure so agents
+            # can distinguish a name-typo from a tool/IO failure. Text
+            # mode keeps the FTS suggestion list (most useful next step
+            # for a human staring at a typo).
+            unresolved_block = resolution_disclosure("unresolved", target=symbol or "")
+            if json_mode:
+                click.echo(
+                    to_json(
+                        json_envelope(
+                            "plan-refactor",
+                            budget=token_budget,
+                            summary={
+                                "verdict": f"Symbol '{symbol}' not found",
+                                "partial_success": True,
+                                "state": "not_found",
+                                **unresolved_block,
+                            },
+                            symbol=symbol or "",
+                            **unresolved_block,
+                        )
+                    )
+                )
+            else:
+                click.echo(symbol_not_found(conn, symbol, json_mode=False))
+            return
+
+        # W1245 \ W1249 Pattern-2 variant-D: ``find_symbol`` stamps
+        # ``_resolution_tier`` so the envelope can distinguish a fully-
+        # resolved success from a degraded fuzzy-LIKE-fallback success.
+        # A refactor plan built on a wrongly-resolved symbol is the
+        # canonical silent-fallback anti-pattern — agents need to see
+        # the disclosure on the success verdict, not just the row.
+        resolution_tier = sym.get("_resolution_tier", "symbol")
+        resolution_block = resolution_disclosure(resolution_tier, target=sym["qualified_name"] or sym["name"])
 
         context = gather_symbol_context(conn, sym, task="refactor", use_propagation=False)
         test_hits = get_affected_tests_bfs(conn, sym["id"], max_hops=8)
@@ -322,7 +412,17 @@ def plan_refactor(ctx, symbol, operation, target_file, max_steps):
             move_sensitive_count=layers["move_sensitive_count"],
         )
 
-        previews = _simulation_previews(conn, sym, operation, target_file)
+        # Performance guard: skip simulation previews on large codebases
+        _MAX_SIM_SYMBOLS = 5000
+        _symbol_count = conn.execute("SELECT COUNT(*) AS cnt FROM symbols").fetchone()["cnt"]
+        if _symbol_count > _MAX_SIM_SYMBOLS:
+            previews = []
+            click.echo(
+                f"NOTE: Simulation previews skipped ({_symbol_count} symbols, use smaller codebase for simulation)",
+                err=True,
+            )
+        else:
+            previews = _simulation_previews(conn, sym, operation, target_file)
 
     selected_preview = previews[0] if previews else None
     plan_steps = _build_steps(
@@ -344,6 +444,11 @@ def plan_refactor(ctx, symbol, operation, target_file, max_steps):
         strategy = "manual incremental refactor (simulation unavailable)"
 
     verdict = f"{risk_level} risk ({risk_score}/100), {len(plan_steps)}-step plan, strategy: {strategy}"
+    # W1245 Pattern-2 variant-D: suffix the verdict when the resolver
+    # succeeded through a degraded tier so LAW-6 single-line consumers
+    # still see the disclosure.
+    if resolution_tier == "fuzzy":
+        verdict = f"{verdict} [fuzzy resolution]"
 
     definition = {
         "name": sym["name"],
@@ -356,6 +461,7 @@ def plan_refactor(ctx, symbol, operation, target_file, max_steps):
     if json_mode:
         payload = json_envelope(
             "plan-refactor",
+            budget=token_budget,
             summary={
                 "verdict": verdict,
                 "risk_score": risk_score,
@@ -363,10 +469,13 @@ def plan_refactor(ctx, symbol, operation, target_file, max_steps):
                 "steps": len(plan_steps),
                 "selected_strategy": strategy,
                 "callers": len(context["non_test_callers"]),
+                "caller_metric_definition": CALLER_METRIC_RAW,
                 "callees": len(context["callees"]),
                 "test_files": total_test_files,
                 "dependent_symbols": int(blast.get("dependent_symbols") or 0),
                 "dependent_files": int(blast.get("dependent_files") or 0),
+                # W1245 Pattern-2 variant-D resolution disclosure.
+                **resolution_block,
             },
             definition=definition,
             context_counts={
@@ -391,13 +500,14 @@ def plan_refactor(ctx, symbol, operation, target_file, max_steps):
             simulation_previews=previews if detail else previews[:1],
             tests=tests if detail else tests[: min(5, len(tests))],
             plan=plan_steps,
+            **resolution_block,
         )
         click.echo(to_json(payload))
         return
 
     lines = [
-        f"Refactor plan: {definition['qualified_name']} {definition['location']}",
         f"VERDICT: {verdict}",
+        f"Refactor plan: {definition['qualified_name']} {definition['location']}",
         (
             "Context: "
             f"{len(context['non_test_callers'])} callers, "

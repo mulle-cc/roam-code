@@ -34,6 +34,8 @@ def _make_db(tmp_path: Path) -> sqlite3.Connection:
             cognitive_complexity REAL, parent_id INTEGER,
             FOREIGN KEY(file_id) REFERENCES files(id)
         );
+        -- W501: schema DEFAULT 'calls' never applies (all callers pass kind explicitly);
+        -- unrelated to W512 CALL_OR_REF_KINDS canonicalisation.
         CREATE TABLE IF NOT EXISTS edges (
             id INTEGER PRIMARY KEY, source_id INTEGER,
             target_id INTEGER, kind TEXT DEFAULT 'calls',
@@ -48,6 +50,9 @@ def _make_db(tmp_path: Path) -> sqlite3.Connection:
             pagerank REAL DEFAULT 0
         );
     """)
+    from roam.db.connection import USER_VERSION
+
+    conn.execute(f"PRAGMA user_version = {USER_VERSION}")  # task #147: pass the open_db version gate
     conn.commit()
     return conn
 
@@ -60,7 +65,16 @@ def tmp_project(tmp_path: Path):
 
 @pytest.fixture()
 def empty_db(tmp_project: Path) -> sqlite3.Connection:
-    return _make_db(tmp_project)
+    # W478: yield + teardown so the SQLite file handle releases BEFORE
+    # pytest tmp_path cleanup. Returning the bare conn leaked handles on
+    # Windows, where the kernel refuses tempdir removal while files are
+    # still open — surfacing as `PermissionError: [WinError 32]` at
+    # session teardown.
+    conn = _make_db(tmp_project)
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 @pytest.fixture()
@@ -230,6 +244,38 @@ def test_no_circular_imports_none_graph():
     from roam.rules.builtin import _check_no_circular_imports
 
     assert _check_no_circular_imports(None, None, 0) == []
+
+
+def test_no_circular_imports_ignores_non_actionable_constant_cycle(tmp_project):
+    from roam.rules.builtin import _check_no_circular_imports
+
+    conn = _make_db(tmp_project)
+    conn.execute("INSERT INTO files (id, path) VALUES (1, 'a.py')")
+    conn.execute("INSERT INTO files (id, path) VALUES (2, 'b.py')")
+    conn.execute("INSERT INTO symbols (id, file_id, name, kind) VALUES (1, 1, 'run', 'function')")
+    conn.execute("INSERT INTO symbols (id, file_id, name, kind) VALUES (2, 2, 'MODE', 'constant')")
+    conn.commit()
+    graph = nx.DiGraph()
+    graph.add_node(1, name="run", file_path="a.py", kind="function")
+    graph.add_node(2, name="MODE", file_path="b.py", kind="constant")
+    graph.add_edges_from([(1, 2), (2, 1)])
+    assert _check_no_circular_imports(conn, graph, 0) == []
+
+
+def test_no_circular_imports_keeps_actionable_function_cycle(tmp_project):
+    from roam.rules.builtin import _check_no_circular_imports
+
+    conn = _make_db(tmp_project)
+    conn.execute("INSERT INTO files (id, path) VALUES (1, 'a.py')")
+    conn.execute("INSERT INTO files (id, path) VALUES (2, 'b.py')")
+    conn.execute("INSERT INTO symbols (id, file_id, name, kind) VALUES (1, 1, 'run_a', 'function')")
+    conn.execute("INSERT INTO symbols (id, file_id, name, kind) VALUES (2, 2, 'run_b', 'function')")
+    conn.commit()
+    graph = nx.DiGraph()
+    graph.add_node(1, name="run_a", file_path="a.py", kind="function")
+    graph.add_node(2, name="run_b", file_path="b.py", kind="function")
+    graph.add_edges_from([(1, 2), (2, 1)])
+    assert _check_no_circular_imports(conn, graph, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -584,25 +630,60 @@ def test_resolve_rules_filter_by_id():
 
 
 def test_resolve_rules_filter_by_severity_error():
+    """``--severity error`` keeps rules with rank >= 4 (error/high/critical).
+
+    W1005-followup-C: this filter is now a canonical-rank floor, not an
+    equality match. Built-in rules emit only {error, warning, info}, so
+    the rank-4 floor keeps exactly the ``error``-severity rules.
+    """
     from roam.commands.cmd_check_rules import _resolve_rules
+    from roam.output._severity import severity_rank
 
     rules = _resolve_rules(None, "error", [])
+    # Floor-rank semantic: every kept rule must rank >= 4.
+    assert all(severity_rank(r.severity) >= severity_rank("error") for r in rules)
+    # Built-in rules emit only the 3-tier {error, warning, info}, so
+    # rank-4 floor strictly keeps the error-tier set.
     assert all(r.severity == "error" for r in rules)
     assert len(rules) >= 1
 
 
 def test_resolve_rules_filter_by_severity_warning():
+    """``--severity warning`` keeps rules with rank >= 3 (warning + error).
+
+    W1005-followup-C: floor semantic — ``warning`` rank 3 retains every
+    rule at rank 3 (warning) OR rank 4 (error). Pre-W1005-followup-C this
+    test pinned equality-match; the new contract is the canonical
+    severity_rank floor shared with cmd_smells / cmd_secrets / cmd_test_gaps.
+    """
     from roam.commands.cmd_check_rules import _resolve_rules
+    from roam.output._severity import severity_rank
 
     rules = _resolve_rules(None, "warning", [])
-    assert all(r.severity == "warning" for r in rules)
+    # Floor-rank semantic: every kept rule must rank >= 3.
+    floor = severity_rank("warning")
+    assert all(severity_rank(r.severity) >= floor for r in rules)
+    # Built-in rules emit only {error, warning, info}, so the rank-3 floor
+    # keeps the warning + error tiers (NOT info, rank 0).
+    kept_severities = {r.severity for r in rules}
+    assert kept_severities.issubset({"warning", "error"})
+    assert len(rules) >= 1
 
 
 def test_resolve_rules_filter_by_severity_info():
+    """``--severity info`` keeps every rule (rank >= 0 == every defined tier).
+
+    W1005-followup-C: floor semantic — ``info`` is the canonical floor
+    (rank 0), so the filter accepts every rule whose severity is a
+    defined tier. Pre-W1005-followup-C this pinned equality-match.
+    """
     from roam.commands.cmd_check_rules import _resolve_rules
+    from roam.output._severity import severity_rank
 
     rules = _resolve_rules(None, "info", [])
-    assert all(r.severity == "info" for r in rules)
+    # Floor-rank semantic: every kept rule must rank >= 0 (= every defined
+    # tier in {error, warning, info}).
+    assert all(severity_rank(r.severity) >= severity_rank("info") for r in rules)
     assert len(rules) >= 1
 
 
@@ -920,11 +1001,19 @@ def test_cli_check_rules_severity_error(indexed_project, monkeypatch):
 
 
 def test_cli_check_rules_no_match_rule(indexed_project, monkeypatch):
+    """A filter that matched nothing analysed nothing, so it refuses.
+
+    This assertion used to read ``exit_code == 0``; it encoded the defect.
+    ``check-rules`` has no gate flag because it is ALWAYS a gate -- every
+    populated path ends in an unconditional ``ctx.exit(exit_code)`` -- so a
+    filter that emptied the rule set is UNANALYZABLE, not CLEAN.
+    """
     monkeypatch.chdir(indexed_project)
     runner = CliRunner()
     result = runner.invoke(cli, ["check-rules", "--rule", "nonexistent-rule"], catch_exceptions=False)
-    assert result.exit_code == 0
+    assert result.exit_code == 5, result.output
     assert "no rules matched" in result.output
+    assert "nothing is proven clean" in result.output
 
 
 def test_cli_check_rules_sarif(indexed_project, monkeypatch):

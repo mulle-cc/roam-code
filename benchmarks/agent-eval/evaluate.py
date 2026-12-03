@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: T201 -- CLI progress and result output is intentional.
 """
 Evaluate a single agent workspace using roam-code.
 
@@ -7,16 +8,19 @@ Usage:
 
 Runs roam init + all analysis commands, collects scores into a structured JSON result.
 """
+
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
-import os
 import subprocess
 import sys
 import time
+from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
-
+from types import ModuleType
 
 # Agent CLI version + model signatures
 AGENT_SIGNATURES = {
@@ -47,6 +51,21 @@ AGENT_SIGNATURES = {
 }
 
 
+@lru_cache(maxsize=1)
+def _load_scoring_module() -> ModuleType:
+    """Load sibling scoring helpers without creating a phantom top-level import."""
+    module_path = Path(__file__).with_name("scoring.py")
+    module_name = "_agent_eval_scoring"
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load scoring helpers from {module_path}")
+
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def get_agent_signature(agent: str) -> dict:
     """Detect CLI version and return full agent signature."""
     sig = AGENT_SIGNATURES.get(agent, {})
@@ -58,7 +77,10 @@ def get_agent_signature(agent: str) -> dict:
     if version_cmd:
         try:
             result = subprocess.run(
-                version_cmd, capture_output=True, text=True, timeout=10,
+                version_cmd,
+                capture_output=True,
+                text=True,
+                timeout=10,
             )
             cli_version = result.stdout.strip().split("\n")[0]
         except Exception:
@@ -67,7 +89,10 @@ def get_agent_signature(agent: str) -> dict:
     roam_version = "unknown"
     try:
         result = subprocess.run(
-            ["roam", "--version"], capture_output=True, text=True, timeout=10,
+            ["roam", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
         )
         roam_version = result.stdout.strip().split("\n")[0]
     except Exception:
@@ -136,16 +161,22 @@ def check_git_init(workspace: Path) -> bool:
     # Initialize git if needed
     try:
         subprocess.run(
-            ["git", "init"], cwd=str(workspace),
-            capture_output=True, timeout=30,
+            ["git", "init"],
+            cwd=str(workspace),
+            capture_output=True,
+            timeout=30,
         )
         subprocess.run(
-            ["git", "add", "-A"], cwd=str(workspace),
-            capture_output=True, timeout=30,
+            ["git", "add", "-A"],
+            cwd=str(workspace),
+            capture_output=True,
+            timeout=30,
         )
         subprocess.run(
-            ["git", "commit", "-m", "initial"], cwd=str(workspace),
-            capture_output=True, timeout=30,
+            ["git", "commit", "-m", "initial"],
+            cwd=str(workspace),
+            capture_output=True,
+            timeout=30,
         )
         return True
     except Exception:
@@ -154,13 +185,13 @@ def check_git_init(workspace: Path) -> bool:
 
 def count_files(workspace: Path) -> dict:
     """Count files by type in workspace."""
-    counts = {}
+    counts: defaultdict[str, int] = defaultdict(int)
     total_lines = 0
     total_files = 0
     for f in workspace.rglob("*"):
         if f.is_file() and ".git" not in f.parts and "node_modules" not in f.parts:
             ext = f.suffix.lower() or "(no ext)"
-            counts[ext] = counts.get(ext, 0) + 1
+            counts[ext] += 1
             total_files += 1
             try:
                 total_lines += len(f.read_text(encoding="utf-8", errors="ignore").splitlines())
@@ -176,8 +207,11 @@ def count_files(workspace: Path) -> dict:
 def check_tests_exist(workspace: Path) -> dict:
     """Check if test files exist."""
     test_patterns = [
-        "**/*test*.*", "**/*spec*.*", "**/test_*.*",
-        "**/tests/**/*.*", "**/__tests__/**/*.*",
+        "**/*test*.*",
+        "**/*spec*.*",
+        "**/test_*.*",
+        "**/tests/**/*.*",
+        "**/__tests__/**/*.*",
     ]
     test_files = set()
     for pattern in test_patterns:
@@ -248,7 +282,7 @@ def evaluate_workspace(workspace: Path) -> dict:
         return results
 
     # --- Roam init ---
-    print(f"  Running roam init...")
+    print("  Running roam init...")
     init_result = run_roam_init(workspace)
     results["roam"]["init"] = init_result
     if not init_result.get("success"):
@@ -266,8 +300,8 @@ def evaluate_workspace(workspace: Path) -> dict:
     results["scores"] = extract_scores(results["roam"])
 
     # --- Composite AQS ---
-    from scoring import compute_aqs, format_aqs_report
-    aqs = compute_aqs(results)
+    scoring = _load_scoring_module()
+    aqs = scoring.compute_aqs(results)
     results["aqs"] = aqs
 
     return results
@@ -389,9 +423,9 @@ def main():
     # Print AQS
     aqs = results.get("aqs", {})
     if aqs:
-        from scoring import format_aqs_report
-        print(f"\n=== AGENT QUALITY SCORE ===")
-        print(format_aqs_report(aqs))
+        print("\n=== AGENT QUALITY SCORE ===")
+        scoring = _load_scoring_module()
+        print(scoring.format_aqs_report(aqs))
 
 
 if __name__ == "__main__":

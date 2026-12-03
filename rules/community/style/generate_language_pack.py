@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: T201 -- CLI generation summary is intentional.
 """Generate language-scoped style rules for the community pack.
 
 This script writes deterministic YAML rule files into:
@@ -13,7 +14,6 @@ Rule families per (language, scope):
 from __future__ import annotations
 
 from pathlib import Path
-
 
 LANGUAGES = [
     ("python", "py"),
@@ -45,13 +45,7 @@ MAX_FILE_LINES = [500]
 
 
 def _rule_header(name: str, description: str, severity: str = "info") -> str:
-    return (
-        f'name: "{name}"\n'
-        f'description: "{description}"\n'
-        f"severity: {severity}\n"
-        "type: symbol_match\n\n"
-        "match:\n"
-    )
+    return f'name: "{name}"\ndescription: "{description}"\nseverity: {severity}\ntype: symbol_match\n\nmatch:\n'
 
 
 def _symbol_lines_rule(language: str, ext: str, scope: str, limit: int) -> tuple[str, str]:

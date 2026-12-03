@@ -16,6 +16,14 @@ from click.testing import CliRunner
 sys.path.insert(0, str(Path(__file__).parent))
 from conftest import assert_json_envelope, invoke_cli, parse_json_output
 
+# CI SIGBUS mitigation: this module's detector tests each build a full
+# tree-sitter index (grammar mmaps + SQLite). Under pytest-xdist two such
+# index builds running concurrently spike the runner's memory and trip
+# "Fatal Python error: Bus error". The xdist_group (honored by the CI's
+# ``--dist loadgroup``) pins every test here onto ONE worker so they run
+# serially relative to each other — the concurrent-build spike can't form.
+pytestmark = pytest.mark.xdist_group("grammar_heavy")
+
 # ============================================================================
 # Catalog tests
 # ============================================================================
@@ -27,14 +35,31 @@ class TestCatalog:
     def test_catalog_has_entries(self):
         from roam.catalog.tasks import CATALOG
 
-        assert len(CATALOG) == 23, f"Expected 23 tasks, got {len(CATALOG)}"
+        # T3 added serial-await-loop; X1-X5 added async-blocking-sleep,
+        # broad-except-swallow, spread-accumulator, defer-in-loop;
+        # X13 added chained-collection-walk; Z1/Z2/Z5 added useeffect-
+        # missing-deps, dangerous-eval, unremoved-event-listener → 32.
+        # added async-fire-and-forget-task,
+        # async-nested-run → 34.
+        # The shared CATALOG now also hosts super-optimizer families
+        # (agent-opt, observability-opt, ...) tagged with a ``family`` key; the
+        # math invariant counts only the algorithm-family tasks — those with NO
+        # ``family`` tag. Generic so each new family is excluded for free.
+        math_tasks = {tid for tid, t in CATALOG.items() if not t.get("family")}
+        assert len(math_tasks) == 34, f"Expected 34 algorithm-family tasks, got {len(math_tasks)}"
 
     def test_detector_registry_covers_catalog(self):
         from roam.catalog.detectors import _MATH_DETECTORS
         from roam.catalog.tasks import CATALOG
 
+        # Super-optimizer family tasks (agent-opt, observability-opt, ...) have
+        # their own family-local detectors and are not run by ``_MATH_DETECTORS``.
+        # Every non-family catalog task has exactly one built-in detector wired
+        # in ``_MATH_DETECTORS`` (the 11 detectors dropped by the dead-code
+        # autopilot removals were re-wired alongside their restored bodies).
+        math_task_keys = {tid for tid, t in CATALOG.items() if not t.get("family")}
         detector_tasks = {task_id for task_id, _way_id, _fn in _MATH_DETECTORS}
-        assert detector_tasks == set(CATALOG.keys())
+        assert detector_tasks == math_task_keys
 
     def test_all_tasks_have_required_fields(self):
         from roam.catalog.tasks import CATALOG
@@ -63,14 +88,30 @@ class TestCatalog:
     def test_categories_are_valid(self):
         from roam.catalog.tasks import CATALOG
 
-        valid = {"searching", "ordering", "collections", "string", "math", "concurrency"}
+        # X2 added "error-handling" category (broad-except-swallow).
+        # agent-opt super-optimizer family added "agent-contract";
+        # observability-opt added "observability".
+        valid = {
+            "searching",
+            "ordering",
+            "collections",
+            "string",
+            "math",
+            "concurrency",
+            "error-handling",
+            "agent-contract",
+            "observability",
+            "reliability",
+        }
         for task_id, task in CATALOG.items():
             assert task["category"] in valid, f"{task_id} has invalid category: {task['category']}"
 
     def test_kinds_are_valid(self):
         from roam.catalog.tasks import CATALOG
 
-        valid_kinds = {"algorithm", "idiom"}
+        # agent-opt added "envelope-contract"; observability-opt added
+        # "diagnosability"; resilience added "reliability".
+        valid_kinds = {"algorithm", "idiom", "envelope-contract", "diagnosability", "reliability"}
         for task_id, task in CATALOG.items():
             assert "kind" in task, f"{task_id} missing kind"
             assert task["kind"] in valid_kinds, f"{task_id} has invalid kind: {task['kind']}"
@@ -385,6 +426,51 @@ class TestAlgoCLI:
         data = parse_json_output(result, "algo")
         assert len(data.get("findings", [])) <= 1
 
+    def test_algo_max_per_task_diversifies_first_page(self, project_factory, monkeypatch):
+        """--max-per-task should prevent one detector from dominating top results."""
+        io_funcs = []
+        for i in range(1, 8):
+            io_funcs.append(
+                f"def fetch_{i}(urls):\n"
+                f"    out = []\n"
+                f"    for url in urls:\n"
+                f"        out.append(requests.get(url))\n"
+                f"    return out\n"
+            )
+        proj = project_factory(
+            {
+                "algo.py": (
+                    "import requests\n" + "\n".join(io_funcs) + "\n"
+                    "def bubble_sort(arr):\n"
+                    "    for i in range(len(arr)):\n"
+                    "        for j in range(len(arr) - 1):\n"
+                    "            if arr[j] > arr[j+1]:\n"
+                    "                arr[j], arr[j+1] = arr[j+1], arr[j]\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        runner = CliRunner()
+        result = invoke_cli(
+            runner,
+            ["algo", "--limit", "6", "--max-per-task", "2"],
+            cwd=proj,
+            json_mode=True,
+        )
+        data = parse_json_output(result, "algo")
+        findings = data.get("findings", [])
+        assert len(findings) <= 6
+
+        by_task = {}
+        for f in findings:
+            by_task[f["task_id"]] = by_task.get(f["task_id"], 0) + 1
+        assert by_task, "Expected findings for diversity check"
+        assert len(by_task.keys()) >= 2
+        first_page_tasks = {f["task_id"] for f in findings[:3]}
+        assert len(first_page_tasks) >= 2
+        assert data["summary"].get("max_per_task") == 2
+        assert data["summary"].get("deferred_by_task_cap", 0) > 0
+
     def test_math_alias_still_works(self, cli_runner, indexed_project, monkeypatch):
         """roam math should still work as a backward compat alias for algo."""
         monkeypatch.chdir(indexed_project)
@@ -450,9 +536,14 @@ class TestDetectors:
             {
                 "waiter.py": (
                     "import time\n"
-                    "def check_flag_loop(flag):\n"
+                    # keep the function name free of poll
+                    # keywords (poll, wait, watch, _loop, retry, etc.) so the
+                    # busy-wait detector isn't suppressed by the name guard.
+                    # Sub-second sleep is the actual busy-wait pattern;
+                    # `sleep(1)` is now treated as operator-paced polling.
+                    "def consume_flag(flag):\n"
                     "    while not flag.value:\n"
-                    "        sleep(1)\n"
+                    "        time.sleep(0.01)\n"
                     "    return True\n"
                 ),
             }
@@ -542,6 +633,239 @@ class TestDetectors:
             # matrix_multiply should be suppressed due to "matrix" in name
             assert len(hits) == 0
 
+    def test_nested_lookup_suppresses_format_table(self, project_factory, monkeypatch):
+        """Cell-formatting loops over a 2D structure are intrinsically
+        O(rows*cols); a hash-map join cannot apply to layout work.
+        format_table / render_grid / similar names should be suppressed.
+        """
+        proj = project_factory(
+            {
+                "render.py": (
+                    "def format_table(headers, rows):\n"
+                    "    widths = [len(h) for h in headers]\n"
+                    "    for row in rows:\n"
+                    "        for i in range(len(headers)):\n"
+                    "            if row[i] is not None:\n"
+                    "                cell = str(row[i])\n"
+                    "                if len(cell) > widths[i]:\n"
+                    "                    widths[i] = len(cell)\n"
+                    "    return widths\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_nested_lookup
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_nested_lookup(conn)
+            assert len(hits) == 0, f"format_table is a rendering loop, should not flag nested-lookup: {hits}"
+
+    def test_nested_lookup_cell_formatting_structural_discriminator(self, project_factory, monkeypatch):
+        """Regression sentinel: the W36.4 ``loop_eq_with_dependent_write``
+        signal must independently exclude cell-formatting nested loops,
+        even when the function name is NOT in the bounded-nested skip list.
+
+        Pairs with ``test_nested_lookup_suppresses_format_table`` (name-based
+        skip). This test deliberately uses a non-suppressed name
+        (``compute_column_widths``) so the only thing standing between
+        the body and a finding is the structural discriminator: the body
+        has no equality comparison on per-iter loop variables, therefore
+        ``loop_eq_with_dependent_write = 0`` and ``detect_nested_lookup``
+        must return zero hits.
+        """
+        proj = project_factory(
+            {
+                "layout.py": (
+                    "def compute_column_widths(headers, rows):\n"
+                    "    widths = [len(h) for h in headers]\n"
+                    "    for row in rows:\n"
+                    "        for i in range(len(headers)):\n"
+                    "            if row[i] is not None:\n"
+                    "                cell = str(row[i])\n"
+                    "                if len(cell) > widths[i]:\n"
+                    "                    widths[i] = len(cell)\n"
+                    "    return widths\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_nested_lookup
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            # Sanity-check the underlying signal: no per-iter equality
+            # check means no dependent-write fingerprint.
+            sig_row = conn.execute(
+                "SELECT ms.loop_eq_with_dependent_write "
+                "FROM math_signals ms "
+                "JOIN symbols s ON s.id = ms.symbol_id "
+                "WHERE s.name = 'compute_column_widths'"
+            ).fetchone()
+            assert sig_row is not None, "math_signals row missing for symbol"
+            assert sig_row["loop_eq_with_dependent_write"] == 0, (
+                "Cell-formatting body should not match the hash-joinable "
+                "lookup fingerprint (loop_eq_with_dependent_write must be 0)"
+            )
+
+            hits = detect_nested_lookup(conn)
+            assert len(hits) == 0, (
+                f"Cell-formatting loop must be excluded by the structural "
+                f"discriminator even without name-based suppression: {hits}"
+            )
+
+    def test_nested_loop_with_real_inefficiency_still_flagged(self, project_factory, monkeypatch):
+        """Skip-list must not suppress genuine n*m cross-product bugs.
+        A user-lookup function with nested loops over two unrelated lists
+        is the canonical case for a hash-map join.
+        """
+        proj = project_factory(
+            {
+                "lookup.py": (
+                    "def find_matching_users(users, orders):\n"
+                    "    matches = []\n"
+                    "    for user in users:\n"
+                    "        for order in orders:\n"
+                    "            if user['id'] == order['user_id']:\n"
+                    "                if user['active']:\n"
+                    "                    matches.append((user, order))\n"
+                    "                else:\n"
+                    "                    continue\n"
+                    "    return matches\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_nested_lookup
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_nested_lookup(conn)
+            assert len(hits) >= 1, "Genuine O(n*m) cross-product join must still be flagged"
+            assert hits[0]["task_id"] == "nested-lookup"
+
+    def test_detect_list_membership_scan(self, project_factory, monkeypatch):
+        """Real O(n) membership scans (contains_user / has_pair style) must flag:
+        strict equality in a boolean-returning / early-exit position."""
+        proj = project_factory(
+            {
+                "members.py": (
+                    "def contains_user(groups, target):\n"
+                    "    for group in groups:\n"
+                    "        for j in range(len(group)):\n"
+                    "            if group[j] == target:\n"
+                    "                return True\n"
+                    "    return False\n"
+                    "\n"
+                    "def has_pair(items, target):\n"
+                    "    found = False\n"
+                    "    for i in range(len(items)):\n"
+                    "        for j in range(i):\n"
+                    "            if items[i] + items[j] == target:\n"
+                    "                found = True\n"
+                    "                break\n"
+                    "    return found\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_list_membership
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_list_membership(conn)
+            names = {h["symbol_name"] for h in hits}
+            assert "contains_user" in names, "return-True membership scan must flag"
+            assert "has_pair" in names, "flag-set + break membership scan must flag"
+            assert all(h["task_id"] == "membership" for h in hits)
+
+    def test_list_membership_skips_ne_filter_loop(self, project_factory, monkeypatch):
+        """NEGATIVE (revise of parked #32): a `!=` filter loop (append) is
+        not a membership scan — non-strict equality never qualifies."""
+        proj = project_factory(
+            {
+                "filt.py": (
+                    "def check_filter_rows(rows, bad):\n"
+                    "    out = []\n"
+                    "    for row in rows:\n"
+                    "        for j in range(len(row)):\n"
+                    "            if row[j] != bad:\n"
+                    "                out.append(row[j])\n"
+                    "    return out\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_list_membership
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert detect_list_membership(conn) == []
+
+    def test_list_membership_skips_dispatch_loop(self, project_factory, monkeypatch):
+        """NEGATIVE (revise of parked #32): `if x == mode: continue` /
+        `handle()` dispatch loops have in-loop equality but no
+        boolean-returning / early-exit shape."""
+        proj = project_factory(
+            {
+                "dispatch.py": (
+                    "def check_dispatch(rows, mode):\n"
+                    "    for row in rows:\n"
+                    "        for j in range(len(row)):\n"
+                    "            if row[j] == mode:\n"
+                    "                continue\n"
+                    "            process(row[j])\n"
+                    "\n"
+                    "def check_route(rows, mode):\n"
+                    "    for row in rows:\n"
+                    "        for j in range(len(row)):\n"
+                    "            if row[j] == mode:\n"
+                    "                handle(row[j])\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_list_membership
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert detect_list_membership(conn) == []
+
+    def test_list_membership_skips_identity_is_loop(self, project_factory, monkeypatch):
+        """NEGATIVE (revise of parked #32): an identity `is` guard inside a
+        prune loop (continue / append body) is not a membership scan."""
+        proj = project_factory(
+            {
+                "prune.py": (
+                    "def check_prune_none(rows):\n"
+                    "    kept = []\n"
+                    "    for row in rows:\n"
+                    "        j = 0\n"
+                    "        while j < len(row):\n"
+                    "            if row[j] is None:\n"
+                    "                j += 1\n"
+                    "                continue\n"
+                    "            kept.append(row[j])\n"
+                    "            j += 1\n"
+                    "    return kept\n"
+                    "\n"
+                    "def check_keep_set(rows):\n"
+                    "    kept = []\n"
+                    "    for row in rows:\n"
+                    "        for j in range(len(row)):\n"
+                    "            if row[j] is not None:\n"
+                    "                kept.append(row[j])\n"
+                    "    return kept\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_list_membership
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert detect_list_membership(conn) == []
+
     def test_skips_test_files(self, project_factory, monkeypatch):
         """Detectors should skip test files."""
         proj = project_factory(
@@ -612,6 +936,48 @@ class TestDetectors:
             assert len(hits) >= 1
             assert hits[0]["task_id"] == "io-in-loop"
 
+    def test_detect_io_in_loop_skips_batch_flush_but_flags_per_row_execute(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "batch_writer.py": (
+                    "def flush_users(conn, rows):\n"
+                    "    batch = []\n"
+                    "    for row in rows:\n"
+                    "        batch.append((row['id'], row['name']))\n"
+                    "        if len(batch) == 100:\n"
+                    "            conn.executemany(\n"
+                    "                'INSERT INTO users (id, name) VALUES (?, ?)',\n"
+                    "                batch,\n"
+                    "            )\n"
+                    "            batch.clear()\n"
+                    "    if batch:\n"
+                    "        conn.executemany(\n"
+                    "            'INSERT INTO users (id, name) VALUES (?, ?)',\n"
+                    "            batch,\n"
+                    "        )\n"
+                    "    return len(rows)\n"
+                ),
+                "row_writer.py": (
+                    "def write_users(conn, rows):\n"
+                    "    for row in rows:\n"
+                    "        conn.execute(\n"
+                    "            'INSERT INTO users (id, name) VALUES (?, ?)',\n"
+                    "            (row['id'], row['name']),\n"
+                    "        )\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_io_in_loop
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_io_in_loop(conn)
+
+        locations = {Path(hit["location"].rsplit(":", 1)[0]).name for hit in hits}
+        assert "row_writer.py" in locations
+        assert "batch_writer.py" not in locations
+
     def test_detect_io_in_loop_requests_get(self, project_factory, monkeypatch):
         proj = project_factory(
             {
@@ -655,6 +1021,89 @@ class TestDetectors:
         with open_db(readonly=True, project_root=proj) as conn:
             hits = detect_io_in_loop(conn)
             assert len(hits) == 0
+
+    def test_detect_io_in_loop_ambiguous_bare_get_low_confidence(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "fetcher.py": (
+                    "def fetch_users(ids):\n"
+                    "    users = []\n"
+                    "    for uid in ids:\n"
+                    "        users.append(get(uid))\n"
+                    "    return users\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_io_in_loop
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_io_in_loop(conn)
+            assert len(hits) >= 1
+            hit = hits[0]
+            assert hit["confidence"] == "low"
+            evidence = hit.get("evidence", {})
+            assert evidence.get("ambiguous_io_only") is True
+            assert "get" in evidence.get("ambiguous_io_calls", [])
+
+    def test_ambiguous_io_in_loop_runtime_escalates_confidence(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "fetcher.py": (
+                    "def fetch_users(ids):\n"
+                    "    users = []\n"
+                    "    for uid in ids:\n"
+                    "        users.append(get(uid))\n"
+                    "    return users\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import run_detectors
+        from roam.db.connection import open_db
+
+        with open_db(readonly=False, project_root=proj) as conn:
+            sym = conn.execute("SELECT id FROM symbols WHERE name = 'fetch_users' LIMIT 1").fetchone()
+            assert sym is not None
+            conn.execute(
+                "INSERT INTO runtime_stats "
+                "(symbol_id, symbol_name, trace_source, call_count, p99_latency_ms, error_rate) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (sym["id"], "fetch_users", "generic", 5000, 450.0, 0.01),
+            )
+            conn.commit()
+
+            hits = run_detectors(conn, task_filter="io-in-loop")
+            assert len(hits) >= 1
+            hit = next((h for h in hits if "fetch_users" in h.get("symbol_name", "")), None)
+            assert hit is not None
+            assert hit["confidence"] in {"medium", "high"}
+            assert "runtime:" in hit.get("reason", "")
+
+    def test_detect_io_in_loop_httpx_framework_pack(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "fetcher.py": (
+                    "import httpx\n"
+                    "def fetch_users(urls):\n"
+                    "    users = []\n"
+                    "    for url in urls:\n"
+                    "        users.append(httpx.get(url))\n"
+                    "    return users\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_io_in_loop
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_io_in_loop(conn)
+            assert len(hits) >= 1
+            hit = hits[0]
+            assert "python-http-client" in hit.get("evidence", {}).get("frameworks", [])
+            assert "bounded async batches" in (hit.get("fix") or "")
 
     def test_detect_loop_lookup(self, project_factory, monkeypatch):
         proj = project_factory(
@@ -859,6 +1308,392 @@ class TestDetectors:
 
 
 # ============================================================================
+# T3 / DF2 / U3 — newer detectors and FP guards
+# ============================================================================
+
+
+class TestSerialAwaitLoop:
+    """serial-await-loop detector for JS/TS Promise.all opportunities."""
+
+    def test_detects_for_of_with_await(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "fetcher.ts": (
+                    "async function fetchAll(ids: string[]): Promise<User[]> {\n"
+                    "  const out: User[] = [];\n"
+                    "  for (const id of ids) {\n"
+                    "    const u = await getUser(id);\n"
+                    "    out.push(u);\n"
+                    "  }\n"
+                    "  return out;\n"
+                    "}\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_serial_await_loop
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_serial_await_loop(conn)
+            assert len(hits) >= 1
+            assert hits[0]["task_id"] == "serial-await-loop"
+            mp = (hits[0].get("evidence") or {}).get("matched_patterns") or []
+            assert "for-of header" in mp
+
+    def test_skipped_when_promise_all_used(self, project_factory, monkeypatch):
+        """Body that already uses Promise.all is correctly batched — no finding."""
+        proj = project_factory(
+            {
+                "fetcher.ts": (
+                    "async function fetchAll(ids: string[]) {\n"
+                    "  return await Promise.all(ids.map(id => getUser(id)));\n"
+                    "}\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_serial_await_loop
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_serial_await_loop(conn)
+            assert hits == []
+
+    def test_pure_python_files_not_scanned(self, project_factory, monkeypatch):
+        """Detector is JS/TS-only — Python for-loops with await must not trigger."""
+        proj = project_factory(
+            {
+                "loop.py": "async def f(ids):\n    for i in ids:\n        await get_one(i)\n",
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_serial_await_loop
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_serial_await_loop(conn)
+            assert hits == []
+
+
+class TestAsyncBlockingSleep:
+    """blocking calls inside async function (event-loop stall)."""
+
+    def test_detects_time_sleep_in_async(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "svc.py": ("import time\nasync def do_work():\n    time.sleep(0.5)\n    return 42\n"),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_async_blocking_sleep
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_async_blocking_sleep(conn)
+            assert len(hits) >= 1
+            assert hits[0]["task_id"] == "async-blocking-sleep"
+
+    def test_skips_when_using_asyncio_sleep(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "svc.py": ("import asyncio\nasync def do_work():\n    await asyncio.sleep(0.5)\n    return 42\n"),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_async_blocking_sleep
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_async_blocking_sleep(conn)
+            assert hits == []
+
+    def test_pure_sync_function_not_flagged(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "svc.py": ("import time\ndef do_work():\n    time.sleep(0.5)\n    return 42\n"),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_async_blocking_sleep
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_async_blocking_sleep(conn)
+            assert hits == []
+
+
+class TestBroadExceptSwallow:
+    """bare `except Exception:` without re-raise is a swallow."""
+
+    def test_detects_swallow(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "svc.py": ("def fragile():\n    try:\n        do_thing()\n    except Exception:\n        pass\n"),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_broad_except_swallow
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_broad_except_swallow(conn)
+            assert len(hits) >= 1
+
+    def test_skips_when_reraises(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "svc.py": (
+                    "def thoughtful():\n"
+                    "    try:\n"
+                    "        do_thing()\n"
+                    "    except Exception:\n"
+                    "        log_it()\n"
+                    "        raise\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_broad_except_swallow
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_broad_except_swallow(conn)
+            assert hits == []
+
+    def test_skips_when_function_name_signals_recovery(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "svc.py": (
+                    "def safe_int(x):\n    try:\n        return int(x)\n    except Exception:\n        return 0\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_broad_except_swallow
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_broad_except_swallow(conn)
+            assert hits == []
+
+    def test_skips_when_handler_records_error_in_result(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "svc.py": (
+                    "def collect(items):\n"
+                    "    result = {'errors': []}\n"
+                    "    for item in items:\n"
+                    "        try:\n"
+                    "            process(item)\n"
+                    "        except Exception as exc:\n"
+                    "            result['errors'].append(str(exc))\n"
+                    "    return result\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_broad_except_swallow
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert detect_broad_except_swallow(conn) == []
+
+
+class TestUseEffectMissingDeps:
+    """React useEffect without deps array."""
+
+    def test_detects_missing_deps(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "Comp.tsx": (
+                    "import { useEffect } from 'react';\n"
+                    "export function Comp() {\n"
+                    "  useEffect(() => { console.log('hi'); });\n"
+                    "  return null;\n"
+                    "}\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_useeffect_missing_deps
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_useeffect_missing_deps(conn)
+            assert len(hits) >= 1
+
+    def test_skips_when_deps_present(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "Comp.tsx": (
+                    "import { useEffect } from 'react';\n"
+                    "export function Comp(props: { id: string }) {\n"
+                    "  useEffect(() => { fetch(props.id); }, [props.id]);\n"
+                    "  return null;\n"
+                    "}\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_useeffect_missing_deps
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_useeffect_missing_deps(conn)
+            assert hits == []
+
+
+class TestDangerousEval:
+    """eval / exec / new Function in production source."""
+
+    def test_detects_eval(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "service.py": ("def evaluate(expr):\n    return eval(expr)\n"),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_dangerous_eval
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_dangerous_eval(conn)
+            assert len(hits) >= 1
+
+    def test_skips_test_paths(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "tests/test_eval.py": ("def test_eval():\n    return eval('1+1')\n"),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_dangerous_eval
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_dangerous_eval(conn)
+            assert hits == []
+
+    def test_skips_regexp_exec_js(self, project_factory, monkeypatch):
+        """RegExp.prototype.exec() is the safe JS regex API, not a sink (union FP)."""
+        proj = project_factory(
+            {
+                "print-period-options.ts": (
+                    "export function ddMmYyyyToIso(s: string) {\n"
+                    "  const m = /^(\\d{1,2})\\/(\\d{1,2})\\/(\\d{4})$/.exec(s)\n"
+                    "  return m ? m[3] : null\n"
+                    "}\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_dangerous_eval
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert detect_dangerous_eval(conn) == []
+
+    def test_skips_exec_declaration_line(self, project_factory, monkeypatch):
+        """`function exec(...)` is a definition, not a dynamic-exec call (deploy.js:60 FP)."""
+        proj = project_factory(
+            {
+                "deploy_helpers.js": ("function exec(command, description = '') {\n  return runShell(command)\n}\n"),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_dangerous_eval
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert detect_dangerous_eval(conn) == []
+
+    def test_skips_def_exec_python(self, project_factory, monkeypatch):
+        """`def exec(self, c):` is a Python sink-named wrapper definition, not a call."""
+        proj = project_factory(
+            {
+                "shell.py": ("class Runner:\n    def exec(self, c):\n        return self.run(c)\n"),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_dangerous_eval
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert detect_dangerous_eval(conn) == []
+
+    def test_still_detects_new_function(self, project_factory, monkeypatch):
+        """No precision loss: new Function(userInput) MUST still fire."""
+        proj = project_factory(
+            {
+                "renderer.js": ("function build(spec) {\n  const f = new Function('ctx', spec)\n  return f\n}\n"),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_dangerous_eval
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert len(detect_dangerous_eval(conn)) >= 1
+
+    def test_still_detects_bare_exec(self, project_factory, monkeypatch):
+        """No precision loss: a bare exec(code) call MUST still fire."""
+        proj = project_factory(
+            {
+                "runner.py": ("def run(code):\n    exec(code)\n"),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_dangerous_eval
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert len(detect_dangerous_eval(conn)) >= 1
+
+    def test_still_detects_child_process_exec(self, project_factory, monkeypatch):
+        """No precision loss: child_process.exec(cmd) is a genuine shell-exec sink."""
+        proj = project_factory(
+            {
+                "ops.js": ("function deploy(cmd) {\n  child_process.exec(cmd)\n}\n"),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_dangerous_eval
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert len(detect_dangerous_eval(conn)) >= 1
+
+
+class TestBatchIterationGuard:
+    """D `for chunk in _chunked(ids):` is not N+1."""
+
+    def test_has_batch_iteration_recognises_chunked(self):
+        from roam.catalog.detectors import _has_batch_iteration
+
+        snippet = (
+            "for chunk in _chunked(symbol_ids):\n"
+            "    ph = ','.join('?' for _ in chunk)\n"
+            "    rows = conn.execute(f'SELECT * FROM x WHERE id IN ({ph})', chunk)\n"
+        )
+        assert _has_batch_iteration(snippet) is True
+
+    def test_has_batch_iteration_recognises_where_in_placeholder(self):
+        from roam.catalog.detectors import _has_batch_iteration
+
+        snippet = "rows = conn.execute(f'SELECT * FROM symbols WHERE id IN ({ph})', ids).fetchall()\n"
+        assert _has_batch_iteration(snippet) is True
+
+    def test_has_batch_iteration_negative_per_item_loop(self):
+        from roam.catalog.detectors import _has_batch_iteration
+
+        snippet = (
+            "for fp in test_files:\n    row = conn.execute('SELECT COUNT(*) FROM x WHERE f = ?', (fp,)).fetchone()\n"
+        )
+        assert _has_batch_iteration(snippet) is False
+
+
+# ============================================================================
 # Tier 2 catalog tests
 # ============================================================================
 
@@ -907,7 +1742,6 @@ class TestMathSignalsTier2:
 
         from roam.index.complexity import _extract_math_signals, _find_function_node
 
-        lang = tslp.get_language("python")
         parser = tslp.get_parser("python")
         code = (
             "def tree_sum(node):\n"
@@ -1070,6 +1904,53 @@ class TestDetectorsTier2:
             hits = detect_branching_recursion(conn)
             assert len(hits) == 0
 
+    def test_branching_recursion_skips_explicit_depth_guard(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "src/case.ts": (
+                    "export function findSnakeCaseKeysDeep(value: any, path = ''): string[] {\n"
+                    "  if (!value || typeof value !== 'object') return []\n"
+                    "  let keys: string[] = []\n"
+                    "  for (const key of Object.keys(value)) {\n"
+                    "    const nextPath = path ? `${path}.${key}` : key\n"
+                    "    if (path.split('.').length < 5) {\n"
+                    "      keys = keys.concat(findSnakeCaseKeysDeep(value[key], nextPath))\n"
+                    "      keys = keys.concat(findSnakeCaseKeysDeep({ nested: value[key] }, nextPath))\n"
+                    "    }\n"
+                    "  }\n"
+                    "  return keys\n"
+                    "}\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_branching_recursion
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_branching_recursion(conn)
+            assert len(hits) == 0
+
+    def test_io_in_loop_skips_tanstack_query_cache_updates(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "src/query.ts": (
+                    "export function updateCache(items: any[], qc: any) {\n"
+                    "  for (const item of items) {\n"
+                    "    qc.setQueryData(['resource', item.id], item)\n"
+                    "  }\n"
+                    "}\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_io_in_loop
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_io_in_loop(conn)
+            assert len(hits) == 0
+
     def test_detect_quadratic_string(self, project_factory, monkeypatch):
         proj = project_factory(
             {
@@ -1130,6 +2011,79 @@ class TestDetectorsTier2:
             hits = detect_loop_invariant_call(conn)
             assert len(hits) == 0
 
+    def test_loop_invariant_suppresses_qualified_append(self, project_factory, monkeypatch):
+        """Qualified intentional calls like out.append(...) should be suppressed."""
+        proj = project_factory(
+            {
+                "work.py": (
+                    "def collect(items):\n"
+                    "    out = []\n"
+                    "    for item in items:\n"
+                    "        out.append(item)\n"
+                    "    return out\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_loop_invariant_call
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_loop_invariant_call(conn)
+            assert len(hits) == 0
+
+    @pytest.mark.parametrize("clock", ["time.monotonic", "time.time"])
+    def test_loop_invariant_suppresses_clock_reads(self, project_factory, monkeypatch, clock):
+        proj = project_factory(
+            {
+                "work.py": (
+                    "import time\n"
+                    "def collect(items):\n"
+                    "    stamps = []\n"
+                    "    for item in items:\n"
+                    f"        stamps.append({clock}())\n"
+                    "    return stamps\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_loop_invariant_call
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert detect_loop_invariant_call(conn) == []
+
+    def test_exception_constructor_on_raise_path_is_not_hoistable(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "work.py": (
+                    "def require_all(items):\n"
+                    "    for item in items:\n"
+                    "        if item is None:\n"
+                    "            raise ValueError('missing item')\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_loop_invariant_call
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert detect_loop_invariant_call(conn) == []
+
+    def test_real_hoistable_call_remains_positive(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "work.py": "def work(items):\n    for item in items:\n        cfg = load_config()\n        use(item, cfg)\n"
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_loop_invariant_call
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert detect_loop_invariant_call(conn)
+
     def test_bounded_loop_lowers_confidence(self, project_factory, monkeypatch):
         """Nested loops over range(3) should get confidence lowered."""
         proj = project_factory(
@@ -1153,6 +2107,47 @@ class TestDetectorsTier2:
             for f in findings:
                 if f["symbol_name"] == "check_grid" or "check_grid" in f.get("symbol_name", ""):
                     assert f["confidence"] != "high", f"Bounded loop finding should not be high confidence: {f}"
+
+
+def test_append_then_join_is_not_loop_concat(project_factory, monkeypatch):
+    proj = project_factory(
+        {
+            "builder.py": (
+                "def render(items):\n"
+                "    parts = []\n"
+                "    for item in items:\n"
+                "        parts.append(str(item))\n"
+                "    return ''.join(parts)\n"
+            ),
+        }
+    )
+    monkeypatch.chdir(proj)
+    from roam.catalog.detectors import detect_string_concat_loop
+    from roam.db.connection import open_db
+
+    with open_db(readonly=True, project_root=proj) as conn:
+        assert detect_string_concat_loop(conn) == []
+
+
+def test_deadline_bounded_sleep_loop_is_not_busy_wait(project_factory, monkeypatch):
+    proj = project_factory(
+        {
+            "waiter.py": (
+                "import time\n"
+                "def consume(flag, timeout):\n"
+                "    deadline = time.monotonic() + timeout\n"
+                "    while not flag.value and time.monotonic() < deadline:\n"
+                "        time.sleep(0.01)\n"
+                "    return flag.value\n"
+            ),
+        }
+    )
+    monkeypatch.chdir(proj)
+    from roam.catalog.detectors import detect_busy_wait
+    from roam.db.connection import open_db
+
+    with open_db(readonly=True, project_root=proj) as conn:
+        assert detect_busy_wait(conn) == []
 
 
 # ============================================================================
@@ -1365,6 +2360,48 @@ class TestAlgoRicher:
             assert isinstance(f.get("impact_score"), float)
             assert f.get("impact_band") in {"high", "medium", "low"}
             assert "io-in-loop" in meta.get("detector_metadata", {})
+
+    def test_complexity_pressure_raises_impact_score(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "fetcher.py": (
+                    "import requests\n"
+                    "def fetch_simple(urls):\n"
+                    "    out = []\n"
+                    "    for u in urls:\n"
+                    "        out.append(requests.get(u))\n"
+                    "    return out\n"
+                    "\n"
+                    "def fetch_complex(urls, a, b, c, d):\n"
+                    "    out = []\n"
+                    "    if a:\n"
+                    "        mode = 'x'\n"
+                    "    else:\n"
+                    "        mode = 'y'\n"
+                    "    if b:\n"
+                    "        mode = mode + '1'\n"
+                    "    if c:\n"
+                    "        mode = mode + '2'\n"
+                    "    if d:\n"
+                    "        mode = mode + '3'\n"
+                    "    for u in urls:\n"
+                    "        out.append(requests.get(u))\n"
+                    "    return out\n"
+                ),
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import run_detectors
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = run_detectors(conn, task_filter="io-in-loop")
+            simple_hit = next((h for h in hits if "fetch_simple" in h.get("symbol_name", "")), None)
+            complex_hit = next((h for h in hits if "fetch_complex" in h.get("symbol_name", "")), None)
+            assert simple_hit is not None
+            assert complex_hit is not None
+            assert "complexity" in complex_hit.get("evidence", {})
+            assert complex_hit["impact_score"] > simple_hit["impact_score"]
 
     def test_io_in_loop_guard_hints_reduce_confidence(self, project_factory, monkeypatch):
         proj = project_factory(

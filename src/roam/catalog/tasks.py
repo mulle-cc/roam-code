@@ -8,6 +8,14 @@ code to the *detected_way* and suggest the top-ranked alternative.
 
 from __future__ import annotations
 
+__all__ = [
+    "CATALOG",
+    "get_task",
+    "get_way",
+    "best_way",
+    "get_tip",
+]
+
 CATALOG: dict[str, dict] = {
     "sorting": {
         "name": "Sorting",
@@ -400,6 +408,259 @@ CATALOG: dict[str, dict] = {
             },
         ],
     },
+    "unremoved-event-listener": {
+        "name": "addEventListener without paired removeEventListener (memory leak)",
+        "category": "concurrency",
+        "kind": "idiom",
+        "ways": [
+            {
+                "id": "with-cleanup",
+                "name": "useEffect cleanup / removeEventListener",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 1,
+                "tip": "Return a cleanup function from useEffect: `useEffect(() => { window.addEventListener('x', h); return () => window.removeEventListener('x', h); }, [])`. For class components, pair in componentWillUnmount.",
+            },
+            {
+                "id": "no-cleanup",
+                "name": "addEventListener with no cleanup",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 10,
+                "tip": "",
+            },
+        ],
+    },
+    "dangerous-eval": {
+        "name": "Dynamic execution sink (eval / exec / new Function)",
+        "category": "error-handling",
+        "kind": "idiom",
+        "ways": [
+            {
+                "id": "narrow-or-remove",
+                "name": "Use a parser / template / safer dispatch",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 1,
+                "tip": "Prefer ast.literal_eval, JSON.parse, a real template engine, or a switch/dispatch dict over arbitrary-string execution. Tightens CSP; eliminates injection surface.",
+            },
+            {
+                "id": "eval-or-exec",
+                "name": "eval / exec / new Function with dynamic input",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 10,
+                "tip": "",
+            },
+        ],
+    },
+    "useeffect-missing-deps": {
+        "name": "React useEffect without dependency array",
+        "category": "concurrency",
+        "kind": "idiom",
+        "ways": [
+            {
+                "id": "with-deps",
+                "name": "useEffect with explicit dep array",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 1,
+                "tip": "Add the dependency array as the second argument: `useEffect(() => {...}, [deps])`. Use `[]` for mount-only effects.",
+            },
+            {
+                "id": "no-deps-array",
+                "name": "useEffect without deps (runs every render)",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 10,
+                "tip": "",
+            },
+        ],
+    },
+    "chained-collection-walk": {
+        "name": "Chained collection walk (filter+find / map+find / filter+length)",
+        "category": "collections",
+        "kind": "idiom",
+        "ways": [
+            {
+                "id": "single-pass",
+                "name": "Single-pass equivalent (.find / .some / .every)",
+                "time": "O(n) with early exit",
+                "space": "O(1)",
+                "rank": 1,
+                "tip": "Combine the predicates: `.find(x => predA(x) && predB(x))` instead of `.filter(predA).find(predB)`. Use `.some()` instead of `.filter().length > 0`.",
+            },
+            {
+                "id": "two-pass-walk",
+                "name": "Filter+find / map+find chain",
+                "time": "O(n) twice",
+                "space": "O(n)",
+                "rank": 10,
+                "tip": "",
+            },
+        ],
+    },
+    "defer-in-loop": {
+        "name": "Go defer inside loop accumulates per-iteration",
+        "category": "concurrency",
+        "kind": "algorithm",
+        "ways": [
+            {
+                "id": "extract-helper",
+                "name": "Extract loop body to a function",
+                "time": "O(1) per call",
+                "space": "O(1)",
+                "rank": 1,
+                "tip": "Move the body into a small helper so each iteration's `defer` fires when the helper returns. Or close resources explicitly at the end of the loop.",
+            },
+            {
+                "id": "loop-defer",
+                "name": "defer inside for/range body",
+                "time": "O(n) live deferrals",
+                "space": "O(n)",
+                "rank": 10,
+                "tip": "",
+            },
+        ],
+    },
+    "spread-accumulator": {
+        "name": "Spread accumulator in loop / reduce — O(n^2)",
+        "category": "concurrency",
+        "kind": "algorithm",
+        "ways": [
+            {
+                "id": "mutate-in-place",
+                "name": ".push() / Object.assign() / .set()",
+                "time": "O(n)",
+                "space": "O(n)",
+                "rank": 1,
+                "tip": "Mutate the accumulator: `acc.push(x)` instead of `acc = [...acc, x]`. For Map/Set use the typed collection.",
+            },
+            {
+                "id": "spread-rebind",
+                "name": "Spread + re-assign accumulator",
+                "time": "O(n^2)",
+                "space": "O(n)",
+                "rank": 10,
+                "tip": "",
+            },
+        ],
+    },
+    "broad-except-swallow": {
+        "name": "Broad exception recovery needs review",
+        "category": "error-handling",
+        "kind": "idiom",
+        "ways": [
+            {
+                "id": "narrow-or-reraise",
+                "name": "Narrow the catch or preserve the failure",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 1,
+                "tip": "Review the recovery contract. Narrow the catch, re-raise, or return explicit failure evidence; logging alone does not prove recovery is correct.",
+            },
+            {
+                "id": "swallow-exception",
+                "name": "except Exception: pass",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 10,
+                "tip": "",
+            },
+        ],
+    },
+    "async-blocking-sleep": {
+        "name": "Blocking call inside async function (event-loop stall)",
+        "category": "concurrency",
+        "kind": "algorithm",
+        "ways": [
+            {
+                "id": "await-asyncio-sleep",
+                "name": "await asyncio.sleep / async client",
+                "time": "non-blocking",
+                "space": "O(1)",
+                "rank": 1,
+                "tip": "Replace `time.sleep(n)` with `await asyncio.sleep(n)`; use httpx.AsyncClient / aiohttp instead of requests; use an async DB driver (asyncpg / aiomysql).",
+            },
+            {
+                "id": "blocking-call-in-async",
+                "name": "Blocking call inside async function",
+                "time": "stalls event loop O(call latency)",
+                "space": "O(1)",
+                "rank": 10,
+                "tip": "",
+            },
+        ],
+    },
+    "async-fire-and-forget-task": {
+        "name": "asyncio.create_task() whose return value is discarded",
+        "category": "concurrency",
+        "kind": "algorithm",
+        "ways": [
+            {
+                "id": "store-task-reference",
+                "name": "Store the task in a long-lived collection",
+                "time": "n/a",
+                "space": "O(N tasks)",
+                "rank": 1,
+                "tip": "Capture the task: `tasks.append(asyncio.create_task(coro()))` and `await asyncio.gather(*tasks)` later. Or `await asyncio.create_task(coro())` directly for fire-and-await.",
+            },
+            {
+                "id": "leaked-asyncio-task",
+                "name": "Leaked asyncio.create_task — gc may discard before completion",
+                "time": "n/a",
+                "space": "O(1) — task object eligible for gc",
+                "rank": 10,
+                "tip": "",
+            },
+        ],
+    },
+    "async-nested-run": {
+        "name": "asyncio.run() invoked inside an async function",
+        "category": "concurrency",
+        "kind": "algorithm",
+        "ways": [
+            {
+                "id": "await-the-coroutine",
+                "name": "await the coroutine directly",
+                "time": "non-blocking",
+                "space": "O(1)",
+                "rank": 1,
+                "tip": "Replace `asyncio.run(coro())` with `await coro()` — you're already inside an event loop.",
+            },
+            {
+                "id": "asyncio-run-in-async",
+                "name": "asyncio.run inside async — RuntimeError at runtime",
+                "time": "raises immediately",
+                "space": "n/a",
+                "rank": 10,
+                "tip": "",
+            },
+        ],
+    },
+    "serial-await-loop": {
+        "name": "Serial `await` inside loop (Promise.all opportunity)",
+        "category": "concurrency",
+        "kind": "algorithm",
+        "ways": [
+            {
+                "id": "promise-all",
+                "name": "Promise.all of map",
+                "time": "O(1) wall (parallel)",
+                "space": "O(n)",
+                "rank": 1,
+                "tip": "Replace `for (x of items) { await fn(x); }` with `await Promise.all(items.map(fn));`",
+            },
+            {
+                "id": "for-of-await",
+                "name": "Serial await in for-of",
+                "time": "O(n) wall (serial)",
+                "space": "O(1)",
+                "rank": 10,
+                "tip": "",
+            },
+        ],
+    },
     "list-prepend": {
         "name": "List prepend / front-removal in loop",
         "category": "collections",
@@ -535,6 +796,291 @@ CATALOG: dict[str, dict] = {
                 "space": "O(1)",
                 "rank": 10,
                 "tip": "",
+            },
+        ],
+    },
+    # -------------------------------------------------------------------
+    # agent-opt family (super-optimizer P1). These tasks are NOT algorithm
+    # detectors run by ``roam math`` — they classify weak vs strong roam
+    # ENVELOPE / TOOL-DESCRIPTION shape per the agi-in-md LAWs (AGENTS.md
+    # § Quality discipline). Their detectors live in ``src/roam/agent_opt.py``
+    # (own registry — they read MCP descriptions / CLI envelopes, not the DB,
+    # so they violate the ``_DETECTOR_REGISTRY`` "(conn) -> [] on empty corpus"
+    # contract and stay out of it). The ``family`` tag is the surface
+    # selector: ``roam agent-opt --list-tasks`` filters CATALOG by it, and
+    # the math invariants (``_MATH_DETECTORS`` <-> CATALOG) are family-scoped
+    # to ``family != "agent-opt"``. ``time``/``space`` are N/A for a
+    # contract-shape task; the rank carries the weak/strong signal.
+    "tool-description-declarative": {
+        "name": "MCP tool-description voice",
+        "category": "agent-contract",
+        "kind": "envelope-contract",
+        "family": "agent-opt",
+        "ways": [
+            {
+                "id": "imperative-identity",
+                "name": "Imperative or identity-first description",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 1,
+                "tip": (
+                    "Open with a verb or an identity noun (LAW 2/11): "
+                    "'Detect ...', 'Score ...', 'Pre-change safety gate ...'. "
+                    "Identity activates the right consumption pattern."
+                ),
+            },
+            {
+                "id": "declarative-opening",
+                "name": "Declarative description",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 10,
+                "tip": "Opens with This/Returns/Provides/Shows/Displays — describes rather than directs.",
+            },
+        ],
+    },
+    "weak-verdict": {
+        "name": "Standalone summary verdict",
+        "category": "agent-contract",
+        "kind": "envelope-contract",
+        "family": "agent-opt",
+        "ways": [
+            {
+                "id": "standalone-verdict",
+                "name": "Self-contained verdict (count + concrete noun)",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 1,
+                "tip": (
+                    "Make the verdict work without any other field (LAW 6): "
+                    "'Healthy 82/100 with 3 cycles' — an agent that reads only "
+                    "the verdict still acts correctly."
+                ),
+            },
+            {
+                "id": "non-standalone-verdict",
+                "name": "Non-standalone verdict",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 10,
+                "tip": "Empty, 'see details', 'completed'/'done'/'ok', ends in ':', or < 4 words with no number.",
+            },
+        ],
+    },
+    "missing-next-command": {
+        "name": "Executable next command",
+        "category": "agent-contract",
+        "kind": "envelope-contract",
+        "family": "agent-opt",
+        "ways": [
+            {
+                "id": "executable-next-command",
+                "name": "Literal copy-paste `roam <cmd>` follow-up",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 1,
+                "tip": (
+                    "Every next_commands entry is a runnable 'roam <subcommand>' "
+                    "that resolves to a real command (CONSTRAINT 12)."
+                ),
+            },
+            {
+                "id": "no-next-command",
+                "name": "Missing or non-executable next command",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 10,
+                "tip": "Findings present but next_commands empty, or an entry that isn't a runnable 'roam <cmd>'.",
+            },
+        ],
+    },
+    "silent-degraded-state": {
+        "name": "Honest degraded-state disclosure",
+        "category": "agent-contract",
+        "kind": "envelope-contract",
+        "family": "agent-opt",
+        "ways": [
+            {
+                "id": "honest-disclosure",
+                "name": "partial_success + named failures",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 1,
+                "tip": (
+                    "Set summary.partial_success: true and name the failed "
+                    "subcommands/detectors whenever any check failed or did not "
+                    "run (Pattern 2). Make absent state explicit, never silent SAFE."
+                ),
+            },
+            {
+                "id": "silent-fallback",
+                "name": "Silent fallback on failure",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 10,
+                "tip": "Reports clean/SAFE while an inner field (error, failed count, warnings) signals failure.",
+            },
+        ],
+    },
+    "large-envelope-no-handle": {
+        "name": "Bounded large-payload response",
+        "category": "agent-contract",
+        "kind": "envelope-contract",
+        "family": "agent-opt",
+        "ways": [
+            {
+                "id": "handle-or-file",
+                "name": "Handle or file-write for large payloads",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 1,
+                "tip": (
+                    "Return a handle_id (auto-handle pattern) or write to an "
+                    "output_file and return a tiny envelope when the payload "
+                    "exceeds ~20K tokens (Pattern 6)."
+                ),
+            },
+            {
+                "id": "inline-large-payload",
+                "name": "Inlined large payload",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 10,
+                "tip": "Inlines a >20K-token payload with no handle_id / output_file.",
+            },
+        ],
+    },
+    "abstract-fact": {
+        "name": "Concrete-noun-anchored fact",
+        "category": "agent-contract",
+        "kind": "envelope-contract",
+        "family": "agent-opt",
+        "ways": [
+            {
+                "id": "concrete-noun-anchored",
+                "name": "Concrete-noun terminal",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 1,
+                "tip": (
+                    "End each agent_contract fact on a concrete-noun terminal "
+                    "(LAW 4): 'useThemeClasses has 528 callers' — concrete nouns "
+                    "activate analytical processing."
+                ),
+            },
+            {
+                "id": "abstract-fact",
+                "name": "Abstract terminal token",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 10,
+                "tip": "Fact ends on a bare adjective / abstract token ('5 critical') — activates summary mode.",
+            },
+        ],
+    },
+    "parameter-name-drift": {
+        "name": "Canonical MCP parameter name",
+        "category": "agent-contract",
+        "kind": "envelope-contract",
+        "family": "agent-opt",
+        "ways": [
+            {
+                "id": "canonical-param-name",
+                "name": "Canonical parameter name",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 1,
+                "tip": (
+                    "Declare the canonical param name (path / name / query / "
+                    "input_path) so the _PARAM_ALIASES table normalizes callers "
+                    "(Pattern 3b cross-MCP parameter divergence)."
+                ),
+            },
+            {
+                "id": "legacy-param-name",
+                "name": "Legacy alias as declared name",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 10,
+                "tip": "Declares a legacy alias (file / filename / pattern / rules_file / ...) as the wrapper's param.",
+            },
+        ],
+    },
+    # observability-opt family (super-optimizer P2). Like agent-opt, these are
+    # NOT algorithm tasks: the ``family`` tag keeps them out of the math
+    # invariants (which now scope to tasks WITHOUT a family tag) and routes the
+    # surface selector. Detectors live in ``roam.observability_opt`` in a
+    # family-local registry. ``time``/``space`` are N/A for a diagnosability
+    # task; "weak way" is encoded as the high-rank way.
+    "print-debug-leftover": {
+        "name": "Raw print candidate in source",
+        "category": "observability",
+        "kind": "diagnosability",
+        "family": "observability-opt",
+        "ways": [
+            {
+                "id": "structured-logger",
+                "name": "Structured logger call",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 1,
+                "tip": (
+                    "Review the output contract first. Keep intentional CLI output; "
+                    "route diagnostic messages through the module logger "
+                    "(logger.debug/info with context fields) when leveled, "
+                    "filterable logs are appropriate."
+                ),
+            },
+            {
+                "id": "raw-debug-print",
+                "name": "Raw debug print",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 10,
+                "tip": (
+                    "Inspect bare print()/console.log/dbg!/var_dump calls in non-test "
+                    "source. They may be debug leftovers or intentional user-facing "
+                    "output; the call alone does not establish a defect."
+                ),
+            },
+        ],
+    },
+    # resilience family (super-optimizer P3). Same family-tag convention as
+    # agent-opt + observability-opt: keeps these out of the math invariants
+    # (which now scope to tasks WITHOUT a family tag) and routes the surface
+    # selector. Detectors live in ``roam.resilience``. ``time``/``space`` are
+    # N/A; the weak way is encoded as the high-rank way.
+    "missing-timeout": {
+        "name": "Network call without timeout",
+        "category": "reliability",
+        "kind": "reliability",
+        "family": "resilience",
+        "ways": [
+            {
+                "id": "explicit-timeout",
+                "name": "Explicit per-call timeout",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 1,
+                "tip": (
+                    "Pass an explicit timeout/deadline on every network call "
+                    "(requests.get(url, timeout=5); fetch(url, {signal: "
+                    "AbortSignal.timeout(5000)}); http.Client{Timeout: 5*time.Second}). "
+                    "A slow remote then surfaces as a fast, retriable error "
+                    "instead of a hung caller."
+                ),
+            },
+            {
+                "id": "no-explicit-timeout",
+                "name": "Default-client / no-timeout call",
+                "time": "n/a",
+                "space": "n/a",
+                "rank": 10,
+                "tip": (
+                    "Bare requests.get(url) / fetch(url) / http.Get(url) inherit "
+                    "the language default (often: block forever or until socket "
+                    "death). One unhealthy upstream then takes down the caller."
+                ),
             },
         ],
     },

@@ -1,4 +1,18 @@
-"""Find backend API routes that have no consumers in the codebase (dead endpoints)."""
+"""Find backend API routes that have no consumers in the codebase (dead endpoints).
+
+W1227: SARIF is deliberately surfaced via the global ``--sarif`` flag.
+cmd_orphan_routes emits per-route orphan findings as envelope items
+(each carrying ``confidence`` / ``method`` / ``path`` / ``file`` /
+``line`` / optional ``controller`` + ``action``) which the
+:func:`roam.output.sarif.orphan_routes_to_sarif` projection maps onto a
+single closed-enum rule id (``orphan-route``) with per-result level
+banded by confidence (high + medium -> warning; low -> note). Dead
+endpoints are real bugs (operational cost + attack surface), not just
+hygiene — the defaultLevel is ``warning`` rather than ``note``. See
+W1227 audit (Wave 15) + the SHIP path in
+:mod:`tests.test_sarif_disclosure_coverage` (cmd_orphan_routes removed
+from ``_KNOWN_MISSING``).
+"""
 
 from __future__ import annotations
 
@@ -10,8 +24,11 @@ from pathlib import Path
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index
 from roam.db.connection import find_project_root, open_db
+from roam.output._severity import severity_rank
+from roam.output.confidence import confidence_level_rank
 from roam.output.formatter import format_table, json_envelope, loc, to_json
 
 # ---------------------------------------------------------------------------
@@ -32,7 +49,10 @@ _SKIP_NAMES = re.compile(
     re.IGNORECASE,
 )
 
-# Frontend file extensions to search
+# 9 frontend extensions scanned for route-name string literals: Vue SFC plus
+# the 8 JS/TS module variants (.ts/.tsx/.js/.jsx + the 4 m{ts,js}/c{ts,js}
+# ESM/CommonJS suffixes). Pairs with _BACKEND_EXTENSIONS below for the
+# Laravel-route consumer/producer split.
 _FRONTEND_EXTENSIONS = {
     ".vue",
     ".ts",
@@ -45,7 +65,9 @@ _FRONTEND_EXTENSIONS = {
     ".cjs",
 }
 
-# Backend-only file patterns (tests, seeders, etc.)
+# 1 backend extension (.php) — cmd_orphan_routes is scoped to Laravel route
+# discovery. Extending to other PHP-adjacent backends (Symfony, CodeIgniter)
+# requires no extension change; extending to Django/Rails/Express does.
 _BACKEND_EXTENSIONS = {".php"}
 
 _BACKEND_TEST_PATTERNS = re.compile(
@@ -89,10 +111,16 @@ _RESOURCE_ROUTE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Route groups with prefix:
-#   Route::prefix('prefix')->group(...)
-_PREFIX_RE = re.compile(
-    r"Route\s*::\s*(?:[^;]*?->)?\s*prefix\s*\(\s*['\"]([^'\"]+)['\"]",
+# Route groups whose prefix composes child route paths:
+#   Route::prefix('mydata')->group(function () { Route::post('/bulk-send', ...) })
+#   -> the child route's REAL path is /mydata/bulk-send (the FE calls that, not /bulk-send)
+# Matches ``prefix('X') ...optional ->name()/->middleware() chain... ->group(``. The prefix
+# string is consumed by the quoted group so route params inside it (e.g. 'x/{id}/y') don't
+# break parsing, and ``[^;{]`` stops the chain before the group body's opening brace.
+_PREFIX_GROUP_RE = re.compile(
+    r"prefix\s*\(\s*['\"]([^'\"]+)['\"]\s*\)"
+    r"[^;{]*?"
+    r"->\s*group\s*\(",
     re.IGNORECASE,
 )
 
@@ -124,6 +152,91 @@ _HTTP_METHOD_MAP = {
 }
 
 
+def _scan_to_matching_brace(source: str, open_idx: int) -> int:
+    """Index of the ``}`` matching the ``{`` at ``open_idx``.
+
+    String- and comment-aware: PHP route params (``{id}``) live inside quoted
+    strings and must not be counted, so we skip ``'...'`` / ``"..."`` strings
+    (with ``\\`` escapes) and ``//`` / ``#`` / ``/* */`` comments. Returns
+    ``len(source)`` if unbalanced (treated as running to EOF).
+    """
+    depth = 0
+    i = open_idx
+    n = len(source)
+    while i < n:
+        c = source[i]
+        if c == "/" and i + 1 < n and source[i + 1] == "/":
+            j = source.find("\n", i)
+            i = n if j == -1 else j
+            continue
+        if c == "#":
+            j = source.find("\n", i)
+            i = n if j == -1 else j
+            continue
+        if c == "/" and i + 1 < n and source[i + 1] == "*":
+            j = source.find("*/", i + 2)
+            i = n if j == -1 else j + 2
+            continue
+        if c in ("'", '"'):
+            quote = c
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+def _prefix_scopes(source: str) -> list[tuple[str, int, int]]:
+    """Return ``(prefix_segment, body_start, body_end)`` for each
+    ``Route::prefix('X')->group(function () { ... })`` block, so routes nested
+    inside inherit the composed prefix. Groups without an in-file brace body
+    (arrow-fn or file-include groups) are skipped — their child paths cannot be
+    composed from this file.
+    """
+    scopes: list[tuple[str, int, int]] = []
+    for m in _PREFIX_GROUP_RE.finditer(source):
+        seg = m.group(1).strip("/")
+        if not seg:
+            continue
+        brace = source.find("{", m.end())
+        if brace == -1:
+            continue
+        semi = source.find(";", m.end())
+        if semi != -1 and semi < brace:
+            continue
+        end = _scan_to_matching_brace(source, brace)
+        scopes.append((seg, brace, end))
+    return scopes
+
+
+def _compose_path(prefix_segs: list[str], raw_path: str) -> str:
+    """Join active group prefixes with a child route path into one ``/``-path.
+
+    Handles multi-segment prefixes (``'vat/f2'``) and route params
+    (``'{usagePeriod}'``); returns ``/`` for an empty composition.
+    """
+    parts: list[str] = []
+    for seg in prefix_segs:
+        parts.extend(p for p in seg.strip("/").split("/") if p)
+    for p in raw_path.strip("/").split("/"):
+        if p:
+            parts.append(p)
+    return "/" + "/".join(parts) if parts else "/"
+
+
 def _extract_routes_from_file(file_path: Path) -> list[dict]:
     """Parse a PHP route file and extract route definitions.
 
@@ -137,18 +250,27 @@ def _extract_routes_from_file(file_path: Path) -> list[dict]:
 
     routes = []
 
+    # Prefix-group scopes: routes nested in Route::prefix('x')->group(){...} inherit 'x'
+    # (composed onto the child path) so the FE caller of /x/child is found, not /child.
+    scopes = _prefix_scopes(source)
+
     def _line_of(match):
         """Return 1-based line number for a regex match in 'source'."""
         return source[: match.start()].count("\n") + 1
+
+    def _active_prefix_segments(pos: int) -> list[str]:
+        """Prefix segments of every group scope containing 'pos', outermost first."""
+        active = [(s, seg) for (seg, s, e) in scopes if s <= pos <= e]
+        active.sort(key=lambda t: t[0])
+        return [seg for _, seg in active]
 
     # --- Single-action routes ---
     for m in _SINGLE_ROUTE_RE.finditer(source):
         http_verb = _HTTP_METHOD_MAP.get(m.group(1).lower(), m.group(1).upper())
         raw_path = m.group(2)
 
-        # Normalise path — make it start with /
-        if not raw_path.startswith("/"):
-            raw_path = "/" + raw_path
+        # Compose the enclosing group prefix stack onto the child route path.
+        path = _compose_path(_active_prefix_segments(m.start()), raw_path)
 
         # Controller and action
         if m.group(3):  # [Controller::class, 'method'] form
@@ -164,7 +286,7 @@ def _extract_routes_from_file(file_path: Path) -> list[dict]:
         routes.append(
             {
                 "method": http_verb,
-                "path": raw_path,
+                "path": path,
                 "controller": controller,
                 "action": action,
                 "file": str(file_path),
@@ -179,6 +301,7 @@ def _extract_routes_from_file(file_path: Path) -> list[dict]:
         controller = m.group(3).split("\\")[-1]
         method_map = _APIRESOURCE_METHODS if is_api else _RESOURCE_METHODS
         line = _line_of(m)
+        prefix_segs = _active_prefix_segments(m.start())
 
         for action, http_verb in method_map.items():
             if action == "index":
@@ -196,6 +319,7 @@ def _extract_routes_from_file(file_path: Path) -> list[dict]:
             else:
                 path = f"/{resource_name}"
 
+            path = _compose_path(prefix_segs, path)
             routes.append(
                 {
                     "method": http_verb,
@@ -284,28 +408,12 @@ def _search_with_git_grep(pattern: str, project_root: Path, extra_args: list[str
         )
         if result.returncode <= 1:
             return [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        pass
-    return []
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as _exc:
+        # A git-grep failure silently yields no matches — surface lineage
+        # so a missed route reference has a discoverable cause.
+        from roam.observability import log_swallowed
 
-
-def _search_with_git_grep_regex(pattern: str, project_root: Path) -> list[str]:
-    """Run git grep with regex and return matching file paths (unique)."""
-    cmd = ["git", "grep", "-l", "-I", "--no-color", "-E", pattern]
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(project_root),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if result.returncode <= 1:
-            return [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        pass
+        log_swallowed("cmd_orphan_routes:search_with_git_grep", _exc)
     return []
 
 
@@ -488,17 +596,20 @@ def _analyse_orphan_routes(project_root: Path, conn, limit: int) -> dict:
         # Deduplicate
         all_matching = list(set(all_matching))
 
-        # Remove the route files themselves and the controller file from matches
+        # Remove the route files themselves and the controller file from matches.
+        # `_ctrl` and `_route_files` are bound as defaults so the closure
+        # captures THIS iteration's values (per-loop B023 fix).
         controller_name = route.get("controller") or ""
 
-        def _is_self_reference(file_path: str) -> bool:
+        def _is_self_reference(
+            file_path: str,
+            _ctrl: str = controller_name,
+            _route_files: set = route_file_prefixes,
+        ) -> bool:
             norm = file_path.replace("\\", "/")
-            # Exclude the route definition files
-            if norm in route_file_prefixes:
+            if norm in _route_files:
                 return True
-            # Exclude the controller file itself
-            if controller_name and controller_name.lower() in norm.lower():
-                # Check it actually looks like a controller path
+            if _ctrl and _ctrl.lower() in norm.lower():
                 if "controller" in norm.lower() or "http" in norm.lower():
                     return True
             return False
@@ -529,9 +640,8 @@ def _analyse_orphan_routes(project_root: Path, conn, limit: int) -> dict:
         }
         orphans.append(orphan)
 
-    # Sort: high → medium → low
-    _confidence_order = {"high": 0, "medium": 1, "low": 2}
-    orphans.sort(key=lambda o: _confidence_order.get(o["confidence"], 9))
+    # Sort: high → medium → low (W596: canonical rank, negated for ascending order).
+    orphans.sort(key=lambda o: -confidence_level_rank(o["confidence"], fallback=-1))
 
     if limit:
         orphans = orphans[:limit]
@@ -585,14 +695,44 @@ def _analyse_orphan_routes(project_root: Path, conn, limit: int) -> dict:
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="orphan-routes",
+    category="reports",
+    summary="Find backend API routes that have no frontend consumers (dead endpoints)",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("orphan-routes")
 @click.option("--limit", "-n", default=50, show_default=True, help="Maximum number of orphan findings to show")
 @click.option(
     "--confidence",
     "confidence_filter",
     default=None,
-    type=click.Choice(["high", "medium", "low"], case_sensitive=False),
-    help="Only show orphans of a specific confidence level",
+    # W1005-followup-D: widened from 3-tier {high, medium, low} to the W547
+    # canonical 7-tier so agents can pass any of {critical, error, high,
+    # warning, medium, low, info} and have the floor compared via
+    # ``severity_rank()`` from ``roam.output._severity``. The detector emits
+    # only {high, medium, low} (the CVSS 3-tier) but the Choice accepts the
+    # full canonical vocabulary so canonical-aware agents can pass any tier.
+    # Semantic change: equality → floor (pre-fix kept orphans with EXACTLY
+    # that confidence; post-fix keeps orphans AT OR ABOVE that rank).
+    type=click.Choice(
+        ["critical", "error", "high", "warning", "medium", "low", "info"],
+        case_sensitive=False,
+    ),
+    help=(
+        "Minimum confidence floor. Uses the canonical W547 7-tier ordering "
+        "(critical > error == high > warning > medium > low > info). Detector "
+        "emits high/medium/low today; canonical aliases rank via the same "
+        "severity_rank() comparator."
+    ),
 )
 @click.option(
     "--no-unrouted",
@@ -608,6 +748,10 @@ def orphan_routes_cmd(ctx, limit, confidence_filter, skip_unrouted):
     Parses routes/api.php and routes/web.php, extracts route definitions,
     then searches the codebase for references to each route's path segments.
 
+    Unlike ``api-drift`` (which compares PHP model fields against TypeScript
+    type definitions) and ``over-fetch`` (which detects models exposing too
+    many fields), this command finds routes with zero frontend callers.
+
     Confidence levels:
 
     \b
@@ -619,6 +763,7 @@ def orphan_routes_cmd(ctx, limit, confidence_filter, skip_unrouted):
     Also reports public controller methods that are not mapped to any route.
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
+    sarif_mode = ctx.obj.get("sarif") if ctx.obj else False
     ensure_index()
 
     project_root = find_project_root()
@@ -630,28 +775,62 @@ def orphan_routes_cmd(ctx, limit, confidence_filter, skip_unrouted):
     unrouted = result["unrouted_methods"]
     routes_total = result["routes_total"]
     routes_with_consumers = result["routes_with_consumers"]
+    no_routes_message = (
+        "No routes found. Ensure routes/api.php or routes/web.php exist and the roam index is up to date."
+        if routes_total == 0
+        else None
+    )
 
-    # Apply confidence filter if requested
+    # Apply confidence floor — W1005-followup-D: equality → floor via
+    # canonical severity_rank(). Detector emits {high, medium, low}; the
+    # Click Choice accepts the full W547 7-tier. Floor keeps an orphan when
+    # ``severity_rank(o.confidence) >= severity_rank(confidence_filter)``.
     if confidence_filter:
-        orphans = [o for o in orphans if o["confidence"] == confidence_filter.lower()]
+        _floor_rank = severity_rank(confidence_filter)
+        orphans = [o for o in orphans if severity_rank(o["confidence"]) >= _floor_rank]
+
+    # --- SARIF output (W1227) -------------------------------------------
+    # SARIF surfaces the closed-enum confidence rule catalogue
+    # (single rule: orphan-route) even on a clean / no-orphans scan so
+    # CI consumers see the rule vocabulary regardless of whether any
+    # finding fired. The ``used`` bucket is filtered upstream by
+    # ``orphan_routes_to_sarif`` (not actionable — has a frontend
+    # consumer).
+    if sarif_mode:
+        from roam.output.sarif import orphan_routes_to_sarif, write_sarif
+
+        click.echo(
+            write_sarif(
+                orphan_routes_to_sarif(
+                    orphans,
+                    disclosures=[no_routes_message] if no_routes_message else None,
+                )
+            )
+        )
+        return
 
     n_high = sum(1 for o in orphans if o["confidence"] == "high")
     n_medium = sum(1 for o in orphans if o["confidence"] == "medium")
     n_low = sum(1 for o in orphans if o["confidence"] == "low")
 
     if routes_total == 0:
-        msg = "No routes found. Ensure routes/api.php or routes/web.php exist and the roam index is up to date."
+        msg = no_routes_message or "No routes found."
         if json_mode:
             click.echo(
                 to_json(
                     json_envelope(
                         "orphan-routes",
-                        summary={"verdict": "no routes found", "error": msg},
+                        summary={
+                            "verdict": "no routes found",
+                            "error": msg,
+                            "partial_success": True,
+                            "state": "no_routes",
+                        },
                     )
                 )
             )
         else:
-            click.echo(msg)
+            click.echo(f"VERDICT: no routes found — {msg}")
         return
 
     # --- JSON output ---

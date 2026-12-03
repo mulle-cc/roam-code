@@ -12,14 +12,23 @@ Usage:
     roam agent-export --format codex --write        # CODEX.md
     roam agent-export --profile gemini --bundle --write  # AGENTS.md + GEMINI.md
     roam agent-export -o path/OUT.md                # write to specific file
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because agent-export outputs are agent-context Markdown synthesis
+— not per-location violations. SARIF is reserved for findings with
+file:line coordinates; agent-export's primary deliverable is the
+agent-context Markdown document. See action.yml _SUPPORTED_SARIF allowlist
++ W1175-RESEARCH Bucket C propagation plan + W1148 audit memo.
 """
 
 from __future__ import annotations
 
 import os
+from collections import Counter
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index
 from roam.db.connection import find_project_root, open_db
 from roam.output.formatter import json_envelope, to_json
@@ -126,8 +135,10 @@ def _gather_stats(conn):
         row = conn.execute("SELECT SUM(line_count) FROM symbol_metrics").fetchone()
         if row and row[0]:
             loc_estimate = row[0]
-    except Exception:
-        pass
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_agent_export:loc_estimate", _exc)
 
     return {
         "files": file_count,
@@ -188,7 +199,11 @@ def _gather_key_files(conn, limit=15):
         results.append(
             {
                 "path": r["path"],
-                "pagerank": round(r["max_pr"] or 0, 4),
+                # W-dogfood (W336 sibling): 6-decimal precision —
+                # `max_pr` is the MAX symbol-level PR per file. On
+                # 5K+ symbol graphs the per-node PR floor is ~1.4e-05,
+                # so 4-decimal rounding zeroes ~72% of nonzero values.
+                "pagerank": round(r["max_pr"] or 0, 6),
                 "fan_in": r["max_in"] or 0,
                 "symbols": r["sym_count"],
             }
@@ -211,7 +226,10 @@ def _gather_entry_points(conn, limit=10):
             (limit,),
         ).fetchall()
         return [{"path": r["path"], "symbols": r["sym_count"]} for r in rows]
-    except Exception:
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_agent_export:entry_points", _exc)
         return []
 
 
@@ -241,7 +259,10 @@ def _gather_hotspots(conn, limit=10):
                 }
             )
         return results
-    except Exception:
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_agent_export:hotspots", _exc)
         return []
 
 
@@ -252,7 +273,10 @@ def _gather_test_info(conn):
         total_files = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
         test_files = conn.execute("SELECT COUNT(*) FROM files WHERE file_role = 'test'").fetchone()[0]
         source_files = conn.execute("SELECT COUNT(*) FROM files WHERE file_role = 'source'").fetchone()[0]
-    except Exception:
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_agent_export:test_info_counts", _exc)
         total_files = 0
         test_files = 0
         source_files = 0
@@ -266,8 +290,10 @@ def _gather_test_info(conn):
             parts = p.split("/")
             if len(parts) > 1:
                 test_dirs.add(parts[0])
-    except Exception:
-        pass
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_agent_export:test_dirs", _exc)
 
     # Detect test naming convention
     test_patterns = set()
@@ -291,8 +317,10 @@ def _gather_test_info(conn):
                 test_patterns.add("*Test.java")
             elif basename.endswith("_spec.rb"):
                 test_patterns.add("*_spec.rb")
-    except Exception:
-        pass
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_agent_export:test_patterns", _exc)
 
     return {
         "total_files": total_files,
@@ -304,13 +332,25 @@ def _gather_test_info(conn):
 
 
 def _gather_health(conn):
-    """Lightweight health summary without full graph computation."""
+    """Lightweight health summary without full graph computation.
+
+    W17.2 / Pattern 3c: overrides ``cycles`` and ``god_components`` with
+    the canonical numbers from ``roam.quality.cycles`` and
+    ``roam.quality.god_components`` so agent-export, health, and
+    describe always agree. The raw ``metrics_history`` numbers are kept
+    as ``cycles_raw`` / ``god_components_raw`` for backward compatibility.
+    """
     from roam.commands.metrics_history import collect_metrics
+    from roam.quality.cycles import cycles_summary
+    from roam.quality.god_components import god_components
 
     try:
-        return collect_metrics(conn)
-    except Exception:
-        return {
+        m = collect_metrics(conn)
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_agent_export:health_metrics", _exc)
+        m = {
             "health_score": None,
             "cycles": 0,
             "god_components": 0,
@@ -318,6 +358,28 @@ def _gather_health(conn):
             "layer_violations": 0,
             "tangle_ratio": 0,
         }
+    try:
+        csum = cycles_summary(conn)
+        m["cycles_raw"] = m.get("cycles", 0)
+        m["cycles"] = csum.actionable
+        m["cycles_total"] = csum.total
+        m["cycles_actionable"] = csum.actionable
+        m["cycles_informational"] = csum.informational
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_agent_export:cycles_summary", _exc)
+    try:
+        gsum = god_components(conn)
+        m["god_components_raw"] = m.get("god_components", 0)
+        m["god_components"] = gsum.total
+        m["god_components_critical"] = gsum.critical
+        m["god_components_actionable"] = gsum.actionable
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_agent_export:god_components", _exc)
+    return m
 
 
 def _gather_layers(conn):
@@ -352,10 +414,7 @@ def _gather_layers(conn):
                 f"WHERE s.id IN ({ph})",
                 sym_list,
             ).fetchall()
-            dirs = {}
-            for r in dir_rows:
-                d = r["dir"]
-                dirs[d] = dirs.get(d, 0) + 1
+            dirs = Counter(r["dir"] for r in dir_rows)
             top_dirs = sorted(dirs.items(), key=lambda x: -x[1])[:3]
             results.append(
                 {
@@ -365,7 +424,10 @@ def _gather_layers(conn):
                 }
             )
         return results
-    except Exception:
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_agent_export:layers", _exc)
         return []
 
 
@@ -385,7 +447,10 @@ def _gather_clusters(conn, limit=8):
             }
             for r in rows
         ]
-    except Exception:
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_agent_export:clusters", _exc)
         return []
 
 
@@ -397,7 +462,10 @@ def _detect_build_command(conn):
         for r in rows:
             name = os.path.basename(r["path"]).lower()
             file_names.add(name)
-    except Exception:
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_agent_export:build_command", _exc)
         return None, None
 
     build_cmd = None
@@ -442,7 +510,10 @@ def _detect_frameworks(conn):
         frameworks = _detect_frameworks(conn)
         build_tool = _detect_build(conn)
         return frameworks, build_tool
-    except Exception:
+    except Exception as _exc:  # noqa: BLE001 — defensive
+        from roam.observability import log_swallowed
+
+        log_swallowed("cmd_agent_export:frameworks", _exc)
         return [], None
 
 
@@ -620,11 +691,21 @@ def _write_with_preserve(filepath, content):
     If the file already contains the auto-generated markers, only the
     section between markers is replaced.  Manual content before/after the
     markers is preserved.
+
+    Writes go through :func:`atomic_write_text` so an interrupted write
+    can NEVER truncate the user's manual content sitting outside the
+    markers — the temp file is replaced atomically or not at all.
     """
+    from roam.atomic_io import atomic_write_text
+
     if os.path.exists(filepath):
         try:
-            existing = open(filepath, "r", encoding="utf-8").read()
-        except Exception:
+            with open(filepath, "r", encoding="utf-8") as _fh:
+                existing = _fh.read()
+        except Exception as _exc:  # noqa: BLE001 — defensive
+            from roam.observability import log_swallowed
+
+            log_swallowed("cmd_agent_export:read_existing", _exc)
             existing = ""
 
         start_idx = existing.find(_MARKER_START)
@@ -663,12 +744,10 @@ def _write_with_preserve(filepath, content):
                 parts.append(after)
 
             final = "\n".join(parts) + "\n"
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.write(final)
+            atomic_write_text(filepath, final)
             return
     # No existing markers or no existing file -- write fresh
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write(content)
+    atomic_write_text(filepath, content)
 
 
 # ---------------------------------------------------------------------------
@@ -676,6 +755,20 @@ def _write_with_preserve(filepath, content):
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="agent-export",
+    category="getting-started",
+    summary="Generate an AI agent context file from the roam index",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=True,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("agent-export")
 @click.option("--output", "-o", default=None, type=click.Path(), help="Output file path (default: stdout)")
 @click.option(
@@ -698,14 +791,24 @@ def _write_with_preserve(filepath, content):
     is_flag=True,
     help="Write directly to project root (CLAUDE/AGENTS/CODEX/GEMINI/.cursorrules)",
 )
+@click.option(
+    "--brief",
+    "brief_mode",
+    is_flag=True,
+    help="emit a compact summary (top-level fields only) instead of the full agent doc.",
+)
 @click.pass_context
-def agent_export(ctx, output, fmt, profile, bundle, write_flag):
+def agent_export_cmd(ctx, output, fmt, profile, bundle, write_flag, brief_mode):
     """Generate an AI agent context file from the roam index.
 
     Produces a concise markdown document with architecture, key files,
     entry points, hotspots, test patterns, and health summary -- designed
     to be placed in the project root as CLAUDE.md, AGENTS.md, or
     .cursorrules for instant AI agent comprehension.
+
+    Unlike ``context`` (which returns ad-hoc file + line ranges for a
+    specific symbol), this command writes a persistent project-wide
+    context document for AI agents.
 
     \b
     Examples:
@@ -718,9 +821,19 @@ def agent_export(ctx, output, fmt, profile, bundle, write_flag):
     json_mode = ctx.obj.get("json") if ctx.obj else False
     formats = _resolve_target_formats(fmt, profile, bundle)
     if output and len(formats) > 1:
-        raise click.UsageError("--output supports a single format. Remove --bundle or set --format explicitly.")
+        from roam.output.errors import INVALID_OPTIONS, structured_usage_error
+
+        raise structured_usage_error(
+            INVALID_OPTIONS,
+            "--output supports a single format. Remove --bundle or set --format explicitly.",
+        )
     if bundle and not write_flag and not json_mode:
-        raise click.UsageError("--bundle requires --write (or --json for planning output).")
+        from roam.output.errors import MISSING_REQUIRED_ARG, structured_usage_error
+
+        raise structured_usage_error(
+            MISSING_REQUIRED_ARG,
+            "--bundle requires --write (or --json for planning output).",
+        )
 
     ensure_index()
     root = find_project_root()
@@ -766,6 +879,42 @@ def agent_export(ctx, output, fmt, profile, bundle, write_flag):
 
     # JSON output
     if json_mode:
+        envelope_kwargs = dict(
+            format=formats[0],
+            formats=formats,
+            profile=profile,
+            bundle=bundle,
+            project_name=project_name,
+        )
+        if not brief_mode:
+            # full payload only when --brief is OFF.
+            envelope_kwargs.update(
+                languages=languages,
+                stats=stats,
+                directory_layout=layout,
+                key_files=key_files,
+                entry_points=entry_points,
+                hotspots=hotspots,
+                test_info=test_info,
+                health_summary=(
+                    {
+                        "score": health.get("health_score"),
+                        "cycles": health.get("cycles", 0),
+                        "cycles_total": health.get("cycles_total", health.get("cycles", 0)),
+                        "cycles_actionable": health.get("cycles_actionable", health.get("cycles", 0)),
+                        "cycles_definition": (__import__("roam.quality.cycles", fromlist=["definition"]).definition()),
+                        "god_components": health.get("god_components", 0),
+                        "god_components_definition": (
+                            __import__("roam.quality.god_components", fromlist=["definition"]).definition()
+                        ),
+                        "dead_exports": health.get("dead_exports", 0),
+                    }
+                    if health
+                    else None
+                ),
+                layers=layers,
+                clusters=clusters,
+            )
         click.echo(
             to_json(
                 json_envelope(
@@ -779,40 +928,68 @@ def agent_export(ctx, output, fmt, profile, bundle, write_flag):
                         "sections": section_count,
                         "files": stats["files"],
                         "symbols": stats["symbols"],
+                        "brief": brief_mode,
                     },
-                    format=formats[0],
-                    formats=formats,
-                    profile=profile,
-                    bundle=bundle,
-                    project_name=project_name,
-                    languages=languages,
-                    stats=stats,
-                    directory_layout=layout,
-                    key_files=key_files,
-                    entry_points=entry_points,
-                    hotspots=hotspots,
-                    test_info=test_info,
-                    health_summary={
-                        "score": health.get("health_score"),
-                        "cycles": health.get("cycles", 0),
-                        "god_components": health.get("god_components", 0),
-                        "dead_exports": health.get("dead_exports", 0),
-                    }
-                    if health
-                    else None,
-                    layers=layers,
-                    clusters=clusters,
+                    **envelope_kwargs,
                 )
             )
         )
         return
+
+    brief_content = (
+        f"# {project_name}\n{_MARKER_START}\n\n"
+        f"Format: {', '.join(formats)}\n"
+        f"Profile: {profile or 'generic'}\n"
+        f"Bundle: {bundle}\n"
+        f"Files: {stats['files']}\nSymbols: {stats['symbols']}\n"
+        f"{_MARKER_END}\n"
+    )
 
     # Determine where to write
     if write_flag:
         written: list[str] = []
         total_bytes = 0
         for target_fmt in formats:
-            content = _generate_markdown(
+            content = (
+                brief_content
+                if brief_mode
+                else _generate_markdown(
+                    project_name,
+                    target_fmt,
+                    languages,
+                    stats,
+                    layout,
+                    key_files,
+                    entry_points,
+                    hotspots,
+                    test_info,
+                    health,
+                    layers,
+                    clusters,
+                    build_cmd,
+                    test_cmd,
+                    frameworks,
+                    build_tool,
+                )
+            )
+            filename = _OUTPUT_FILENAMES[target_fmt]
+            filepath = str(root / filename)
+            _write_with_preserve(filepath, content)
+            written.append(filename)
+            total_bytes += len(content.encode("utf-8"))
+
+        size_kb = round(total_bytes / 1024, 1)
+        click.echo(f"VERDICT: {verdict}")
+        if len(written) == 1:
+            click.echo(f"Wrote {written[0]} ({size_kb} KB, {section_count} sections)")
+        else:
+            click.echo(f"Wrote bundle: {', '.join(written)} ({size_kb} KB total, {section_count} sections each)")
+    elif output:
+        target_fmt = formats[0]
+        content = (
+            brief_content
+            if brief_mode
+            else _generate_markdown(
                 project_name,
                 target_fmt,
                 languages,
@@ -830,37 +1007,6 @@ def agent_export(ctx, output, fmt, profile, bundle, write_flag):
                 frameworks,
                 build_tool,
             )
-            filename = _OUTPUT_FILENAMES[target_fmt]
-            filepath = str(root / filename)
-            _write_with_preserve(filepath, content)
-            written.append(filename)
-            total_bytes += len(content.encode("utf-8"))
-
-        size_kb = round(total_bytes / 1024, 1)
-        click.echo(f"VERDICT: {verdict}")
-        if len(written) == 1:
-            click.echo(f"Wrote {written[0]} ({size_kb} KB, {section_count} sections)")
-        else:
-            click.echo(f"Wrote bundle: {', '.join(written)} ({size_kb} KB total, {section_count} sections each)")
-    elif output:
-        target_fmt = formats[0]
-        content = _generate_markdown(
-            project_name,
-            target_fmt,
-            languages,
-            stats,
-            layout,
-            key_files,
-            entry_points,
-            hotspots,
-            test_info,
-            health,
-            layers,
-            clusters,
-            build_cmd,
-            test_cmd,
-            frameworks,
-            build_tool,
         )
         _write_with_preserve(output, content)
         size_kb = round(len(content.encode("utf-8")) / 1024, 1)
@@ -868,23 +1014,27 @@ def agent_export(ctx, output, fmt, profile, bundle, write_flag):
         click.echo(f"Wrote {output} ({size_kb} KB, {section_count} sections)")
     else:
         target_fmt = formats[0]
-        content = _generate_markdown(
-            project_name,
-            target_fmt,
-            languages,
-            stats,
-            layout,
-            key_files,
-            entry_points,
-            hotspots,
-            test_info,
-            health,
-            layers,
-            clusters,
-            build_cmd,
-            test_cmd,
-            frameworks,
-            build_tool,
+        content = (
+            brief_content
+            if brief_mode
+            else _generate_markdown(
+                project_name,
+                target_fmt,
+                languages,
+                stats,
+                layout,
+                key_files,
+                entry_points,
+                hotspots,
+                test_info,
+                health,
+                layers,
+                clusters,
+                build_cmd,
+                test_cmd,
+                frameworks,
+                build_tool,
+            )
         )
         click.echo(f"VERDICT: {verdict}\n")
         click.echo(content)

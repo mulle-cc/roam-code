@@ -47,7 +47,6 @@ COMMANDS_WITH_JSON = [
     "split",
     "risk",
     "why",
-    "trend",
     "coverage-gaps",
     "report",
     "complexity",
@@ -58,6 +57,7 @@ COMMANDS_WITH_JSON = [
     "breaking",
     "safe-zones",
     "doc-staleness",
+    "doc-drift",
     "docs-coverage",
     "fn-coupling",
     "alerts",
@@ -67,7 +67,6 @@ COMMANDS_WITH_JSON = [
     "guard",
     "agent-plan",
     "agent-context",
-    "snapshot",
     "describe",
     "trace",
     "owner",
@@ -107,40 +106,77 @@ COMMAND_ARGS = {
     "fan": ["symbol"],
 }
 
-# Commands that are known to be fragile in the minimal test environment
-# (e.g. need real git history, multiple snapshots, test files, etc.)
-# These are marked xfail(strict=False) so they don't block the suite.
+# Commands that genuinely cannot satisfy the JSON envelope contract on
+# the minimal `python_project` fixture (no rich git history, no staged
+# changes, no test-coverage map, no PR context). Membership dispatches an
+# imperative ``pytest.xfail()`` inside each parametrized test — which is
+# always non-strict, hence the ratchet immediately below the set.
+#
+# **Audit history**: this set was originally 28 entries (v11.x). The
+# DOG.4 audit (2026-04-29) ran ``pytest --runxfail`` against the suite
+# and found that 20 of those entries actually pass cleanly now —
+# they were defensive xfails that never got pruned. v13.10 found two
+# more (``diff``, ``pr-risk``) had gone stale since, and replaced the
+# periodic hand audit with ``test_fragile_commands_allowlist_is_not_stale``
+# so real regressions in these commands get caught instead of silently
+# xfailed forever.
 FRAGILE_COMMANDS = {
-    "affected-tests",  # needs staged changes or a target with test coverage
-    "trace",  # needs two connected symbols found by exact name
-    "trend",  # needs multiple snapshots
-    "diff",  # needs uncommitted changes
-    "pr-risk",  # needs uncommitted changes or PR context
-    "snapshot",  # snapshot creation may vary
+    # ``affected-tests`` was pruned on 2026-10-14: it now satisfies the JSON
+    # envelope contract on the minimal fixture (flagged by
+    # test_fragile_commands_allowlist_is_not_stale below).
     "coverage-gaps",  # needs test file mapping
-    "doc-staleness",  # needs docstrings with stale references
-    "breaking",  # needs public API changes
-    "deps",  # symbol resolution may fail in minimal project
-    "uses",  # symbol resolution may fail in minimal project
-    "fan",  # symbol resolution may fail in minimal project
-    "impact",  # symbol resolution may fail in minimal project
-    "context",  # symbol resolution may fail in minimal project
-    "safe-delete",  # symbol resolution may fail in minimal project
-    "why",  # symbol resolution may fail in minimal project
-    "preflight",  # symbol resolution may fail in minimal project
-    "guard",  # symbol resolution may fail in minimal project
-    "diagnose",  # symbol resolution may fail in minimal project
-    "sketch",  # may need specific project structure
-    "symbol",  # symbol resolution may fail in minimal project
+    "deps",  # symbol resolution against minimal `models`/`service`/`utils`
     "report",  # may need specific report config or flags
-    "owner",  # file may not be in index
-    "describe",  # may need specific project structure
-    "test-map",  # needs test files
-    "fitness",  # may need specific project conditions
-    "safe-zones",  # needs a valid file/module target
-    "test-map",  # needs test file mapping
-    "module",  # needs module-level analysis
+    # ``dead`` was xfailed in v11.x because its summary envelope was
+    # missing ``verdict``. v12.x added the verdict field; --runxfail
+    # confirms all four parametrized tests pass on the minimal
+    # fixture. Removed from the fragile set in v12.12.2.
+    # ``diff`` and ``pr-risk`` were pruned in v13.10 — see
+    # test_fragile_commands_allowlist_is_not_stale below, which now
+    # enforces mechanically what the DOG.4 audit had to do by hand.
 }
+
+
+def _envelope_contract_holds(cli_runner, project, cmd) -> bool:
+    """Return True when ``cmd`` fully satisfies the JSON envelope contract.
+
+    Mirrors the assertions in ``test_json_envelope_contract`` without
+    raising, so the staleness ratchet below can probe an allowlisted
+    command without tripping its own xfail.
+    """
+    try:
+        result = _invoke_json(cli_runner, project, cmd)
+        if result.exit_code != 0:
+            return False
+        assert_json_envelope(json.loads(result.output), command=cmd)
+    except Exception:  # noqa: BLE001 — any failure means "still fragile"
+        return False
+    return True
+
+
+def test_fragile_commands_allowlist_is_not_stale(cli_runner, indexed_project):
+    """Every FRAGILE_COMMANDS entry must STILL fail the envelope contract.
+
+    ``pytest.xfail()`` is imperative, so it is always non-strict — unlike a
+    ``@pytest.mark.xfail(strict=True)`` marker it absorbs BOTH outcomes and
+    reports "expected failure" whether the command is broken or fixed. The
+    ``xfail_strict = true`` setting in pyproject.toml does not reach it
+    either; that option only governs markers. So an entry here can go stale
+    and nothing ever says so: the DOG.4 audit (2026-04-29) had to discover
+    by hand that 20 of 28 entries were dead weight, and by v13.10 two more
+    (``diff``, ``pr-risk``) had silently gone stale the same way.
+
+    This test replaces that periodic manual ``--runxfail`` sweep with a
+    ratchet: fixing a fragile command now FAILS here until the entry is
+    pruned, which is exactly the unexpected-pass signal strict xfail gives
+    for the marker-based ones.
+    """
+    stale = sorted(cmd for cmd in FRAGILE_COMMANDS if _envelope_contract_holds(cli_runner, indexed_project, cmd))
+    assert not stale, (
+        f"FRAGILE_COMMANDS entries that now satisfy the JSON envelope contract: {stale}. "
+        f"Remove them from the allowlist in {__file__} so real regressions in these "
+        f"commands are caught instead of silently xfailed forever."
+    )
 
 
 # ============================================================================
@@ -176,6 +212,139 @@ def cli_runner():
     from click.testing import CliRunner
 
     return CliRunner()
+
+
+# W346: All 244 parametric envelope tests are read-only against the
+# indexed project — they invoke commands with --json and validate the
+# envelope shape. Re-indexing on every test (the conftest function-scoped
+# `indexed_project`) costs ~2s × 244 = ~9 minutes serial. By overriding
+# the fixture at module scope here, the project is built and indexed once
+# per worker, dropping the file from ~533s to well under 2 minutes.
+# Other test files keep the function-scoped fixture from conftest.
+@pytest.fixture(scope="module")
+def indexed_project(tmp_path_factory):
+    """Module-scoped indexed Python project for envelope-contract tests.
+
+    Mirrors the conftest python_project layout but builds and indexes
+    once per module. Safe because every test in this file is read-only.
+    """
+    import textwrap
+
+    proj = tmp_path_factory.mktemp("json_contracts_proj")
+    (proj / ".gitignore").write_text(".roam/\n", encoding="utf-8")
+    src = proj / "src"
+    src.mkdir()
+
+    (src / "models.py").write_text(
+        textwrap.dedent(
+            '''\
+            class User:
+                """A user model."""
+                def __init__(self, name, email):
+                    self.name = name
+                    self.email = email
+
+                def display_name(self):
+                    return self.name.title()
+
+                def validate_email(self):
+                    return "@" in self.email
+
+
+            class Admin(User):
+                """An admin user."""
+                def __init__(self, name, email, role="admin"):
+                    super().__init__(name, email)
+                    self.role = role
+
+                def promote(self, user):
+                    pass
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (src / "service.py").write_text(
+        textwrap.dedent(
+            '''\
+            from models import User, Admin
+
+
+            def create_user(name, email):
+                """Create a new user."""
+                user = User(name, email)
+                if not user.validate_email():
+                    raise ValueError("Invalid email")
+                return user
+
+
+            def get_display(user):
+                """Get display name."""
+                return user.display_name()
+
+
+            def unused_helper():
+                """This function is never called (dead code)."""
+                return 42
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (src / "utils.py").write_text(
+        textwrap.dedent(
+            '''\
+            def format_name(first, last):
+                """Format a full name."""
+                return f"{first} {last}"
+
+
+            def parse_email(raw):
+                """Parse an email address."""
+                if "@" not in raw:
+                    return None
+                parts = raw.split("@")
+                return {"user": parts[0], "domain": parts[1]}
+
+
+            UNUSED_CONSTANT = "never_referenced"
+            '''
+        ),
+        encoding="utf-8",
+    )
+
+    import os
+    import subprocess
+
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "t@t.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "t@t.com",
+    }
+    subprocess.run(["git", "init"], cwd=str(proj), capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=str(proj), capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(proj), capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=str(proj), capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"],
+        cwd=str(proj),
+        capture_output=True,
+        env=env,
+    )
+
+    from click.testing import CliRunner
+
+    from roam.cli import cli
+
+    runner = CliRunner()
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(str(proj))
+        result = runner.invoke(cli, ["index"], catch_exceptions=False)
+    finally:
+        os.chdir(old_cwd)
+    assert result.exit_code == 0, f"roam index failed:\n{result.output}"
+    return proj
 
 
 # ============================================================================

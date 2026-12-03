@@ -1,4 +1,14 @@
-"""Show and validate the roam JSON envelope schema."""
+"""Show and validate the roam JSON envelope schema.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because schema outputs are invocation-scoped schema-structure
+enumerations (envelope shape metadata + per-envelope ``--validate``
+verdicts) — not per-location code violations. Validation results
+describe the JSON-envelope contract itself, not user source code. See
+``cmd_rules_validate`` for the parallel validator-not-detector
+disclosure pattern + action.yml _SUPPORTED_SARIF allowlist + W1192
+audit memo + W1221-audit memo.
+"""
 
 from __future__ import annotations
 
@@ -6,10 +16,25 @@ import json as _json
 
 import click
 
+from roam.capability import roam_capability
 from roam.output.formatter import json_envelope, to_json
 from roam.output.schema_registry import get_schema_info, validate_envelope
 
 
+@roam_capability(
+    name="schema",
+    category="getting-started",
+    summary="Show the roam JSON envelope schema and validate output files",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=False,
+    ai_safe=True,
+    requires_index=False,
+)
 @click.command("schema")
 @click.option(
     "--validate",
@@ -21,7 +46,12 @@ from roam.output.schema_registry import get_schema_info, validate_envelope
 @click.option("--changelog", "show_changelog", is_flag=True, help="Show the schema changelog.")
 @click.pass_context
 def schema_cmd(ctx, validate_file, show_changelog):
-    """Show the roam JSON envelope schema and validate output files."""
+    """Show the roam JSON envelope schema and validate output files.
+
+    Unlike other commands that produce JSON envelope output, this command
+    inspects and validates the envelope schema itself. Use ``--validate FILE``
+    to check a JSON file against the envelope specification.
+    """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     schema = get_schema_info()
 

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
+from pathlib import Path
 
 from roam.commands.resolve import find_symbol
-from roam.refactor.codegen import detect_language, generate_import
+from roam.index.parser import detect_language
+from roam.observability import log_swallowed
+from roam.refactor.codegen import generate_import
 
 
 def _read_file(path: str) -> list[str]:
@@ -24,19 +28,6 @@ def _write_file(path: str, lines: list[str]) -> None:
     with open(path, "w", encoding="utf-8") as f:
         for line in lines:
             f.write(line + "\n")
-
-
-def _find_callers(conn, symbol_id: int) -> list[dict]:
-    """Find all symbols that call or import the given symbol."""
-    rows = conn.execute(
-        "SELECT DISTINCT s.*, f.path as file_path, e.kind as edge_kind "
-        "FROM edges e "
-        "JOIN symbols s ON e.source_id = s.id "
-        "JOIN files f ON s.file_id = f.id "
-        "WHERE e.target_id = ?",
-        (symbol_id,),
-    ).fetchall()
-    return [dict(r) for r in rows]
 
 
 def _find_files_referencing(conn, symbol_id: int) -> list[str]:
@@ -75,6 +66,115 @@ def _module_name_from_path(path: str) -> str:
     base = os.path.basename(path)
     name, _ = os.path.splitext(base)
     return name
+
+
+def _plan_caller_import_rewrites_to_preserve_reachability(
+    referencing_files: list[str],
+    source_file: str,
+    sym_actual_name: str,
+    old_module: str,
+    new_module: str,
+) -> tuple[list[dict], list[str]]:
+    """Plan caller import rewrites so moved symbols remain reachable."""
+    files_modified = []
+    warnings = []
+    for ref_file in referencing_files:
+        if ref_file == source_file:
+            continue
+        ref_lines = _read_file(ref_file)
+        import_idx = _find_import_line(ref_lines, sym_actual_name)
+        if import_idx is None:
+            warnings.append(
+                f"caller {ref_file} references {sym_actual_name} but no import "
+                f"line was found to rewrite — manual review required"
+            )
+            continue
+        old_line = ref_lines[import_idx]
+        new_line = _rewrite_import(old_line, old_module, new_module)
+        if old_line != new_line:
+            files_modified.append(
+                {
+                    "path": ref_file,
+                    "action": "MODIFY",
+                    "changes": [
+                        {
+                            "type": "replace",
+                            "line_start": import_idx + 1,
+                            "line_end": import_idx + 1,
+                            "old_text": old_line,
+                            "new_text": new_line,
+                        }
+                    ],
+                }
+            )
+    return files_modified, warnings
+
+
+@dataclass(frozen=True)
+class _MoveApplyPlan:
+    """Precomputed state needed to apply a move mutation."""
+
+    source_file: str
+    source_lines: list[str]
+    start_idx: int
+    end_idx: int
+    target_file: str
+    target_lines: list[str]
+    symbol_lines: list[str]
+    sym: dict
+    old_module: str
+    new_module: str
+    referencing_files: list[str]
+
+
+@dataclass(frozen=True)
+class ExtractSymbolRequest:
+    """Input needed to extract lines into a new symbol."""
+
+    source_symbol: str
+    line_start: int
+    line_end: int
+    new_name: str
+
+
+_EXTRACT_LEGACY_REQUIRED_ARG_COUNT = 3
+_EXTRACT_LEGACY_WITH_DRY_RUN_ARG_COUNT = _EXTRACT_LEGACY_REQUIRED_ARG_COUNT + 1
+
+
+def _normalize_extract_request(
+    request: ExtractSymbolRequest | str, request_args: tuple[object, ...], dry_run: bool
+) -> tuple[ExtractSymbolRequest, bool]:
+    """Support the request object while preserving the legacy call shape."""
+    if isinstance(request, ExtractSymbolRequest):
+        if request_args:
+            raise TypeError("ExtractSymbolRequest cannot be combined with positional extract arguments")
+        return request, dry_run
+
+    if not isinstance(request, str):
+        raise TypeError("extract_symbol() expects a source symbol name or ExtractSymbolRequest")
+    if len(request_args) not in (
+        _EXTRACT_LEGACY_REQUIRED_ARG_COUNT,
+        _EXTRACT_LEGACY_WITH_DRY_RUN_ARG_COUNT,
+    ):
+        raise TypeError(
+            "extract_symbol() expects ExtractSymbolRequest or source_symbol, line_start, line_end, new_name"
+        )
+
+    line_start, line_end, new_name = request_args[:_EXTRACT_LEGACY_REQUIRED_ARG_COUNT]
+    if not isinstance(line_start, int) or isinstance(line_start, bool):
+        raise TypeError("line_start must be an integer")
+    if not isinstance(line_end, int) or isinstance(line_end, bool):
+        raise TypeError("line_end must be an integer")
+    if not isinstance(new_name, str):
+        raise TypeError("new_name must be a string")
+
+    if len(request_args) == _EXTRACT_LEGACY_WITH_DRY_RUN_ARG_COUNT:
+        positional_dry_run = request_args[_EXTRACT_LEGACY_REQUIRED_ARG_COUNT]
+        if not isinstance(positional_dry_run, bool):
+            raise TypeError("dry_run must be a boolean")
+        dry_run = positional_dry_run
+
+    return ExtractSymbolRequest(request, line_start, line_end, new_name), dry_run
 
 
 def move_symbol(conn, symbol_name: str, target_file: str, dry_run: bool = True) -> dict:
@@ -193,30 +293,15 @@ def move_symbol(conn, symbol_name: str, target_file: str, dry_run: bool = True) 
 
     # 3. Caller files: rewrite imports
     referencing_files = _find_files_referencing(conn, sym["id"])
-    for ref_file in referencing_files:
-        if ref_file == source_file:
-            continue
-        ref_lines = _read_file(ref_file)
-        import_idx = _find_import_line(ref_lines, sym_actual_name)
-        if import_idx is not None:
-            old_line = ref_lines[import_idx]
-            new_line = _rewrite_import(old_line, old_module, new_module)
-            if old_line != new_line:
-                files_modified.append(
-                    {
-                        "path": ref_file,
-                        "action": "MODIFY",
-                        "changes": [
-                            {
-                                "type": "replace",
-                                "line_start": import_idx + 1,
-                                "line_end": import_idx + 1,
-                                "old_text": old_line,
-                                "new_text": new_line,
-                            }
-                        ],
-                    }
-                )
+    ref_files_modified, ref_warnings = _plan_caller_import_rewrites_to_preserve_reachability(
+        referencing_files,
+        source_file,
+        sym_actual_name,
+        old_module,
+        new_module,
+    )
+    files_modified.extend(ref_files_modified)
+    warnings.extend(ref_warnings)
 
     result = {
         "operation": "move",
@@ -229,63 +314,226 @@ def move_symbol(conn, symbol_name: str, target_file: str, dry_run: bool = True) 
     }
 
     if not dry_run:
-        _apply_move(
-            source_file,
-            source_lines,
-            start_idx,
-            end_idx,
-            target_file,
-            target_lines,
-            symbol_lines,
-            conn,
-            sym,
-            old_module,
-            new_module,
-            referencing_files,
-        )
+        try:
+            _apply_move(
+                _MoveApplyPlan(
+                    source_file=source_file,
+                    source_lines=source_lines,
+                    start_idx=start_idx,
+                    end_idx=end_idx,
+                    target_file=target_file,
+                    target_lines=target_lines,
+                    symbol_lines=symbol_lines,
+                    sym=sym,
+                    old_module=old_module,
+                    new_module=new_module,
+                    referencing_files=referencing_files,
+                )
+            )
+        except OSError as e:
+            unrestored = getattr(e, "unrestored_files", [])
+            recovery = "restore failed for " + ", ".join(unrestored) if unrestored else "changes rolled back"
+            result["error"] = f"apply failed, {recovery}: {e}"
+            if unrestored:
+                result["unrestored_files"] = unrestored
+            result["isError"] = True
+            result["error_code"] = "APPLY_FAILED"
+            result["files_modified"] = []
+            result.setdefault("warnings", []).append(result["error"])
 
     return result
 
 
-def _apply_move(
-    source_file,
-    source_lines,
-    start_idx,
-    end_idx,
-    target_file,
-    target_lines,
-    symbol_lines,
-    conn,
-    sym,
-    old_module,
-    new_module,
-    referencing_files,
-):
-    """Actually write the move changes to disk."""
-    # Write symbol to target
-    new_target = list(target_lines)
+def _apply_move(plan: _MoveApplyPlan):
+    """Actually write the move changes to disk.
+
+    Rollback contract: if any write fails mid-way, restore every file
+    that has been written this run to its pre-apply state. Newly-created
+    target files are removed; pre-existing files are rewritten with
+    their original bytes. Then re-raise the original ``OSError`` so the
+    calling ``move_symbol`` can wrap it into a structured error envelope.
+    Without this contract, a partial failure would leave duplicate
+    definitions in the repo (target has the symbol; source still has it).
+    """
+    target_existed = os.path.isfile(plan.target_file)
+    snapshots = _build_move_snapshots(plan, target_existed)
+
+    written: list[str] = []
+    try:
+        written.append(plan.target_file)
+        _write_symbol_to_target(plan)
+        written.append(plan.source_file)
+        _remove_symbol_from_source(plan)
+        _rewrite_caller_imports(plan, written)
+    except OSError as exc:
+        unrestored = _rollback_move(written, snapshots, plan.target_file, target_existed)
+        if unrestored:
+            exc.unrestored_files = unrestored
+        raise
+
+
+def _build_move_snapshots(plan: _MoveApplyPlan, target_existed: bool) -> dict[str, bytes]:
+    """Snapshot the pre-apply state of every file the move may touch."""
+    snapshots: dict[str, bytes] = {}
+    if target_existed:
+        snapshots[plan.target_file] = Path(plan.target_file).read_bytes()
+    snapshots[plan.source_file] = Path(plan.source_file).read_bytes()
+    for ref_file in plan.referencing_files:
+        if ref_file == plan.source_file:
+            continue
+        if ref_file in snapshots:
+            continue
+        snapshots[ref_file] = Path(ref_file).read_bytes()
+    return snapshots
+
+
+def _write_symbol_to_target(plan: _MoveApplyPlan) -> str:
+    """Place the moved definition at the end of the destination file."""
+    new_target = list(plan.target_lines)
     if new_target:
         new_target.append("")
-    new_target.extend(symbol_lines)
-    _write_file(target_file, new_target)
+    new_target.extend(plan.symbol_lines)
+    _write_file(plan.target_file, new_target)
+    return plan.target_file
 
-    # Remove from source
-    new_source = source_lines[:start_idx] + source_lines[end_idx:]
-    _write_file(source_file, new_source)
 
-    # Rewrite caller imports
-    sym_name = sym["name"]
-    for ref_file in referencing_files:
-        if ref_file == source_file:
+def _remove_symbol_from_source(plan: _MoveApplyPlan) -> str:
+    """Remove the moved definition from the original source file."""
+    new_source = plan.source_lines[: plan.start_idx] + plan.source_lines[plan.end_idx :]
+    _write_file(plan.source_file, new_source)
+    return plan.source_file
+
+
+def _rewrite_caller_imports(plan: _MoveApplyPlan, written: list[str] | None = None) -> list[str]:
+    """Update imports in referencing files so they resolve to the new module."""
+    sym_name = plan.sym["name"]
+    if written is None:
+        written = []
+    for ref_file in plan.referencing_files:
+        if ref_file == plan.source_file:
             continue
         ref_lines = _read_file(ref_file)
         import_idx = _find_import_line(ref_lines, sym_name)
-        if import_idx is not None:
-            old_line = ref_lines[import_idx]
-            new_line = _rewrite_import(old_line, old_module, new_module)
-            if old_line != new_line:
-                ref_lines[import_idx] = new_line
-                _write_file(ref_file, ref_lines)
+        if import_idx is None:
+            continue
+        old_line = ref_lines[import_idx]
+        new_line = _rewrite_import(old_line, plan.old_module, plan.new_module)
+        if old_line != new_line:
+            ref_lines[import_idx] = new_line
+            written.append(ref_file)
+            _write_file(ref_file, ref_lines)
+    return written
+
+
+def _restore_move_path_preserving_primary_failure(
+    path: str,
+    snapshots: dict[str, bytes],
+    target_file: str,
+    target_existed: bool,
+) -> None:
+    """Undo one written path while the original apply error stays primary."""
+    if path == target_file and not target_existed:
+        if os.path.isfile(path):
+            os.remove(path)
+        return
+
+    original = snapshots.get(path)
+    if original is not None and (not os.path.isfile(path) or Path(path).read_bytes() != original):
+        with open(path, "wb") as stream:
+            stream.write(original)
+
+
+def _rollback_move(
+    written: list[str],
+    snapshots: dict[str, bytes],
+    target_file: str,
+    target_existed: bool,
+) -> list[str]:
+    """Restore every file that was successfully written during a failed
+    apply, in reverse order. If the target file did not exist before the
+    apply, remove it entirely so the repo has no leftover duplicate
+    definition."""
+    unrestored = []
+    for path in reversed(written):
+        try:
+            _restore_move_path_preserving_primary_failure(
+                path,
+                snapshots,
+                target_file,
+                target_existed,
+            )
+        except OSError as exc:
+            # Best-effort rollback: ignore secondary failures so the
+            # original error is what surfaces to the caller.
+            # Loud-fallback per CLAUDE.md §"Make fallback chains loud" — a
+            # failed rollback leaves the repo in a PARTIALLY-MODIFIED state;
+            # surface the lineage so the user knows which file was not
+            # restored, even though the primary OSError still propagates.
+            unrestored.append(path)
+            log_swallowed(f"refactor.transforms:apply_move:rollback:{path}", exc)
+
+    return unrestored
+
+
+def _rename_resolve_target(conn, symbol_name: str, new_name: str) -> tuple[dict | None, dict | None]:
+    """Resolve the symbol to rename. Returns ``(sym, error_envelope)``;
+    exactly one of the two is non-None. The error envelope mirrors the
+    success-envelope shape (``operation`` + ``symbol`` + ``new_name`` +
+    ``files_modified`` + ``warnings``) so consumers can read the same
+    keys on both paths."""
+    sym = find_symbol(conn, symbol_name)
+    if sym:
+        return sym, None
+    return None, {
+        "operation": "rename",
+        "symbol": symbol_name,
+        "new_name": new_name,
+        "error": f"symbol not found: {symbol_name}",
+        "files_modified": [],
+        "warnings": [f"symbol not found: {symbol_name}"],
+    }
+
+
+def _rename_scan_lines(
+    lines: list[str], sym_actual_name: str, new_name: str, *, window: tuple[int, int] | None = None
+) -> list[dict]:
+    """Walk lines in ``window`` (a half-open ``[start, end)`` pair, defaulting
+    to the whole file) and emit a replace-change dict for each line containing
+    ``sym_actual_name``. 1-based line numbers in the output match the file's
+    external numbering.
+
+    ``window`` bundles the optional line range as one parameter object (a
+    half-open pair) rather than separate ``start``/``end`` so the call surface
+    stays compact; ``None`` means scan the whole file."""
+    start, end = window if window is not None else (0, None)
+    upper = len(lines) if end is None else min(len(lines), end)
+    changes: list[dict] = []
+    for i in range(max(0, start), upper):
+        line = lines[i]
+        if sym_actual_name in line:
+            changes.append(
+                {
+                    "type": "replace",
+                    "line_start": i + 1,
+                    "line_end": i + 1,
+                    "old_text": line,
+                    "new_text": line.replace(sym_actual_name, new_name),
+                }
+            )
+    return changes
+
+
+def _rename_merge_into_source(files_modified: list[dict], source_file: str, ref_changes: list[dict]) -> None:
+    """Merge ref-file changes into the source-file entry when ref_file ==
+    source_file. Dedupes by ``line_start`` so definition-line changes
+    already recorded by the definition pass don't get duplicated."""
+    existing = next((f for f in files_modified if f["path"] == source_file), None)
+    if not existing:
+        return
+    existing_lines = {c["line_start"] for c in existing["changes"]}
+    for c in ref_changes:
+        if c["line_start"] not in existing_lines:
+            existing["changes"].append(c)
 
 
 def rename_symbol(conn, symbol_name: str, new_name: str, dry_run: bool = True) -> dict:
@@ -307,88 +555,41 @@ def rename_symbol(conn, symbol_name: str, new_name: str, dry_run: bool = True) -
         New name for the symbol.
     dry_run:
         If True, return planned changes without writing files.
+
+    Implementation: split across ``_rename_*`` helpers; this orchestrator
+    wires them together. ``_apply_rename`` retains its own atomic-write
+    contract (asymmetric vs ``move_symbol``'s rollback; documented gap).
     """
-    sym = find_symbol(conn, symbol_name)
-    if not sym:
-        return {
-            "operation": "rename",
-            "symbol": symbol_name,
-            "new_name": new_name,
-            "error": f"symbol not found: {symbol_name}",
-            "files_modified": [],
-            "warnings": [f"symbol not found: {symbol_name}"],
-        }
+    sym, error_envelope = _rename_resolve_target(conn, symbol_name, new_name)
+    if error_envelope is not None:
+        return error_envelope
 
     sym_actual_name = sym["name"]
     source_file = sym["file_path"]
     line_start = sym["line_start"] or 1
     line_end = sym["line_end"] or line_start
 
-    files_modified = []
-    warnings = []
+    files_modified: list[dict] = []
+    warnings: list[str] = []
 
-    # 1. Definition file: rename in the definition line(s)
+    # Definition file pass: rename inside the [line_start..line_end] slice.
     source_lines = _read_file(source_file)
-    def_changes = []
-    for i in range(max(0, line_start - 1), min(len(source_lines), line_end)):
-        line = source_lines[i]
-        if sym_actual_name in line:
-            new_line = line.replace(sym_actual_name, new_name)
-            def_changes.append(
-                {
-                    "type": "replace",
-                    "line_start": i + 1,
-                    "line_end": i + 1,
-                    "old_text": line,
-                    "new_text": new_line,
-                }
-            )
-
+    def_changes = _rename_scan_lines(source_lines, sym_actual_name, new_name, window=(line_start - 1, line_end))
     if def_changes:
-        files_modified.append(
-            {
-                "path": source_file,
-                "action": "MODIFY",
-                "changes": def_changes,
-            }
-        )
+        files_modified.append({"path": source_file, "action": "MODIFY", "changes": def_changes})
 
-    # 2. Reference files: rename in each referencing file
-    referencing_files = _find_files_referencing(conn, sym["id"])
-    for ref_file in referencing_files:
+    # Reference files pass: rename in each file that references the symbol.
+    # If ref_file == source_file, merge into the existing entry (dedupe by
+    # line_start so the definition-pass lines aren't double-recorded).
+    for ref_file in _find_files_referencing(conn, sym["id"]):
         ref_lines = _read_file(ref_file)
-        ref_changes = []
-        for i, line in enumerate(ref_lines):
-            if sym_actual_name in line:
-                new_line = line.replace(sym_actual_name, new_name)
-                ref_changes.append(
-                    {
-                        "type": "replace",
-                        "line_start": i + 1,
-                        "line_end": i + 1,
-                        "old_text": line,
-                        "new_text": new_line,
-                    }
-                )
-
-        if ref_changes:
-            # Avoid duplicating source file
-            if ref_file == source_file:
-                # Merge changes with existing definition changes
-                existing = next((f for f in files_modified if f["path"] == source_file), None)
-                if existing:
-                    existing_lines = {c["line_start"] for c in existing["changes"]}
-                    for c in ref_changes:
-                        if c["line_start"] not in existing_lines:
-                            existing["changes"].append(c)
-                continue
-            files_modified.append(
-                {
-                    "path": ref_file,
-                    "action": "MODIFY",
-                    "changes": ref_changes,
-                }
-            )
+        ref_changes = _rename_scan_lines(ref_lines, sym_actual_name, new_name)
+        if not ref_changes:
+            continue
+        if ref_file == source_file:
+            _rename_merge_into_source(files_modified, source_file, ref_changes)
+            continue
+        files_modified.append({"path": ref_file, "action": "MODIFY", "changes": ref_changes})
 
     result = {
         "operation": "rename",
@@ -545,7 +746,10 @@ def _apply_add_call(file_path, lines, changes):
 
 
 def extract_symbol(
-    conn, source_symbol: str, line_start: int, line_end: int, new_name: str, dry_run: bool = True
+    conn,
+    request: ExtractSymbolRequest | str,
+    *request_args: object,
+    dry_run: bool = True,
 ) -> dict:
     """Extract lines from a symbol into a new function.
 
@@ -559,17 +763,19 @@ def extract_symbol(
     ----------
     conn:
         SQLite connection to the roam index.
-    source_symbol:
-        Name of the containing symbol.
-    line_start:
-        Start line (1-based) to extract.
-    line_end:
-        End line (1-based, inclusive) to extract.
-    new_name:
-        Name for the new extracted function.
+    request:
+        ExtractSymbolRequest, or the legacy source symbol name.
+    request_args:
+        Legacy line_start, line_end, and new_name positional arguments.
     dry_run:
         If True, return planned changes without writing files.
     """
+    extract_request, dry_run = _normalize_extract_request(request, request_args, dry_run)
+    source_symbol = extract_request.source_symbol
+    line_start = extract_request.line_start
+    line_end = extract_request.line_end
+    new_name = extract_request.new_name
+
     sym = find_symbol(conn, source_symbol)
     if not sym:
         return {
@@ -687,25 +893,48 @@ def extract_symbol(
     }
 
     if not dry_run:
-        _apply_extract(source_file, lines, start_idx, end_idx, call_stmt, new_func_lines, sym_end)
+        _apply_extract(
+            _ExtractApplySpec(
+                source_file=source_file,
+                lines=lines,
+                start_idx=start_idx,
+                end_idx=end_idx,
+                call_stmt=call_stmt,
+                new_func_lines=new_func_lines,
+                sym_end=sym_end,
+            )
+        )
 
     return result
 
 
-def _apply_extract(source_file, lines, start_idx, end_idx, call_stmt, new_func_lines, sym_end):
+@dataclass(frozen=True)
+class _ExtractApplySpec:
+    """Parameters for applying an extract-function transform."""
+
+    source_file: str
+    lines: list[str]
+    start_idx: int
+    end_idx: int
+    call_stmt: str
+    new_func_lines: list[str]
+    sym_end: int
+
+
+def _apply_extract(spec: _ExtractApplySpec) -> None:
     """Actually write the extract changes to disk."""
-    new_lines = list(lines)
+    new_lines = list(spec.lines)
 
     # Replace extracted lines with call
-    new_lines[start_idx:end_idx] = [call_stmt]
+    new_lines[spec.start_idx : spec.end_idx] = [spec.call_stmt]
 
     # Adjust insertion point (we removed lines, so shift)
-    removed_count = (end_idx - start_idx) - 1
-    insert_idx = sym_end - removed_count
+    removed_count = (spec.end_idx - spec.start_idx) - 1
+    insert_idx = spec.sym_end - removed_count
     if insert_idx < 0:
         insert_idx = len(new_lines)
 
-    for i, fl in enumerate(new_func_lines):
+    for i, fl in enumerate(spec.new_func_lines):
         new_lines.insert(insert_idx + i, fl)
 
-    _write_file(source_file, new_lines)
+    _write_file(spec.source_file, new_lines)

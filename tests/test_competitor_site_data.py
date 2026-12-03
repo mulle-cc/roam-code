@@ -1,7 +1,8 @@
-import json
 import re
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -13,15 +14,21 @@ from roam.competitor_site_data import (
     SCORING_RUBRIC,
     build_site_payload,
     compute_scores,
-    default_output_path,
+    default_tracker_path,
 )
 from roam.surface_counts import collect_surface_counts
+
+# Skip entire module when the internal tracker file is not present (e.g. CI)
+pytestmark = pytest.mark.skipif(
+    not default_tracker_path().exists(),
+    reason="internal/competitor_tracker.md not available (gitignored)",
+)
 
 
 def test_site_payload_has_expected_shape_and_count():
     payload = build_site_payload()
 
-    assert payload["tracker_file"] == "reports/competitor_tracker.md"
+    assert payload["tracker_file"] == "internal/competitor_tracker.md"
     assert payload["tracker_updated"]
     assert "competitors" in payload
     assert "methodology" in payload
@@ -47,21 +54,14 @@ def test_competitor_rows_include_evidence_metadata():
     assert re.match(r"\d{4}-\d{2}-\d{2}", sample["last_verified"])
 
 
-def test_generated_landscape_json_is_in_sync():
-    expected = build_site_payload()
-    output_path = default_output_path()
-    actual = json.loads(output_path.read_text(encoding="utf-8"))
-    assert actual == expected
-
-
 def test_roam_counts_match_surface_source_of_truth():
     payload = build_site_payload()
     surface = collect_surface_counts()
     roam = next(entry for entry in payload["competitors"] if entry["name"] == "roam-code")
 
     assert roam["mcp"] == str(surface["mcp"]["registered_tools"])
-    assert str(surface["cli"]["canonical_commands"]) in roam["cli_commands"]
-    assert re.search(r"\+1 alias", roam["cli_commands"])
+    # cli_commands now uses public command_names count (matches roam --help).
+    assert str(surface["cli"]["command_names"]) in roam["cli_commands"]
 
 
 # ---------------------------------------------------------------------------

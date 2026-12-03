@@ -47,6 +47,9 @@ def tmp_project(tmp_path: Path):
             pagerank REAL DEFAULT 0
         );
     """)
+    from roam.db.connection import USER_VERSION
+
+    conn.execute(f"PRAGMA user_version = {USER_VERSION}")  # task #147: pass the open_db version gate
     conn.execute("INSERT INTO files (id, path, loc) VALUES (1, 'src/app.py', 100)")
     conn.execute(
         "INSERT INTO symbols (id, file_id, name, kind, cognitive_complexity) VALUES (1, 1, 'main', 'function', 5)"
@@ -158,7 +161,6 @@ class TestResolveProfile:
         from roam.rules.builtin import resolve_profile
 
         overrides = resolve_profile("minimal")
-        ov_map = {ov["id"]: ov for ov in overrides}
         # Minimal only enables no-circular-imports and layer-violation
         enabled_ids = {ov["id"] for ov in overrides if ov.get("enabled", True) is True}
         assert "no-circular-imports" in enabled_ids
@@ -189,17 +191,17 @@ class TestResolveProfile:
 
 class TestListProfiles:
     def test_list_profiles_returns_all(self):
-        from roam.rules.builtin import BUILTIN_PROFILES, list_profiles
+        from roam.rules.builtin import BUILTIN_PROFILES, rule_profile_summaries
 
-        profiles = list_profiles()
+        profiles = rule_profile_summaries()
         assert len(profiles) == len(BUILTIN_PROFILES)
         names = {p["name"] for p in profiles}
         assert names == set(BUILTIN_PROFILES.keys())
 
     def test_list_profiles_structure(self):
-        from roam.rules.builtin import list_profiles
+        from roam.rules.builtin import rule_profile_summaries
 
-        for p in list_profiles():
+        for p in rule_profile_summaries():
             assert "name" in p
             assert "description" in p
             assert "extends" in p

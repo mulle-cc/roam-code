@@ -19,12 +19,12 @@ import copy
 import json
 from pathlib import Path
 
-
 _SARIF_VERSION = "2.1.0"
-_SARIF_SCHEMA = (
-    "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/"
-    "main/sarif-2.1/schema/sarif-schema-2.1.0.json"
-)
+_SARIF_SCHEMA = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json"
+
+
+class SarifInputUnreadableError(OSError):
+    """A requested SARIF input could not be read from disk."""
 
 
 def _json_size_bytes(data: dict) -> int:
@@ -34,8 +34,12 @@ def _json_size_bytes(data: dict) -> int:
 
 def _read_sarif(path: Path) -> dict | None:
     try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except Exception:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise SarifInputUnreadableError(f"{path}: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
         return None
 
     if not isinstance(data, dict):
@@ -123,10 +127,7 @@ def _prune_unused_rules(run: dict):
     if not used:
         driver["rules"] = []
         return
-    driver["rules"] = [
-        r for r in rules
-        if isinstance(r, dict) and r.get("id") in used
-    ]
+    driver["rules"] = [r for r in rules if isinstance(r, dict) and r.get("id") in used]
 
 
 def _drop_results_from_tail(doc: dict, n: int) -> int:
@@ -225,14 +226,13 @@ def apply_guardrails(doc: dict, max_runs: int, max_results: int, max_bytes: int)
     dropped_runs, dropped_results_runs = _apply_run_cap(doc, max_runs)
     dropped_results_cap = _apply_result_cap_per_run(doc, max_results)
     dropped_results_size, bytes_before, bytes_after, oversized = _apply_size_cap(
-        doc, max_bytes,
+        doc,
+        max_bytes,
     )
 
     results_after = _count_results(doc)
     runs_after = len(doc.get("runs", [])) if isinstance(doc.get("runs"), list) else 0
-    dropped_total = (
-        dropped_results_runs + dropped_results_cap + dropped_results_size
-    )
+    dropped_total = dropped_results_runs + dropped_results_cap + dropped_results_size
 
     return {
         "runs_before": runs_before,
@@ -256,26 +256,38 @@ def _parse_args() -> argparse.Namespace:
         description="Merge SARIF files and apply upload guardrails.",
     )
     parser.add_argument(
-        "--output", required=True, help="Path to write merged SARIF JSON.",
+        "--output",
+        required=True,
+        help="Path to write merged SARIF JSON.",
     )
     parser.add_argument(
-        "--summary-out", required=False, default="",
+        "--summary-out",
+        required=False,
+        default="",
         help="Optional path to write guardrail summary JSON.",
     )
     parser.add_argument(
-        "--max-runs", type=int, default=20,
+        "--max-runs",
+        type=int,
+        default=20,
         help="Maximum SARIF runs to keep (default: 20).",
     )
     parser.add_argument(
-        "--max-results", type=int, default=25000,
+        "--max-results",
+        type=int,
+        default=25000,
         help="Maximum SARIF results per run (default: 25000).",
     )
     parser.add_argument(
-        "--max-bytes", type=int, default=10000000,
+        "--max-bytes",
+        type=int,
+        default=10000000,
         help="Maximum SARIF JSON bytes (default: 10000000).",
     )
     parser.add_argument(
-        "sarif_files", nargs="+", help="Input SARIF files to merge.",
+        "sarif_files",
+        nargs="+",
+        help="Input SARIF files to merge.",
     )
     return parser.parse_args()
 
@@ -283,7 +295,11 @@ def _parse_args() -> argparse.Namespace:
 def main() -> int:
     args = _parse_args()
     in_paths = [Path(p) for p in args.sarif_files]
-    merged, skipped = merge_sarif_files(in_paths)
+    try:
+        merged, skipped = merge_sarif_files(in_paths)
+    except SarifInputUnreadableError as exc:
+        print(f"::error::Unreadable SARIF input: {exc}")
+        return 4
     if not merged["runs"]:
         print("::warning::No valid SARIF inputs; nothing to upload.")
         return 2

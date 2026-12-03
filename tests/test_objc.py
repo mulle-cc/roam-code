@@ -1,5 +1,6 @@
 """Tests for Objective-C language extractor."""
 
+# @mulle-roam-code@ - objc extractor tests (whole file) >
 from __future__ import annotations
 
 import pytest
@@ -369,3 +370,4 @@ class TestIntegration:
         )
         assert "Foo" in result.stdout
         assert "hello" in result.stdout
+# @mulle-roam-code@ - objc extractor tests (whole file) <

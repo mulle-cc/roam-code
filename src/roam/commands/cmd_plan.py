@@ -2,20 +2,33 @@
 
 Composes data from context, preflight, and testmap into a step-by-step
 strategy for an AI agent to follow when modifying a symbol or file.
+
+Output formats: text (default), ``--json``. SARIF is deliberately NOT
+emitted because plan outputs are invocation-scoped work plans (read_order[],
+invariants[], safe_points[], touch_carefully[], tests) — task-specific
+advice, not per-location violations. See action.yml _SUPPORTED_SARIF
+allowlist and W1154 audit memo.
 """
 
 from __future__ import annotations
 
 import click
 
+from roam.capability import roam_capability
 from roam.commands.cmd_affected_tests import (
     _gather_affected_tests,
     _looks_like_file,
     _resolve_file_symbols,
 )
 from roam.commands.resolve import ensure_index, find_symbol
-from roam.db.connection import find_project_root, open_db
-from roam.output.formatter import abbrev_kind, json_envelope, loc, to_json
+from roam.db.connection import batched_in, find_project_root, open_db
+from roam.output.formatter import (
+    abbrev_kind,
+    json_envelope,
+    loc,
+    resolution_disclosure,
+    to_json,
+)
 
 # ---------------------------------------------------------------------------
 # Post-change verification commands (static, per task type)
@@ -70,53 +83,51 @@ def _build_read_order(conn, sym_ids, file_paths, task, depth):
     if not sym_ids:
         return []
 
-    # Collect callee symbols (outgoing edges from target)
-    callees = []
-    for sid in sym_ids:
-        rows = conn.execute(
-            """SELECT e.target_id, s.name, s.kind, s.line_start, s.line_end,
-                      f.path as file_path,
-                      COALESCE(gm.pagerank, 0) as pagerank
-               FROM edges e
-               JOIN symbols s ON e.target_id = s.id
-               JOIN files f ON s.file_id = f.id
-               LEFT JOIN graph_metrics gm ON gm.symbol_id = s.id
-               WHERE e.source_id = ?
-               ORDER BY gm.pagerank DESC""",
-            (sid,),
-        ).fetchall()
-        callees.extend(rows)
+    # Collect callee symbols (outgoing edges from all targets) in one query.
+    callees = batched_in(
+        conn,
+        """SELECT e.target_id, s.name, s.kind, s.line_start, s.line_end,
+                  f.path as file_path,
+                  COALESCE(gm.pagerank, 0) as pagerank
+           FROM edges e
+           JOIN symbols s ON e.target_id = s.id
+           JOIN files f ON s.file_id = f.id
+           LEFT JOIN graph_metrics gm ON gm.symbol_id = s.id
+           WHERE e.source_id IN ({ph})
+           ORDER BY gm.pagerank DESC""",
+        sym_ids,
+    )
 
-    # Collect caller symbols (incoming edges to target)
-    callers = []
-    for sid in sym_ids:
-        rows = conn.execute(
-            """SELECT e.source_id, s.name, s.kind, s.line_start, s.line_end,
-                      f.path as file_path,
-                      COALESCE(gm.pagerank, 0) as pagerank
-               FROM edges e
-               JOIN symbols s ON e.source_id = s.id
-               JOIN files f ON s.file_id = f.id
-               LEFT JOIN graph_metrics gm ON gm.symbol_id = s.id
-               WHERE e.target_id = ?
-               ORDER BY gm.pagerank DESC""",
-            (sid,),
-        ).fetchall()
-        callers.extend(rows)
+    # Collect caller symbols (incoming edges to all targets) in one query.
+    callers = batched_in(
+        conn,
+        """SELECT e.source_id, s.name, s.kind, s.line_start, s.line_end,
+                  f.path as file_path,
+                  COALESCE(gm.pagerank, 0) as pagerank
+           FROM edges e
+           JOIN symbols s ON e.source_id = s.id
+           JOIN files f ON s.file_id = f.id
+           LEFT JOIN graph_metrics gm ON gm.symbol_id = s.id
+           WHERE e.target_id IN ({ph})
+           ORDER BY gm.pagerank DESC""",
+        sym_ids,
+    )
 
-    # Build target file entries
+    # Build target file entries in one batched query.
     target_entries = []
-    for fp in file_paths:
-        row = conn.execute(
-            """SELECT f.path, MIN(s.line_start) as line_start, MAX(s.line_end) as line_end,
-                      COALESCE(MAX(gm.pagerank), 0) as pagerank
-               FROM files f
-               JOIN symbols s ON s.file_id = f.id
-               LEFT JOIN graph_metrics gm ON gm.symbol_id = s.id
-               WHERE f.path = ?""",
-            (fp,),
-        ).fetchone()
-        if row and row["path"]:
+    target_rows = batched_in(
+        conn,
+        """SELECT f.path, MIN(s.line_start) as line_start, MAX(s.line_end) as line_end,
+                  COALESCE(MAX(gm.pagerank), 0) as pagerank
+           FROM files f
+           JOIN symbols s ON s.file_id = f.id
+           LEFT JOIN graph_metrics gm ON gm.symbol_id = s.id
+           WHERE f.path IN ({ph})
+           GROUP BY f.path""",
+        file_paths,
+    )
+    for row in target_rows:
+        if row["path"]:
             target_entries.append(
                 {
                     "file": row["path"],
@@ -221,46 +232,86 @@ def _build_read_order(conn, sym_ids, file_paths, task, depth):
 # ---------------------------------------------------------------------------
 
 
+def _trim_signature(sig: str) -> str:
+    """Strip leading decorator lines from a captured signature.
+
+    Python's symbol extractor stores the signature as the entire span from the
+    first decorator through the ``def``/``class`` declaration. For decorated
+    functions this can run hundreds of characters (whole ``@roam_capability(...)``
+    + ``@click.command(...)`` + option blocks), dwarfing the actual signature
+    and bloating ``invariants[].signature`` in the plan envelope (Pattern 6
+    response-volume risk). Return only the first non-decorator line(s).
+    """
+    if not sig:
+        return ""
+    lines = sig.splitlines()
+    # Drop leading decorator lines plus their continuations (paren-balanced).
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].lstrip()
+        if not stripped.startswith("@"):
+            break
+        # Walk forward until the decorator's parentheses are balanced.
+        depth = 0
+        while i < len(lines):
+            depth += lines[i].count("(") - lines[i].count(")")
+            i += 1
+            if depth <= 0:
+                break
+    return "\n".join(lines[i:]).strip() or sig.strip()
+
+
 def _build_invariants(conn, sym_ids, task):
     """Gather invariants to preserve: caller signatures + target signatures."""
     invariants = []
 
-    # Add target symbols themselves
-    for sid in sym_ids:
-        row = conn.execute(
-            """SELECT s.name, s.kind, s.signature, s.line_start, f.path as file_path,
-                      (SELECT COUNT(*) FROM edges WHERE target_id = s.id) as caller_count
-               FROM symbols s
-               JOIN files f ON s.file_id = f.id
-               WHERE s.id = ?""",
-            (sid,),
-        ).fetchone()
-        if row:
-            invariants.append(
-                {
-                    "name": row["name"],
-                    "kind": row["kind"],
-                    "signature": row["signature"] or "",
-                    "callers": row["caller_count"],
-                    "location": loc(row["file_path"], row["line_start"]),
-                    "role": "target",
-                }
-            )
+    # Add target symbols themselves in a single batched query.
+    target_rows = batched_in(
+        conn,
+        """SELECT s.name, s.kind, s.signature, s.line_start, f.path as file_path,
+                  COALESCE(ec.caller_count, 0) as caller_count
+           FROM symbols s
+           JOIN files f ON s.file_id = f.id
+           LEFT JOIN (
+               SELECT target_id, COUNT(*) as caller_count
+               FROM edges
+               WHERE target_id IN ({ph})
+               GROUP BY target_id
+           ) ec ON ec.target_id = s.id
+           WHERE s.id IN ({ph})""",
+        sym_ids,
+    )
+    for row in target_rows:
+        invariants.append(
+            {
+                "name": row["name"],
+                "kind": row["kind"],
+                "signature": _trim_signature(row["signature"] or ""),
+                "callers": row["caller_count"],
+                "location": loc(row["file_path"], row["line_start"]),
+                "role": "target",
+            }
+        )
 
-    # Add direct callers with their signatures
-    caller_rows = []
-    for sid in sym_ids:
-        rows = conn.execute(
-            """SELECT s.name, s.kind, s.signature, s.line_start, f.path as file_path,
-                      (SELECT COUNT(*) FROM edges WHERE target_id = s.id) as caller_count
-               FROM edges e
-               JOIN symbols s ON e.source_id = s.id
-               JOIN files f ON s.file_id = f.id
-               WHERE e.target_id = ?
-               LIMIT 20""",
-            (sid,),
-        ).fetchall()
-        caller_rows.extend(rows)
+    # Add direct callers with their signatures in a single batched query.
+    caller_rows = batched_in(
+        conn,
+        """SELECT s.name, s.kind, s.signature, s.line_start, f.path as file_path,
+                  COALESCE(ec.caller_count, 0) as caller_count
+           FROM edges e
+           JOIN symbols s ON e.source_id = s.id
+           JOIN files f ON s.file_id = f.id
+           LEFT JOIN (
+               SELECT target_id, COUNT(*) as caller_count
+               FROM edges
+               WHERE target_id IN (
+                   SELECT source_id FROM edges WHERE target_id IN ({ph})
+               )
+               GROUP BY target_id
+           ) ec ON ec.target_id = s.id
+           WHERE e.target_id IN ({ph})""",
+        sym_ids,
+    )
 
     seen_names = {inv["name"] for inv in invariants}
     for row in caller_rows:
@@ -271,7 +322,7 @@ def _build_invariants(conn, sym_ids, task):
             {
                 "name": row["name"],
                 "kind": row["kind"],
-                "signature": row["signature"] or "",
+                "signature": _trim_signature(row["signature"] or ""),
                 "callers": row["caller_count"],
                 "location": loc(row["file_path"], row["line_start"]),
                 "role": "caller",
@@ -291,21 +342,32 @@ def _build_modification_points(conn, file_paths):
     safe_points = []
     touch_carefully = []
 
+    file_rows = batched_in(
+        conn,
+        "SELECT id, path FROM files WHERE path IN ({ph})",
+        file_paths,
+    )
+    file_id_to_path = {row["id"]: row["path"] for row in file_rows}
+    if not file_id_to_path:
+        return safe_points, touch_carefully
+
+    symbol_rows = batched_in(
+        conn,
+        """SELECT s.id, s.name, s.kind, s.line_start, f.path AS file_path,
+                  (SELECT COUNT(*) FROM edges WHERE target_id = s.id) AS in_degree
+           FROM symbols s
+           JOIN files f ON s.file_id = f.id
+           WHERE s.file_id IN ({ph})
+           ORDER BY s.file_id, s.line_start""",
+        file_id_to_path.keys(),
+    )
+
+    symbols_by_path: dict[str, list] = {}
+    for sym in symbol_rows:
+        symbols_by_path.setdefault(sym["file_path"], []).append(sym)
+
     for fp in file_paths:
-        frow = conn.execute("SELECT id FROM files WHERE path = ?", (fp,)).fetchone()
-        if not frow:
-            continue
-
-        syms = conn.execute(
-            """SELECT s.id, s.name, s.kind, s.line_start,
-                      (SELECT COUNT(*) FROM edges WHERE target_id = s.id) as in_degree
-               FROM symbols s
-               WHERE s.file_id = ?
-               ORDER BY s.line_start""",
-            (frow["id"],),
-        ).fetchall()
-
-        for sym in syms:
+        for sym in symbols_by_path.get(fp, []):
             entry = {
                 "name": sym["name"],
                 "kind": sym["kind"],
@@ -330,20 +392,14 @@ def _build_modification_points(conn, file_paths):
 
 def _build_test_shortlist(conn, sym_ids, file_paths):
     """Gather affected tests ranked by relevance."""
+    from roam.output.test_commands import test_run_fields
+
     results = _gather_affected_tests(conn, sym_ids, file_paths)
-
-    seen_files = []
-    seen_set = set()
-    for r in results:
-        if r["file"] not in seen_set:
-            seen_set.add(r["file"])
-            seen_files.append(r["file"])
-
-    pytest_cmd = "pytest " + " ".join(seen_files) if seen_files else ""
+    seen_files = list(dict.fromkeys(r["file"] for r in results))
 
     return {
         "test_files": seen_files,
-        "pytest_command": pytest_cmd,
+        **test_run_fields(find_project_root(), seen_files),
         "count": len(results),
         "tests": [
             {
@@ -365,85 +421,138 @@ def _build_test_shortlist(conn, sym_ids, file_paths):
 def _resolve_plan_targets(conn, target, symbol_name, file_path, staged, root):
     """Resolve CLI arguments into (sym_ids, file_paths, label).
 
-    Returns (sym_ids: set, file_paths: set, label: str, error: str|None).
+    Returns ``(sym_ids: set, file_paths: set, label: str, error: str|None,
+    resolution_tier: str, resolved_target: str | None)``.
+
+    W1245 Pattern-2 variant-D: ``resolution_tier`` is one of
+    ``{"symbol", "file", "file_substring", "fuzzy", "unresolved"}`` when
+    a target was requested (via ``--symbol``, ``--path``, or positional
+    ``target``). The file branches now consume the
+    :func:`roam.commands.resolve.resolve_file_symbols` substrate so a
+    LIKE-fallback substring match surfaces as ``"file_substring"`` rather
+    than collapsing into the exact-path ``"file"`` tier (Pattern-1
+    Variant D Wave B; closes the audit MEDIUM-severity vocab-mismatch
+    entry). ``resolved_target`` echoes the qualified name (for symbol
+    targets) or canonical file path (for file targets) so callers can
+    disclose the divergence between input and resolved value.
     """
     sym_ids = set()
     file_paths = set()
     label = target or symbol_name or file_path or "staged changes"
     error = None
+    resolution_tier = "symbol"
+    resolved_target: str | None = None
 
     if staged:
         from roam.commands.changed_files import get_changed_files, resolve_changed_to_db
 
         changed = get_changed_files(root, staged=True)
         if not changed:
-            return sym_ids, file_paths, "staged (no changes)", "No staged changes found"
+            return (
+                sym_ids,
+                file_paths,
+                "staged (no changes)",
+                "No staged changes found",
+                resolution_tier,
+                resolved_target,
+            )
         file_map = resolve_changed_to_db(conn, changed)
         if not file_map:
-            return sym_ids, file_paths, "staged (not indexed)", "Staged files not in index"
-        for path, fid in file_map.items():
-            file_paths.add(path)
-            syms = conn.execute("SELECT id FROM symbols WHERE file_id = ?", (fid,)).fetchall()
-            sym_ids.update(s["id"] for s in syms)
+            return (
+                sym_ids,
+                file_paths,
+                "staged (not indexed)",
+                "Staged files not in index",
+                resolution_tier,
+                resolved_target,
+            )
+        file_paths.update(file_map.keys())
+        # Batch the symbol fetch across ALL staged file_ids in one IN-clause
+        # query rather than one query per file (the prior per-file loop scaled
+        # subprocess-free but issued N round-trips for N staged files).
+        from roam.db.connection import batched_in
+
+        rows = batched_in(
+            conn,
+            "SELECT id FROM symbols WHERE file_id IN ({ph})",
+            list(file_map.values()),
+        )
+        sym_ids.update(r["id"] for r in rows)
         label = f"staged changes ({len(file_map)} files)"
 
     # --symbol option
     if symbol_name:
         sym = find_symbol(conn, symbol_name)
         if sym is None:
-            return sym_ids, file_paths, symbol_name, f"Symbol not found: {symbol_name}"
+            return sym_ids, file_paths, symbol_name, f"Symbol not found: {symbol_name}", "unresolved", symbol_name
         sym_ids.add(sym["id"])
         file_paths.add(sym["file_path"])
         label = f"{sym['name']} ({loc(sym['file_path'], sym['line_start'])})"
+        resolution_tier = sym.get("_resolution_tier", "symbol")
+        resolved_target = sym["qualified_name"] or sym["name"]
 
-    # --file option
+    # --path option
     if file_path:
         fp_norm = file_path.replace("\\", "/")
-        sids, fpaths = _resolve_file_symbols(conn, fp_norm)
-        if not sids:
-            # Try LIKE match
-            frow = conn.execute(
-                "SELECT id, path FROM files WHERE path LIKE ? LIMIT 1",
-                (f"%{fp_norm}",),
-            ).fetchone()
-            if frow:
-                sids2 = conn.execute("SELECT id FROM symbols WHERE file_id = ?", (frow["id"],)).fetchall()
-                sids = {s["id"] for s in sids2}
-                fpaths = {frow["path"]}
-        if not sids and not staged:
-            return sym_ids, file_paths, file_path, f"File not found in index: {file_path}"
+        # Pattern-1 Variant D Wave B: substrate handles the LIKE fallback
+        # internally and returns a tier discriminator (``"file"`` for
+        # exact-path, ``"file_substring"`` for LIKE %name). The legacy
+        # second LIKE block here was redundant on top of the substrate
+        # AND silently collapsed both tiers into the same shape — the
+        # canonical Variant D failure pattern. Threading ``file_tier``
+        # into the disclosure closes the MEDIUM-severity entry from the
+        # audit ((internal memo)).
+        sids, fpaths, file_tier = _resolve_file_symbols(conn, fp_norm)
+        if file_tier is None and not staged:
+            return (
+                sym_ids,
+                file_paths,
+                file_path,
+                f"File not found in index: {file_path}",
+                resolution_tier,
+                resolved_target,
+            )
         sym_ids.update(sids)
         file_paths.update(fpaths)
         label = fp_norm
+        if file_tier is not None:
+            resolution_tier = file_tier
+            # Echo the resolved canonical path so disclosure.target
+            # surfaces the substring drift between input and resolved.
+            if fpaths:
+                resolved_target = next(iter(fpaths))
 
     # Positional target argument
     if target and not symbol_name and not file_path:
         target_norm = target.replace("\\", "/")
         if _looks_like_file(target_norm):
-            sids, fpaths = _resolve_file_symbols(conn, target_norm)
-            if not sids:
-                frow = conn.execute(
-                    "SELECT id, path FROM files WHERE path LIKE ? LIMIT 1",
-                    (f"%{target_norm}",),
-                ).fetchone()
-                if frow:
-                    sids2 = conn.execute("SELECT id FROM symbols WHERE file_id = ?", (frow["id"],)).fetchall()
-                    sids = {s["id"] for s in sids2}
-                    fpaths = {frow["path"]}
-            if not sids:
-                return sym_ids, file_paths, target, f"File not found in index: {target}"
+            sids, fpaths, file_tier = _resolve_file_symbols(conn, target_norm)
+            if file_tier is None:
+                return (
+                    sym_ids,
+                    file_paths,
+                    target,
+                    f"File not found in index: {target}",
+                    resolution_tier,
+                    resolved_target,
+                )
             sym_ids.update(sids)
             file_paths.update(fpaths)
             label = target_norm
+            resolution_tier = file_tier
+            if fpaths:
+                resolved_target = next(iter(fpaths))
         else:
             sym = find_symbol(conn, target_norm)
             if sym is None:
-                return sym_ids, file_paths, target, f"Symbol not found: {target}"
+                return sym_ids, file_paths, target, f"Symbol not found: {target}", "unresolved", target
             sym_ids.add(sym["id"])
             file_paths.add(sym["file_path"])
             label = f"{sym['name']} ({loc(sym['file_path'], sym['line_start'])})"
+            resolution_tier = sym.get("_resolution_tier", "symbol")
+            resolved_target = sym["qualified_name"] or sym["name"]
 
-    return sym_ids, file_paths, label, error
+    return sym_ids, file_paths, label, error, resolution_tier, resolved_target
 
 
 # ---------------------------------------------------------------------------
@@ -451,6 +560,20 @@ def _resolve_plan_targets(conn, target, symbol_name, file_path, staged, root):
 # ---------------------------------------------------------------------------
 
 
+@roam_capability(
+    name="plan",
+    category="workflow",
+    summary="Generate a structured execution plan for modifying code",
+    maturity="stable",
+    mcp_expose=True,
+    mcp_preset=("core",),
+    side_effect=False,
+    task_required=False,
+    destructive=False,
+    stale_sensitive=True,
+    ai_safe=True,
+    requires_index=True,
+)
 @click.command("plan")
 @click.argument("target", required=False, default=None)
 @click.option(
@@ -460,31 +583,104 @@ def _resolve_plan_targets(conn, target, symbol_name, file_path, staged, root):
     help="Type of work to plan for",
 )
 @click.option("--symbol", "symbol_name", default=None, help="Symbol to plan for")
-@click.option("--file", "file_path", default=None, help="File to plan for")
+@click.option("--path", "file_path", default=None, help="File path to plan for")
+@click.option(
+    "--file",
+    "file_path",
+    default=None,
+    hidden=True,
+    help="Deprecated alias for --path. Retained for backward compatibility.",
+)
 @click.option("--staged", is_flag=True, help="Plan for staged changes")
 @click.option("--depth", default=2, type=int, help="Call graph depth for read order")
 @click.pass_context
 def plan(ctx, target, task, symbol_name, file_path, staged, depth):
     """Generate a structured execution plan for modifying code.
 
-    TARGET is a symbol name or file path.  Use --symbol / --file for
+    Unlike ``plan-refactor`` (which focuses on refactoring simulation),
+    this command generates a general-purpose work plan for any task type:
+    refactor, debug, extend, review, or understand.
+
+    TARGET is a symbol name or file path.  Use --symbol / --path for
     explicit disambiguation, or --staged to plan for staged changes.
+
+    \b
+    Examples:
+      roam plan login_user
+      roam plan src/api.py --task refactor
+      roam plan --staged --task review
+      roam plan parse_amount --task debug --depth 3
+
+    See also ``plan-refactor`` (refactoring-specific simulation),
+    ``preflight`` (blast-radius gate), and ``context`` (read-order for
+    one symbol).
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
+    token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
 
     if not target and not symbol_name and not file_path and not staged:
-        click.echo("Provide a TARGET symbol/file, --symbol, --file, or --staged.")
+        if json_mode:
+            click.echo(
+                to_json(
+                    json_envelope(
+                        "plan",
+                        summary={
+                            "verdict": "no TARGET symbol/file, --symbol, --path, or --staged provided",
+                            "state": "usage_error",
+                            "partial_success": True,
+                        },
+                        status="usage_error",
+                        isError=True,
+                        error_code="USAGE_ERROR",
+                        error="no TARGET symbol/file, --symbol, --path, or --staged provided",
+                        hint="Pass a TARGET symbol/file, --symbol, --path, or --staged.",
+                    )
+                )
+            )
+        else:
+            click.echo("Provide a TARGET symbol/file, --symbol, --path, or --staged.")
         raise SystemExit(1)
 
     ensure_index()
     root = find_project_root()
 
     with open_db(readonly=True) as conn:
-        sym_ids, file_paths, label, error = _resolve_plan_targets(conn, target, symbol_name, file_path, staged, root)
+        (
+            sym_ids,
+            file_paths,
+            label,
+            error,
+            resolution_tier,
+            resolved_target,
+        ) = _resolve_plan_targets(conn, target, symbol_name, file_path, staged, root)
+
+        # W1245 Pattern-2 variant-D: precompute the disclosure block once
+        # so both error and success envelope branches can merge it.
+        disclosure_target = resolved_target or symbol_name or target or label
+        resolution_block = resolution_disclosure(resolution_tier, target=disclosure_target)
+        # Pattern-1 Variant D Wave B: append a degraded-tier suffix to the
+        # verdict so LAW-6 single-line consumers see the disclosure even
+        # without parsing the full envelope. ``file_substring`` is distinct
+        # from ``fuzzy`` and from the exact-``file`` tier (which doesn't
+        # need a suffix — it's a fully-resolved success).
+        if resolution_tier == "fuzzy":
+            fuzzy_suffix = " [fuzzy resolution]"
+        elif resolution_tier == "file_substring":
+            fuzzy_suffix = " [file substring match]"
+        else:
+            fuzzy_suffix = ""
 
         if error or not sym_ids:
             msg = error or f"No symbols found for: {label}"
             if json_mode:
+                # W1245: surface the unresolved-vs-symbol resolver state on
+                # the error envelope too so MCP consumers see a uniform
+                # variant-D disclosure shape across both branches.
+                unresolved_block = (
+                    resolution_block
+                    if resolution_tier in ("unresolved", "fuzzy")
+                    else resolution_disclosure("unresolved", target=disclosure_target)
+                )
                 click.echo(
                     to_json(
                         json_envelope(
@@ -493,7 +689,10 @@ def plan(ctx, target, task, symbol_name, file_path, staged, depth):
                                 "verdict": f"Cannot plan: {msg}",
                                 "task": task,
                                 "error": msg,
+                                **unresolved_block,
                             },
+                            budget=token_budget,
+                            **unresolved_block,
                         )
                     )
                 )
@@ -517,10 +716,17 @@ def plan(ctx, target, task, symbol_name, file_path, staged, depth):
             for p in _POST_CHANGE.get(task, _POST_CHANGE["refactor"])
         ]
 
-        verdict = f"Plan for {task} of {label}"
+        verdict = f"Plan for {task} of {label}{fuzzy_suffix}"
 
         # JSON mode
         if json_mode:
+            # W1245 Pattern-2 variant-D: merge resolver disclosure into both
+            # the envelope summary and top-level. The summary already has a
+            # ``target`` key (label-shaped) so we filter the helper's
+            # ``target`` (resolved-name-shaped) out of the summary merge to
+            # avoid clobbering -- the resolved name is still exposed via
+            # the top-level ``target`` field from ``**resolution_block``.
+            summary_block = {k: v for k, v in resolution_block.items() if k != "target"}
             click.echo(
                 to_json(
                     json_envelope(
@@ -534,13 +740,16 @@ def plan(ctx, target, task, symbol_name, file_path, staged, depth):
                             "safe_points": len(safe_points),
                             "touch_carefully": len(touch_carefully),
                             "tests": tests["count"],
+                            **summary_block,
                         },
+                        budget=token_budget,
                         read_order=read_order,
                         invariants=invariants,
                         safe_points=safe_points,
                         touch_carefully=touch_carefully,
                         tests=tests,
                         post_change=post_change,
+                        **resolution_block,
                     )
                 )
             )
@@ -600,8 +809,13 @@ def plan(ctx, target, task, symbol_name, file_path, staged, depth):
         # Section 5: Test shortlist
         test_count = tests["count"]
         click.echo(f"5. TEST SHORTLIST ({test_count} tests):")
-        if tests["pytest_command"]:
-            click.echo(f"   {tests['pytest_command']}")
+        if tests["test_files"]:
+            from roam.output.test_commands import test_run_lines, unknown_runner_message
+
+            for line in test_run_lines(tests):
+                click.echo(f"   {line}")
+            if unknown := tests["unknown_runner_files"]:
+                click.echo(f"   Runner detection: {unknown_runner_message(unknown)}")
             for t in tests["tests"][:10]:
                 sym_str = f"::{t['symbol']}" if t.get("symbol") else ""
                 click.echo(f"   - {t['file']}{sym_str:<50s} {t['kind']}")

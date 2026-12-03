@@ -7,7 +7,13 @@ inherit the transitive effects of their callees.
 
 from __future__ import annotations
 
+import logging
 import re
+from collections import defaultdict
+
+from roam.index.parser import parse_file
+
+log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Effect taxonomy
@@ -57,30 +63,30 @@ def _compile(patterns: list[tuple[str, str]]) -> list[tuple[re.Pattern, str]]:
 
 _PYTHON_PATTERNS = _compile(
     [
-        # Database writes
-        (r"\.save\s*\(", WRITES_DB),
-        (r"\.create\s*\(", WRITES_DB),
-        (r"\.delete\s*\(", WRITES_DB),
-        (r"\.update\s*\(", WRITES_DB),
+        # Database writes — M3 fix: the receiver-agnostic verbs that used to
+        # live here (`.save(`, `.create(`, `.delete(`, `.update(`, `.add(`,
+        # `.insert(`, bare `cursor.`, bare `.execute(`) match ANY object with
+        # that method name (dict.update, set.add, list.insert, PIL
+        # Image.save, ...), not just a DB. On roam's own repo they inflated
+        # writes_db to ~2000 direct hits with zero receiver evidence. Only
+        # patterns that are DB-specific by construction (a SQL-keyword
+        # literal, or an ORM/DB-only method name) survive here; see
+        # `side_effects.py` (import/call-edge aware) for the reference
+        # approach this mirrors.
+        (r"\.execute(?:many)?\s*\(\s*['\"](?:INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|TRUNCATE)\b", WRITES_DB),
+        (r"\.executescript\s*\(", WRITES_DB),
+        (r"\.commit\s*\(", WRITES_DB),
         (r"\.bulk_create\s*\(", WRITES_DB),
         (r"\.bulk_update\s*\(", WRITES_DB),
-        (r"\.execute\s*\(", WRITES_DB),
-        (r"\.executemany\s*\(", WRITES_DB),
-        (r"cursor\.", WRITES_DB),
-        (r"\.commit\s*\(", WRITES_DB),
-        (r"\.add\s*\(", WRITES_DB),
-        (r"session\.flush", WRITES_DB),
-        (r"\.insert\s*\(", WRITES_DB),
-        # Database reads
+        (r"session\.flush\b", WRITES_DB),
+        # Database reads — same rationale: `.filter(`, `.get(`, `.all(`,
+        # `.select(`, `.query(` are common on non-DB receivers (dict, list,
+        # argparse, itertools, ...) and were dropped for the same reason.
         (r"\.objects\.", READS_DB),
-        (r"\.filter\s*\(", READS_DB),
-        (r"\.get\s*\(", READS_DB),
-        (r"\.all\s*\(", READS_DB),
-        (r"\.select\s*\(", READS_DB),
+        (r"\.execute(?:many)?\s*\(\s*['\"](?:SELECT|PRAGMA|WITH)\b", READS_DB),
         (r"\.fetchone\s*\(", READS_DB),
         (r"\.fetchall\s*\(", READS_DB),
         (r"\.fetchmany\s*\(", READS_DB),
-        (r"\.query\s*\(", READS_DB),
         # Network
         (r"requests\.\w+\s*\(", NETWORK),
         (r"httpx\.\w+\s*\(", NETWORK),
@@ -143,25 +149,32 @@ _JAVASCRIPT_PATTERNS = _compile(
         (r"ws\.send\s*\(", NETWORK),
         (r"WebSocket\s*\(", NETWORK),
         # Database writes
-        (r"\.save\s*\(", WRITES_DB),
-        (r"\.create\s*\(", WRITES_DB),
+        # Generic lifecycle methods also occur on canvas, sprites and apps.
+        # Require a database receiver for ambiguous methods; retain explicit
+        # MongoDB operations and SQL literals as independent evidence.
+        (
+            r"\b(?:db|database|prisma|sequelize|knex|collection|repository)(?:\.\w+)*\.(?:save|create|destroy|execute|query|run)\s*\(",
+            WRITES_DB,
+        ),
+        (
+            r"\.(?:execute|query|run)\s*\(\s*['\"]\s*(?:INSERT|UPDATE|DELETE|REPLACE|MERGE|DROP|ALTER|TRUNCATE)\b",
+            WRITES_DB,
+        ),
         (r"\.insertOne\s*\(", WRITES_DB),
         (r"\.insertMany\s*\(", WRITES_DB),
         (r"\.updateOne\s*\(", WRITES_DB),
         (r"\.updateMany\s*\(", WRITES_DB),
         (r"\.deleteOne\s*\(", WRITES_DB),
         (r"\.deleteMany\s*\(", WRITES_DB),
-        (r"\.destroy\s*\(", WRITES_DB),
-        (r"\.execute\s*\(", WRITES_DB),
-        (r"\.query\s*\(", WRITES_DB),
-        (r"\.run\s*\(", WRITES_DB),
         # Database reads
-        (r"\.find\s*\(", READS_DB),
+        (
+            r"\b(?:db|database|prisma|sequelize|knex|collection|repository)(?:\.\w+)*\.(?:find|select|where)\s*\(",
+            READS_DB,
+        ),
+        (r"\.(?:execute|query|run)\s*\(\s*['\"]\s*SELECT\b", READS_DB),
         (r"\.findOne\s*\(", READS_DB),
         (r"\.findById\s*\(", READS_DB),
         (r"\.findAll\s*\(", READS_DB),
-        (r"\.select\s*\(", READS_DB),
-        (r"\.where\s*\(", READS_DB),
         # Filesystem
         (r"fs\.\w+\s*\(", FILESYSTEM),
         (r"readFile\w*\s*\(", FILESYSTEM),
@@ -364,9 +377,74 @@ def _in_excluded(pos: int, excluded: list[tuple[int, int]]) -> bool:
     return False
 
 
+def _line_byte_prefix(source: bytes) -> tuple[list[int], int]:
+    """Cumulative byte offset of each line start, matching the
+    ``source.split(b"\\n")`` + ``len(line)+1`` convention.
+
+    ``prefix[i]`` is the byte offset of line ``i`` (0-based). Built ONCE per
+    file so per-symbol body-range mapping is an O(1) lookup instead of an
+    O(line) ``sum()`` rescan. Returns ``(prefix, n_lines)``.
+    """
+    lines = source.split(b"\n")
+    prefix = [0]
+    acc = 0
+    for ln in lines:
+        acc += len(ln) + 1
+        prefix.append(acc)
+    return prefix, len(lines)
+
+
+def _string_comment_ranges(tree) -> list[tuple[int, int]]:
+    """All string/comment byte ranges in the file via a SINGLE tree walk.
+
+    Replaces the per-symbol ``_collect_excluded_ranges`` walk-from-root (which
+    re-walked the entire tree for every symbol — millions of redundant node
+    visits on a large file). Uses the same stop-at-match semantics: a
+    string/comment node is recorded and its children are NOT descended, so
+    nested literals are not double-counted. Preorder walk → already sorted by
+    ``start_byte``.
+    """
+    if tree is None:
+        return []
+    out: list[tuple[int, int]] = []
+
+    def _walk(node):
+        if node.type in _STRING_COMMENT_TYPES:
+            out.append((node.start_byte, node.end_byte))
+            return
+        for child in node.children:
+            _walk(child)
+
+    _walk(tree.root_node)
+    return out
+
+
+def _excluded_for_body(all_ranges: list[tuple[int, int]], body_start: int, body_end: int) -> list[tuple[int, int]]:
+    """Project the file-global string/comment ranges onto one symbol body.
+
+    Keeps ranges overlapping ``[body_start, body_end)`` (same predicate the old
+    per-symbol ``_walk`` prune used) and shifts them to be body-relative — byte
+    for byte identical to ``_collect_excluded_ranges``' output.
+    """
+    out: list[tuple[int, int]] = []
+    for s, e in all_ranges:
+        if e <= body_start or s >= body_end:
+            continue
+        out.append((s - body_start, e - body_start))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Classification
 # ---------------------------------------------------------------------------
+
+
+def _resolve_excluded_ranges(tree, source: bytes | None, line_start: int, line_end: int) -> list[tuple[int, int]]:
+    """Resolve per-symbol excluded (string/comment) ranges from the AST, or []
+    when the AST info needed for range mapping is unavailable."""
+    if tree is not None and source is not None and line_start > 0:
+        return _collect_excluded_ranges(tree, source, line_start, line_end)
+    return []
 
 
 def classify_symbol_effects(
@@ -376,6 +454,7 @@ def classify_symbol_effects(
     source: bytes | None = None,
     line_start: int = 0,
     line_end: int = 0,
+    excluded: list[tuple[int, int]] | None = None,
 ) -> set[str]:
     """Classify the side effects of a function body.
 
@@ -395,10 +474,11 @@ def classify_symbol_effects(
     if not patterns:
         return set()
 
-    # Build excluded ranges from tree-sitter AST if available
-    excluded: list[tuple[int, int]] = []
-    if tree is not None and source is not None and line_start > 0:
-        excluded = _collect_excluded_ranges(tree, source, line_start, line_end)
+    # When the caller already projected the excluded ranges (file-level
+    # precompute in classify_file_effects), use them directly; otherwise resolve
+    # them from the AST here.
+    if excluded is None:
+        excluded = _resolve_excluded_ranges(tree, source, line_start, line_end)
 
     effects: set[str] = set()
 
@@ -447,6 +527,11 @@ def classify_file_effects(
     lines = source.decode("utf-8", errors="replace").split("\n")
     results: dict[int, set[str]] = {}
 
+    # File-level precompute (once, not per symbol): byte-offset prefix for
+    # body-range mapping + every string/comment range from a single tree walk.
+    prefix, n_lines_b = _line_byte_prefix(source)
+    all_ranges = _string_comment_ranges(tree)
+
     for row in rows:
         sym_id = row["id"]
         ls = row["line_start"] or 1
@@ -456,13 +541,18 @@ def classify_file_effects(
         body_lines = lines[max(0, ls - 1) : le]
         body_text = "\n".join(body_lines)
 
+        # Project the file-global excluded ranges onto this symbol's body.
+        if all_ranges and ls > 0:
+            body_start = prefix[min(ls - 1, n_lines_b)]
+            body_end = prefix[min(le, n_lines_b)]
+            excluded = _excluded_for_body(all_ranges, body_start, body_end)
+        else:
+            excluded = []
+
         effects = classify_symbol_effects(
             body_text,
             language,
-            tree=tree,
-            source=source,
-            line_start=ls,
-            line_end=le,
+            excluded=excluded,
         )
         if effects:
             results[sym_id] = effects
@@ -473,6 +563,53 @@ def classify_file_effects(
 # ---------------------------------------------------------------------------
 # Propagation
 # ---------------------------------------------------------------------------
+
+
+def _preserve_scc_member_consistency_after_closure(
+    all_effects: dict[int, set[str]],
+    scc_to_nodes: dict[int, list[int]],
+    scc_effect_set: dict[int, set[str]],
+) -> None:
+    """Apply finalized SCC closures once propagation reads are complete."""
+    for scc_id, scc_effects in scc_effect_set.items():
+        if not scc_effects:
+            continue
+        finalized_effects = scc_effects.copy()
+        for node in scc_to_nodes.get(scc_id, ()):
+            all_effects[node] = finalized_effects
+
+
+def _propagate_scc_closure_after_callees_are_finalized(
+    condensation,
+    topological_sccs: list[int],
+    all_effects: dict[int, set[str]],
+) -> None:
+    """Compute SCC closure in callee-first order, then sync members once."""
+    scc_to_nodes: dict[int, list[int]] = defaultdict(list)
+    for orig, scc_id in condensation.graph.get("mapping", {}).items():
+        scc_to_nodes[scc_id].append(orig)
+
+    scc_effect_set: dict[int, set[str]] = {}
+    for scc_id in reversed(topological_sccs):
+        scc_nodes = scc_to_nodes.get(scc_id, ())
+
+        scc_effects: set[str] = set()
+        for n in scc_nodes:
+            eff = all_effects.get(n)
+            if eff:
+                scc_effects.update(eff)
+        for succ_scc in condensation.successors(scc_id):
+            succ_eff = scc_effect_set.get(succ_scc)
+            if succ_eff:
+                scc_effects.update(succ_eff)
+
+        scc_effect_set[scc_id] = scc_effects
+
+    _preserve_scc_member_consistency_after_closure(
+        all_effects,
+        scc_to_nodes,
+        scc_effect_set,
+    )
 
 
 def propagate_effects(
@@ -504,34 +641,13 @@ def propagate_effects(
     # Try topological order on condensation (handles cycles)
     try:
         condensation = nx.condensation(G)
-        # node_mapping: condensation node -> set of original nodes
-        members = condensation.graph.get("mapping", {})
-        # Reverse: original -> condensation
-        orig_to_scc: dict[int, int] = {}
-        for orig, scc_id in members.items():
-            orig_to_scc[orig] = scc_id
+        _propagate_scc_closure_after_callees_are_finalized(
+            condensation,
+            list(nx.topological_sort(condensation)),
+            all_effects,
+        )
 
-        # Process in reverse topological order (leaves first)
-        for scc_id in reversed(list(nx.topological_sort(condensation))):
-            scc_nodes = [n for n, s in orig_to_scc.items() if s == scc_id]
-
-            # Within an SCC, all nodes share the same effects
-            scc_effects: set[str] = set()
-            for n in scc_nodes:
-                scc_effects.update(all_effects.get(n, set()))
-
-            # Collect effects from successors (callees outside this SCC)
-            for succ_scc in condensation.successors(scc_id):
-                succ_nodes = [n for n, s in orig_to_scc.items() if s == succ_scc]
-                for sn in succ_nodes:
-                    scc_effects.update(all_effects.get(sn, set()))
-
-            # Apply to all nodes in this SCC
-            if scc_effects:
-                for n in scc_nodes:
-                    all_effects[n] = scc_effects.copy()
-
-    except Exception:
+    except nx.NetworkXException:
         # Fallback: simple iterative propagation
         changed = True
         max_iters = 20
@@ -589,51 +705,97 @@ def store_effects(
 # ---------------------------------------------------------------------------
 
 
-def compute_and_store_effects(conn, root, G=None):
+def _reused_direct_effects(conn, changed: set[str]) -> dict[int, set[str]]:
+    """Stored DIRECT effects for files NOT in *changed* (an unchanged body has
+    unchanged direct effects). Joined to live symbols so orphaned rows never
+    leak in (independent of FK-cascade / PRAGMA foreign_keys settings)."""
+    out: dict[int, set[str]] = {}
+    for sym_id, effect_type, fpath in conn.execute(
+        "SELECT se.symbol_id, se.effect_type, f.path FROM symbol_effects se "
+        "JOIN symbols s ON s.id = se.symbol_id "
+        "JOIN files f ON f.id = s.file_id "
+        "WHERE se.source = 'direct'"
+    ):
+        if fpath not in changed:
+            out.setdefault(sym_id, set()).add(effect_type)
+    return out
+
+
+def _source_and_tree(root, rel_path, language, source_cache, parse_file):
+    """Return ``(source_bytes, tree)`` for a file, reusing the Phase-2 cache
+    when present (W440) else reading + parsing from disk. ``None`` on read
+    failure (caller skips the file)."""
+    cached = source_cache.get(rel_path) if source_cache else None
+    if cached is not None:
+        return cached
+    full_path = root / rel_path
+    try:
+        with open(full_path, "rb") as f:
+            source = f.read()
+    except OSError as exc:
+        # Intentional skip: an unreadable file (deleted mid-index, permission
+        # denied, broken symlink) has no effects to classify, and the caller
+        # does `if st is None: continue`. Surface it so the swallow isn't
+        # silent — mirrors parser.py's unreadable-file handling.
+        log.warning("effects: skipping unreadable file %s: %s", rel_path, exc)
+        return None
+    tree, _parsed_source, _lang = parse_file(full_path, language)
+    return source, tree
+
+
+def _classify_direct_effects(conn, root, source_cache, parse_file, only_paths):
+    """Classify direct effects for function/method symbols. When *only_paths*
+    is a set, restrict classification to those files (incremental); ``None``
+    classifies every file."""
+    direct: dict[int, set[str]] = {}
+    for file_row in conn.execute("SELECT id, path, language FROM files").fetchall():
+        language = file_row["language"]
+        if language not in _LANGUAGE_PATTERNS:
+            continue
+        rel_path = file_row["path"]
+        if only_paths is not None and rel_path not in only_paths:
+            continue
+        st = _source_and_tree(root, rel_path, language, source_cache, parse_file)
+        if st is None:
+            continue
+        source, tree = st
+        direct.update(classify_file_effects(conn, file_row["id"], source, language, tree=tree))
+    return direct
+
+
+def compute_and_store_effects(conn, root, G=None, *, source_cache=None, changed_paths=None):
     """Full effects pipeline: classify per file, propagate, store.
 
     Called from the indexer after graph construction.
+
+    Args:
+        conn: SQLite connection.
+        root: Project root path.
+        G: Optional NetworkX call graph (for propagation).
+        source_cache: Optional ``{rel_path: (source_bytes, tree)}`` mapping
+            populated upstream during Phase 2 (parse_extract). When supplied
+            and the file is present, the cached bytes + tree are reused
+            instead of re-opening + re-parsing the file from disk — the
+            single biggest win on cold Windows/OneDrive caches (W440).
+            Defaults to ``None`` (backwards-compatible).
+        changed_paths: Optional set of repo-relative paths re-parsed this run
+            (incremental). When supplied, DIRECT effects for files OUTSIDE the
+            set are reused from the stored ``source='direct'`` rows — only the
+            changed files are re-parsed + re-classified, then propagation re-runs
+            over the full graph. ``None`` (default / --force) re-classifies every
+            file. An unchanged body has unchanged direct effects, so the reused +
+            re-classified union is identical to a full classification pass.
     """
-    from roam.index.parser import parse_file
-
-    # 1. Classify direct effects for all files
-    direct_effects: dict[int, set[str]] = {}
-
-    files = conn.execute("SELECT id, path, language FROM files").fetchall()
-    for file_row in files:
-        file_id = file_row["id"]
-        language = file_row["language"]
-
-        if language not in _LANGUAGE_PATTERNS:
-            continue
-
-        full_path = root / file_row["path"]
-        try:
-            with open(full_path, "rb") as f:
-                source = f.read()
-        except OSError:
-            continue
-
-        # Parse for AST-aware filtering
-        tree, parsed_source, lang = parse_file(full_path, language)
-
-        effects = classify_file_effects(
-            conn,
-            file_id,
-            source,
-            language,
-            tree=tree,
-        )
-        direct_effects.update(effects)
+    # 1. Classify direct effects. On an incremental run, reuse stored direct
+    # effects for unchanged files and re-classify only the changed ones.
+    changed = set(changed_paths) if changed_paths is not None else None
+    direct_effects = _reused_direct_effects(conn, changed) if changed is not None else {}
+    direct_effects.update(_classify_direct_effects(conn, root, source_cache, parse_file, only_paths=changed))
 
     if not direct_effects:
+        store_effects(conn, {}, direct_effects)
         return
 
-    # 2. Propagate through call graph
-    if G is not None:
-        all_effects = propagate_effects(G, direct_effects)
-    else:
-        all_effects = dict(direct_effects)
-
-    # 3. Store
+    # 2. Propagate through call graph, then 3. store.
+    all_effects = propagate_effects(G, direct_effects) if G is not None else dict(direct_effects)
     store_effects(conn, all_effects, direct_effects)

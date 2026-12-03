@@ -17,11 +17,13 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent))
 from click.testing import CliRunner
 from conftest import git_init, index_in_process, invoke_cli
 
-from roam.commands.cmd_dead import _analyze_dataflow_dead
+from roam.commands.cmd_dead import _analyze_dataflow_dead, _table_exists
 from roam.db.schema import SCHEMA_SQL
 
 # ===========================================================================
@@ -36,6 +38,9 @@ def _setup_db(tmp_path):
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA_SQL)
+    from roam.db.connection import USER_VERSION
+
+    conn.execute(f"PRAGMA user_version = {USER_VERSION}")  # task #147: pass the open_db version gate
     from roam.db.connection import ensure_schema
 
     ensure_schema(conn)
@@ -59,8 +64,14 @@ def _insert_symbol(conn, file_id, name, kind="function", qname=None, signature=N
     return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 
 
-def _insert_edge(conn, source_id, target_id, kind="calls", line=None):
-    """Insert an edge row."""
+def _insert_edge(conn, source_id, target_id, kind="call", line=None):
+    """Insert an edge row.
+
+    W493: canonical edge kind for call edges is singular 'call' (see
+    src/roam/index/relations.py). The previous default 'calls' matched
+    the read-side typo in dataflow.py / cmd_dead.py and silently made
+    these tests assert against the bug instead of the contract.
+    """
     conn.execute(
         "INSERT INTO edges (source_id, target_id, kind, line) VALUES (?, ?, ?, ?)",
         (source_id, target_id, kind, line),
@@ -94,6 +105,29 @@ def _insert_symbol_effect(conn, symbol_id, effect_type, source="direct"):
 # ===========================================================================
 # Tests: _analyze_dataflow_dead() internals
 # ===========================================================================
+
+
+class TestTableExists:
+    """Test the dataflow table probe's expected-error boundary."""
+
+    def test_missing_table_returns_false(self, tmp_path):
+        """A missing optional table is absent state."""
+        db_path = tmp_path / "bare.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            assert _table_exists(conn, "taint_summaries") is False
+        finally:
+            conn.close()
+
+    def test_non_missing_operational_error_propagates(self):
+        """Unexpected SQLite operational failures stay visible."""
+
+        class LockedConn:
+            def execute(self, _sql):
+                raise sqlite3.OperationalError("database is locked")
+
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            _table_exists(LockedConn(), "taint_summaries")
 
 
 class TestDataflowDeadEmpty:
@@ -152,7 +186,7 @@ class TestUnusedReturn:
         sid_main = _insert_symbol(conn, fid_caller, "main", qname="main", line_start=1, line_end=3)
         sid_compute = _insert_symbol(conn, fid_target, "compute_value", qname="compute_value", line_start=1, line_end=2)
         _insert_symbol_metric(conn, sid_compute, return_count=1)
-        _insert_edge(conn, sid_main, sid_compute, kind="calls", line=2)
+        _insert_edge(conn, sid_main, sid_compute, kind="call", line=2)
         # Insert a taint summary so the table check passes
         _insert_taint_summary(conn, sid_compute)
         conn.commit()
@@ -197,7 +231,7 @@ class TestUnusedReturn:
         sid_main = _insert_symbol(conn, fid_caller, "main", qname="main", line_start=1, line_end=3)
         sid_compute = _insert_symbol(conn, fid_target, "compute_value", qname="compute_value", line_start=1, line_end=2)
         _insert_symbol_metric(conn, sid_compute, return_count=1)
-        _insert_edge(conn, sid_main, sid_compute, kind="calls", line=2)
+        _insert_edge(conn, sid_main, sid_compute, kind="call", line=2)
         _insert_taint_summary(conn, sid_compute)
         conn.commit()
 
@@ -356,7 +390,7 @@ class TestSideEffectOnly:
         sid_main = _insert_symbol(conn, fid_caller, "main", qname="main", line_start=1, line_end=3)
         sid_log = _insert_symbol(conn, fid_target, "log_event", qname="log_event", line_start=1, line_end=2)
         _insert_symbol_metric(conn, sid_log, return_count=1)
-        _insert_edge(conn, sid_main, sid_log, kind="calls", line=2)
+        _insert_edge(conn, sid_main, sid_log, kind="call", line=2)
         _insert_taint_summary(conn, sid_log)
         _insert_symbol_effect(conn, sid_log, "logging")
         conn.commit()
@@ -393,7 +427,7 @@ class TestSideEffectOnly:
         sid_main = _insert_symbol(conn, fid_caller, "main", qname="main", line_start=1, line_end=2)
         sid_write = _insert_symbol(conn, fid_target, "write_data", qname="write_data", line_start=1, line_end=2)
         _insert_symbol_metric(conn, sid_write, return_count=1)
-        _insert_edge(conn, sid_main, sid_write, kind="calls", line=2)
+        _insert_edge(conn, sid_main, sid_write, kind="call", line=2)
         _insert_taint_summary(conn, sid_write)
         _insert_symbol_effect(conn, sid_write, "filesystem")
         conn.commit()
@@ -491,7 +525,7 @@ class TestFindingsSorted:
             line_end=2,
         )
         _insert_symbol_metric(conn, sid_compute, return_count=1)
-        _insert_edge(conn, sid_main, sid_compute, kind="calls", line=2)
+        _insert_edge(conn, sid_main, sid_compute, kind="call", line=2)
 
         # Taint summary with dead param
         _insert_taint_summary(
