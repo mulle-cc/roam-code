@@ -325,6 +325,62 @@ class TestReferences:
 
 
 # ---------------------------------------------------------------------------
+# mulle-objc protocol classes
+# ---------------------------------------------------------------------------
+
+class TestMulleObjC:
+    def test_protocolclass_forward(self):
+        src = "@protocolclass Foo;\n"
+        assert "Foo" in sym_names(src)
+
+    def test_protocolclass_forward_kind(self):
+        src = "@protocolclass Foo;\n"
+        s = next(s for s in symbols(src) if s["name"] == "Foo")
+        assert s["kind"] == "interface"
+        assert "@protocolclass" in s["signature"]
+
+    def test_protocolclass_full(self):
+        src = "@protocolclass Foo <NSObject>\n- (void)doSomething;\n@end\n"
+        names = sym_names(src)
+        assert "Foo" in names
+        assert "doSomething" in names
+
+    def test_protocolclass_method_parent(self):
+        src = "@protocolclass Foo <NSObject>\n- (void)doSomething;\n@end\n"
+        s = next(s for s in symbols(src) if s["name"] == "doSomething")
+        assert s["parent_name"] == "Foo"
+
+    def test_protocolimplementation(self):
+        src = "@protocolimplementation Foo\n- (void)doSomething {\n}\n@end\n"
+        names = sym_names(src)
+        assert "Foo" in names
+        assert "doSomething" in names
+
+    def test_protocolimplementation_kind(self):
+        src = "@protocolimplementation Foo\n- (void)doSomething {\n}\n@end\n"
+        s = next(s for s in symbols(src) if s["name"] == "Foo")
+        assert s["kind"] == "class"
+        assert "@protocolimplementation" in s["signature"]
+
+    def test_protocolimplementation_method_parent(self):
+        src = "@protocolimplementation Foo\n- (void)doSomething {\n}\n@end\n"
+        s = next(s for s in symbols(src) if s["name"] == "doSomething")
+        assert s["parent_name"] == "Foo"
+
+
+class TestPreprocessorBlocks:
+    def test_symbols_inside_guarded_header_are_found(self):
+        src = (
+            "#ifndef FOO_H\n#define FOO_H\n"
+            "@interface Foo : NSObject\n- (void)hello;\n@end\n"
+            "#endif\n"
+        )
+        names = sym_names(src)
+        assert "Foo" in names
+        assert "hello" in names
+
+
+# ---------------------------------------------------------------------------
 # Integration: index a small ObjC project
 # ---------------------------------------------------------------------------
 

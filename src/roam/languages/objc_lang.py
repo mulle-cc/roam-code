@@ -32,7 +32,16 @@ class ObjCExtractor(CExtractor):
             elif t == "class_implementation":
                 self._extract_class_implementation(child, source, symbols)
             elif t == "protocol_declaration":
-                self._extract_protocol(child, source, symbols)
+                mulle_kind = self._mulle_protocol_kind(child, source)
+                if mulle_kind == "protocolclass":
+                    self._extract_protocolclass(child, source, symbols)
+                elif mulle_kind == "protocolimplementation":
+                    self._extract_protocolimplementation(child, source, symbols)
+                else:
+                    self._extract_protocol(child, source, symbols)
+            elif t == "protocol_forward_declaration":
+                if self._mulle_protocol_kind(child, source) == "protocolclass":
+                    self._extract_protocolclass_forward(child, source, symbols)
             else:
                 # Delegate C constructs (functions, structs, enums, typedefs) to CExtractor
                 # We call the parent's per-node handlers directly rather than recursing
@@ -50,6 +59,11 @@ class ObjCExtractor(CExtractor):
                     _C._extract_enum(self, child, source, symbols, parent_name, is_header)
                 elif t == "type_definition":
                     _C._extract_typedef(self, child, source, symbols, parent_name, is_header)
+                elif t in ("preproc_ifdef", "preproc_ifndef", "preproc_if",
+                           "preproc_else", "preproc_elif", "translation_unit",
+                           "compound_statement", "linkage_specification"):
+                    # Recurse into preprocessor and compound blocks
+                    self._walk_symbols(child, source, symbols, parent_name, is_header)
 
     def _class_name(self, node, source) -> str:
         """First identifier child = class name."""
@@ -87,9 +101,13 @@ class ObjCExtractor(CExtractor):
         return False
 
     def _protocol_names(self, node, source) -> list[str]:
-        """Protocol names from parameterized_arguments <P1, P2>."""
+        """Protocol names from a <P1, P2> reference list.
+
+        Accepts both ``protocol_reference_list`` (tree-sitter-mulle-objc) and
+        the legacy ``parameterized_arguments`` node.
+        """
         for child in node.children:
-            if child.type == "parameterized_arguments":
+            if child.type in ("protocol_reference_list", "parameterized_arguments"):
                 return [
                     self.node_text(c, source)
                     for c in child.children
@@ -161,6 +179,119 @@ class ObjCExtractor(CExtractor):
                         self._extract_method_def(impl_child, source, symbols, qualified)
             elif child.type == "method_definition":
                 self._extract_method_def(child, source, symbols, qualified)
+
+    def _mulle_protocol_kind(self, node, source) -> str | None:
+        """Detect mulle-objc @protocolclass / @protocolimplementation.
+
+        The tree-sitter parser recovers these as protocol_declaration with
+        the first identifier being 'class' or 'implementation'.
+        Returns 'protocolclass', 'protocolimplementation', or None.
+        """
+        identifiers = [self.node_text(c, source) for c in node.children
+                       if c.type == "identifier"]
+        if identifiers and identifiers[0] == "class":
+            return "protocolclass"
+        if identifiers and identifiers[0] == "implementation":
+            return "protocolimplementation"
+        return None
+
+    def _mulle_second_identifier(self, node, source) -> str:
+        """Extract the actual class name from mulle-objc @protocolclass / @protocolimplementation.
+
+        The parser recovers these in different ways:
+        - @protocolclass Foo <...>: name is in ERROR > generic_specifier (first identifier)
+        - @protocolclass Foo;: name is in ERROR > type_identifier
+        - @protocolimplementation Foo: name is in function_definition > macro_type_specifier > identifier
+        """
+        for child in node.children:
+            if child.type == "ERROR":
+                # @protocolclass Foo <NSObject> → ERROR > generic_specifier > identifier
+                # @protocolclass Foo; → ERROR > type_identifier
+                for ec in child.children:
+                    if ec.type in ("identifier", "type_identifier"):
+                        return self.node_text(ec, source)
+                    if ec.type == "generic_specifier":
+                        for gc in ec.children:
+                            if gc.type in ("identifier", "type_identifier"):
+                                return self.node_text(gc, source)
+            elif child.type == "function_definition":
+                # @protocolimplementation Foo → function_definition > macro_type_specifier > identifier
+                for fc in child.children:
+                    if fc.type == "macro_type_specifier":
+                        for mc in fc.children:
+                            if mc.type == "identifier":
+                                return self.node_text(mc, source)
+        return ""
+
+    def _extract_protocolclass_forward(self, node, source, symbols):
+        name = self._mulle_second_identifier(node, source)
+        if not name:
+            return
+        symbols.append(self._make_symbol(
+            name=name,
+            kind="interface",
+            line_start=node.start_point[0] + 1,
+            line_end=node.end_point[0] + 1,
+            signature=f"@protocolclass {name}",
+            is_exported=True,
+        ))
+
+    def _extract_protocolclass(self, node, source, symbols):
+        name = self._mulle_second_identifier(node, source)
+        if not name:
+            return
+        symbols.append(self._make_symbol(
+            name=name,
+            kind="interface",
+            line_start=node.start_point[0] + 1,
+            line_end=node.end_point[0] + 1,
+            signature=f"@protocolclass {name}",
+            docstring=self.get_docstring(node, source),
+            is_exported=True,
+        ))
+        for child in node.children:
+            if child.type == "method_declaration":
+                self._extract_method_decl(child, source, symbols, name)
+
+    def _extract_protocolimplementation(self, node, source, symbols):
+        name = self._mulle_second_identifier(node, source)
+        if not name:
+            return
+        symbols.append(self._make_symbol(
+            name=name,
+            kind="class",
+            line_start=node.start_point[0] + 1,
+            line_end=node.end_point[0] + 1,
+            signature=f"@protocolimplementation {name}",
+            is_exported=False,
+        ))
+        for child in node.children:
+            if child.type == "implementation_definition":
+                for impl_child in child.children:
+                    if impl_child.type == "method_definition":
+                        self._extract_method_def(impl_child, source, symbols, name)
+            elif child.type == "method_definition":
+                self._extract_method_def(child, source, symbols, name)
+            elif child.type == "function_definition":
+                # Parser misreads `- (void)method { }` as function_definition
+                # when inside @protocolimplementation; extract the method name
+                # from the identifier child directly.
+                method_name = None
+                for fc in child.children:
+                    if fc.type == "identifier":
+                        method_name = self.node_text(fc, source)
+                        break
+                if method_name:
+                    symbols.append(self._make_symbol(
+                        name=method_name,
+                        kind="method",
+                        line_start=child.start_point[0] + 1,
+                        line_end=child.end_point[0] + 1,
+                        qualified_name=f"{name}.{method_name}",
+                        signature=f"- (?){method_name}",
+                        is_exported=False,
+                        parent_name=name,
+                    ))
 
     def _extract_protocol(self, node, source, symbols):
         name = ""

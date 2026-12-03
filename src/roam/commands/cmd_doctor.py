@@ -77,6 +77,9 @@ _DOCTOR_CHECK_SUBKIND: dict[str, str] = {
     "Required tables": "env.missing_schema_table",
     "SQLite operational": "env.sqlite_integrity_failure",
     "CI workflow drift": "env.ci_workflow_drift",
+    # @mulle-roam-code@ - objc grammar doctor check mapping >
+    "objc grammar": "env.missing_language_pack",
+    # @mulle-roam-code@ - objc grammar doctor check mapping <
 }
 
 
@@ -214,6 +217,65 @@ def _check_tree_sitter_language_pack() -> dict:
             "passed": False,
             "detail": f"not installed: {exc}",
         }
+
+
+# @mulle-roam-code@ - objc grammar doctor check >
+def _check_objc_grammar() -> dict:
+    """Report which Objective-C grammar roam will actually use.
+
+    ``roam.parser_pack.get_parser`` prefers ``tree-sitter-mulle-objc``
+    (module ``tree_sitter_mulle_objc``; older releases shipped it as
+    ``tree_sitter_objc``) and silently falls back to the language pack's
+    ``objc`` grammar when the import fails. Surface the choice here so
+    operators can tell whether their ``.m`` / ``.aam`` files are parsed by
+    the mulle-objc grammar or the upstream fallback.
+    """
+    module = None
+    module_name = None
+    for candidate in ("tree_sitter_mulle_objc", "tree_sitter_objc"):
+        try:
+            module = __import__(candidate)
+            module_name = candidate
+            break
+        except ImportError:
+            continue
+    if module is None:
+        return {
+            "name": "objc grammar",
+            "passed": False,
+            "detail": (
+                "tree-sitter-mulle-objc not importable — Objective-C parsing "
+                "falls back to tree-sitter-language-pack (install "
+                "tree-sitter-mulle-objc>=0.0.4)"
+            ),
+        }
+    try:
+        from tree_sitter import Language
+
+        lang = Language(module.language())
+        abi = getattr(lang, "abi_version", None)
+        if abi is None:
+            abi = getattr(lang, "version", "?")
+        version = _pkg_version("tree-sitter-mulle-objc")
+        detail = f"mulle-objc {version} (ABI {abi})"
+        if module_name != "tree_sitter_mulle_objc":
+            detail += f" [legacy module {module_name}]"
+        return {
+            "name": "objc grammar",
+            "passed": True,
+            "detail": detail,
+        }
+    except Exception as exc:  # noqa: BLE001 — report unusable install, don't crash doctor
+        return {
+            "name": "objc grammar",
+            "passed": False,
+            "detail": (
+                f"tree-sitter-mulle-objc present but unusable "
+                f"({type(exc).__name__}: {exc}) — falling back to "
+                f"tree-sitter-language-pack"
+            ),
+        }
+# @mulle-roam-code@ - objc grammar doctor check <
 
 
 def _check_git() -> dict:
@@ -2554,6 +2616,9 @@ _ADVISORY_CHECK_NAMES = frozenset(
         "Installed version",  # editable dist-info predates a pyproject.toml version
         #   bump — `--version` lies but the running code is unaffected; same
         #   "reinstall to reconcile" shape as "Installed binary" above.
+        # @mulle-roam-code@ - objc grammar doctor advisory >
+        "objc grammar",  # mulle-objc preferred; language-pack fallback works
+        # @mulle-roam-code@ - objc grammar doctor advisory <
     }
 )
 
@@ -2687,6 +2752,9 @@ def doctor(ctx, strict, persist):
     _run_check("python_version", _check_python_version)
     _run_check("tree_sitter", _check_tree_sitter)
     _run_check("tree_sitter_language_pack", _check_tree_sitter_language_pack)
+    # @mulle-roam-code@ - objc grammar doctor registration >
+    _run_check("objc_grammar", _check_objc_grammar)
+    # @mulle-roam-code@ - objc grammar doctor registration <
     git_check = _run_check("git", _check_git)
     if git_check and (version_advisory := git_check.pop("version_advisory", None)):
         checks.append({"name": "Git version", "passed": False, "detail": version_advisory})

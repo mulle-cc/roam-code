@@ -156,6 +156,9 @@ class TestDoctorCheckCoverage:
         "Plugin discovery",
         "Required tables",
         "Corpus content",
+        # @mulle-roam-code@ - objc grammar doctor check >
+        "objc grammar",
+        # @mulle-roam-code@ - objc grammar doctor check <
     }
 
     def test_all_expected_checks_present(self):
@@ -193,7 +196,10 @@ class TestDoctorCheckCoverage:
         # W1510 added the FTS-sync advisory ("Search index sync": symbols the
         # lexical index cannot reach, plus orphan FTS rows still holding
         # pre-edit text after a light reindex) — total 30.
-        assert data["summary"]["total"] == 30
+        # @mulle-roam-code@ - objc grammar doctor check >
+        #    The fork's Objective-C grammar visibility advisory — total 31.
+        assert data["summary"]["total"] == 31
+        # @mulle-roam-code@ - objc grammar doctor check <
 
     def test_passed_plus_failed_equals_total(self):
         result, data = invoke_doctor_json()
