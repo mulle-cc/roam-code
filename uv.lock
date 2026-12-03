@@ -1215,6 +1215,122 @@ wheels = [
 ]
 
 [[package]]
+name = "mulle-roam-code"
+version = "0.0.1"
+source = { editable = "." }
+dependencies = [
+    { name = "click" },
+    { name = "networkx" },
+    { name = "tree-sitter" },
+    { name = "tree-sitter-language-pack" },
+    { name = "tree-sitter-mulle-objc" },
+]
+
+[package.optional-dependencies]
+dev = [
+    { name = "build" },
+    { name = "fastmcp" },
+    { name = "mcp" },
+    { name = "pillow" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "pytest-xdist" },
+    { name = "pyyaml" },
+    { name = "ruff" },
+    { name = "scipy" },
+    { name = "twine" },
+]
+graph-fast = [
+    { name = "rustworkx" },
+]
+learned = [
+    { name = "lightgbm" },
+]
+leiden = [
+    { name = "igraph" },
+    { name = "leidenalg" },
+]
+mcp = [
+    { name = "fastmcp" },
+    { name = "mcp" },
+]
+metrics = [
+    { name = "numpy" },
+    { name = "scipy" },
+]
+sbom = [
+    { name = "cyclonedx-python-lib" },
+]
+semantic = [
+    { name = "numpy" },
+    { name = "onnxruntime" },
+    { name = "tokenizers" },
+]
+typecheck = [
+    { name = "mypy" },
+]
+
+[package.dev-dependencies]
+ci = [
+    { name = "pip-audit" },
+    { name = "pypdf" },
+    { name = "setuptools" },
+    { name = "wheel" },
+]
+ci-fallback = [
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "pytest-xdist" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "build", marker = "extra == 'dev'", specifier = ">=1.0" },
+    { name = "click", specifier = ">=8.0" },
+    { name = "cyclonedx-python-lib", marker = "extra == 'sbom'", specifier = ">=8.0" },
+    { name = "fastmcp", marker = "extra == 'dev'", specifier = ">=2.0,<4" },
+    { name = "fastmcp", marker = "extra == 'mcp'", specifier = ">=2.0,<4" },
+    { name = "igraph", marker = "extra == 'leiden'", specifier = ">=0.11" },
+    { name = "leidenalg", marker = "extra == 'leiden'", specifier = ">=0.10" },
+    { name = "lightgbm", marker = "extra == 'learned'", specifier = ">=4.0" },
+    { name = "mcp", marker = "extra == 'dev'", specifier = ">=1.30.0,<2" },
+    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.30.0,<2" },
+    { name = "mypy", marker = "extra == 'typecheck'", specifier = ">=1.10" },
+    { name = "networkx", specifier = ">=3.0" },
+    { name = "numpy", marker = "extra == 'metrics'", specifier = ">=1.24" },
+    { name = "numpy", marker = "extra == 'semantic'", specifier = ">=1.24" },
+    { name = "onnxruntime", marker = "extra == 'semantic'", specifier = ">=1.16" },
+    { name = "pillow", marker = "extra == 'dev'", specifier = ">=13.0.0" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
+    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
+    { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.0" },
+    { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6.0" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4" },
+    { name = "rustworkx", marker = "extra == 'graph-fast'", specifier = ">=0.14" },
+    { name = "scipy", marker = "extra == 'dev'", specifier = ">=1.11" },
+    { name = "scipy", marker = "extra == 'metrics'", specifier = ">=1.11" },
+    { name = "tokenizers", marker = "extra == 'semantic'", specifier = ">=0.15" },
+    { name = "tree-sitter", specifier = ">=0.23" },
+    { name = "tree-sitter-language-pack", specifier = ">=1.13.3,<1.14" },
+    { name = "tree-sitter-mulle-objc", specifier = ">=0.0.3" },
+    { name = "twine", marker = "extra == 'dev'", specifier = ">=5.0" },
+]
+provides-extras = ["mcp", "metrics", "semantic", "leiden", "graph-fast", "sbom", "learned", "typecheck", "dev"]
+
+[package.metadata.requires-dev]
+ci = [
+    { name = "pip-audit", specifier = "==2.10.1" },
+    { name = "pypdf", specifier = "==6.21.4" },
+    { name = "setuptools", specifier = "==84.1.0" },
+    { name = "wheel", specifier = "==0.48.0" },
+]
+ci-fallback = [
+    { name = "pytest", specifier = "==9.0.3" },
+    { name = "pytest-asyncio", specifier = "==1.3.0" },
+    { name = "pytest-xdist", specifier = "==3.8.0" },
+]
+
+[[package]]
 name = "mypy"
 version = "2.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2146,120 +2262,6 @@ wheels = [
 ]
 
 [[package]]
-name = "roam-code"
-version = "14.3.0rc2"
-source = { editable = "." }
-dependencies = [
-    { name = "click" },
-    { name = "networkx" },
-    { name = "tree-sitter" },
-    { name = "tree-sitter-language-pack" },
-]
-
-[package.optional-dependencies]
-dev = [
-    { name = "build" },
-    { name = "fastmcp" },
-    { name = "mcp" },
-    { name = "pillow" },
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "pytest-xdist" },
-    { name = "pyyaml" },
-    { name = "ruff" },
-    { name = "scipy" },
-    { name = "twine" },
-]
-graph-fast = [
-    { name = "rustworkx" },
-]
-learned = [
-    { name = "lightgbm" },
-]
-leiden = [
-    { name = "igraph" },
-    { name = "leidenalg" },
-]
-mcp = [
-    { name = "fastmcp" },
-    { name = "mcp" },
-]
-metrics = [
-    { name = "numpy" },
-    { name = "scipy" },
-]
-sbom = [
-    { name = "cyclonedx-python-lib" },
-]
-semantic = [
-    { name = "numpy" },
-    { name = "onnxruntime" },
-    { name = "tokenizers" },
-]
-typecheck = [
-    { name = "mypy" },
-]
-
-[package.dev-dependencies]
-ci = [
-    { name = "pip-audit" },
-    { name = "pypdf" },
-    { name = "setuptools" },
-    { name = "wheel" },
-]
-ci-fallback = [
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "pytest-xdist" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "build", marker = "extra == 'dev'", specifier = ">=1.0" },
-    { name = "click", specifier = ">=8.0" },
-    { name = "cyclonedx-python-lib", marker = "extra == 'sbom'", specifier = ">=8.0" },
-    { name = "fastmcp", marker = "extra == 'dev'", specifier = ">=2.0,<4" },
-    { name = "fastmcp", marker = "extra == 'mcp'", specifier = ">=2.0,<4" },
-    { name = "igraph", marker = "extra == 'leiden'", specifier = ">=0.11" },
-    { name = "leidenalg", marker = "extra == 'leiden'", specifier = ">=0.10" },
-    { name = "lightgbm", marker = "extra == 'learned'", specifier = ">=4.0" },
-    { name = "mcp", marker = "extra == 'dev'", specifier = ">=1.30.0,<2" },
-    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.30.0,<2" },
-    { name = "mypy", marker = "extra == 'typecheck'", specifier = ">=1.10" },
-    { name = "networkx", specifier = ">=3.0" },
-    { name = "numpy", marker = "extra == 'metrics'", specifier = ">=1.24" },
-    { name = "numpy", marker = "extra == 'semantic'", specifier = ">=1.24" },
-    { name = "onnxruntime", marker = "extra == 'semantic'", specifier = ">=1.16" },
-    { name = "pillow", marker = "extra == 'dev'", specifier = ">=13.0.0" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
-    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
-    { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.0" },
-    { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6.0" },
-    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4" },
-    { name = "rustworkx", marker = "extra == 'graph-fast'", specifier = ">=0.14" },
-    { name = "scipy", marker = "extra == 'dev'", specifier = ">=1.11" },
-    { name = "scipy", marker = "extra == 'metrics'", specifier = ">=1.11" },
-    { name = "tokenizers", marker = "extra == 'semantic'", specifier = ">=0.15" },
-    { name = "tree-sitter", specifier = ">=0.23" },
-    { name = "tree-sitter-language-pack", specifier = ">=1.13.3,<1.14" },
-    { name = "twine", marker = "extra == 'dev'", specifier = ">=5.0" },
-]
-provides-extras = ["mcp", "metrics", "semantic", "leiden", "graph-fast", "sbom", "learned", "typecheck", "dev"]
-
-[package.metadata.requires-dev]
-ci = [
-    { name = "pip-audit", specifier = "==2.10.1" },
-    { name = "pypdf", specifier = "==6.21.4" },
-    { name = "setuptools", specifier = "==84.1.0" },
-    { name = "wheel", specifier = "==0.48.0" },
-]
-ci-fallback = [
-    { name = "pytest", specifier = "==9.0.3" },
-    { name = "pytest-asyncio", specifier = "==1.3.0" },
-    { name = "pytest-xdist", specifier = "==3.8.0" },
-]
-
-[[package]]
 name = "rpds-py"
 version = "0.30.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2713,6 +2715,21 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/6e/f8/bfb863ffd53eb888308ffebeb9f73ed24bda0eac10393b9ec1b6774abe06/tree_sitter_language_pack-1.13.3-cp310-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:ebcd8fa9435ff956bd82eeea21f492fb2ccfefd9be909fe5cdebabb892c4b034", size = 2301379, upload-time = "2026-07-21T14:10:16.147Z" },
     { url = "https://files.pythonhosted.org/packages/5b/32/5a395972eee620b763493f6abf527dd76dea0cef91010ab348137cb51a2d/tree_sitter_language_pack-1.13.3-cp310-abi3-win_amd64.whl", hash = "sha256:c67c322370c30fa802e01532933709d0c29de8337d911eb693692a996993e55d", size = 2076066, upload-time = "2026-07-21T14:10:17.614Z" },
     { url = "https://files.pythonhosted.org/packages/ff/56/b2cbaaaadbcadc90355f3bc7ecf9bb9f842ffd328ee9fb6b33518c93c360/tree_sitter_language_pack-1.13.3-cp310-abi3-win_arm64.whl", hash = "sha256:49eb4d6f532556076a885b36aab51919ae6ab396401144e4f73e4a0c9ead0219", size = 1987435, upload-time = "2026-07-21T14:10:19.367Z" },
+]
+
+[[package]]
+name = "tree-sitter-mulle-objc"
+version = "0.0.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/2c/b1/4518dd05fde33d753bdf805a9bc683f7c4cddf572e3762f8d2f153039375/tree_sitter_mulle_objc-0.0.3.tar.gz", hash = "sha256:26e8bab26536e0f7e3c4f4ca806ef67db8116d167edbe74af2396c1c6bbd522c", size = 1450261, upload-time = "2026-02-25T10:20:48.011Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/56/3a/5dfeccaff504ce0b90e532da49f0569ed4e7622eef2730157637cc21a73f/tree_sitter_mulle_objc-0.0.3-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:965fcbfa0b7db70a0c86c3875d4ad4e16fe520e59b07c465d3a3b13473b5b2d9", size = 325438, upload-time = "2026-02-25T10:20:39.293Z" },
+    { url = "https://files.pythonhosted.org/packages/8e/88/e511b188535d3f5f0f95a3d93e8fca5c32aa14ebde7ce8165e23ddcacd2e/tree_sitter_mulle_objc-0.0.3-cp39-abi3-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:fcbf3d8faf6028e23acfbe58bab700abcf90b7d6717787f9bd7c5753a1d1abdf", size = 323750, upload-time = "2026-02-25T10:20:40.59Z" },
+    { url = "https://files.pythonhosted.org/packages/e9/9f/0808928ad90315655bb83464e670e1ffc4c9bc88cd02ad353c15ca3fabea/tree_sitter_mulle_objc-0.0.3-cp39-abi3-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:6adbc24b3a6b96151000bf20a374f93c76126e2bbf2f744af82bbb60a44397c1", size = 313460, upload-time = "2026-02-25T10:20:41.552Z" },
+    { url = "https://files.pythonhosted.org/packages/83/57/f02c69a2f442abcb6614e773f9698a9aa81294f749567be71e1a2b62392d/tree_sitter_mulle_objc-0.0.3-cp39-abi3-musllinux_1_2_i686.whl", hash = "sha256:d9b49a72abf8c6f6a7a252b2cfca2cd7e2c947bc185ea7039f62364b5addc684", size = 320016, upload-time = "2026-02-25T10:20:42.739Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/e3/6a9003a3bc0159f3aa2235129379f0a9b66b005f4432151509cd4b611309/tree_sitter_mulle_objc-0.0.3-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:d78d867e7e1fc00fa5e7efb58c59ad9501b3986a4d5b4d9dfd43736675ad71a5", size = 306456, upload-time = "2026-02-25T10:20:43.99Z" },
+    { url = "https://files.pythonhosted.org/packages/b5/1a/cd7ed20b23a98ee29f67f1ee9d4dbfd75474e24dd5cc1a0d01c6c9e2729d/tree_sitter_mulle_objc-0.0.3-cp39-abi3-win32.whl", hash = "sha256:f0c6db2b7d85e23336e6e139fbf67e7e7ed54e2a5c9baf56f55e088f16da3c8d", size = 293399, upload-time = "2026-02-25T10:20:45.126Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/c4/0c7eeda7607f684e1d23d53876cd84d5798a41d1dc972b717abb40b3f8ac/tree_sitter_mulle_objc-0.0.3-cp39-abi3-win_amd64.whl", hash = "sha256:879ee3bc3a86266ef5e73c2361e1b2c0650dfac6da484b81de77a9605adec766", size = 290950, upload-time = "2026-02-25T10:20:46.8Z" },
 ]
 
 [[package]]
